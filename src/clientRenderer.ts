@@ -449,74 +449,85 @@ export async function renderVideoClientSide(
   }
 
   // 探测当前客户端显卡/浏览器真正支持的 VideoEncoder 配置（防止因不支持 4K/2K 或特定 Level 导致 0 帧输出并触发 decoderConfig.colorSpace 为 null）
-  const computeResolutionPair = (targetBase: number) => {
-    let w = 1080;
-    let h = 1440;
+  // 根据最大边上限等比计算宽高（对齐为 2 的倍数）
+  const fitWithinMaxEdge = (maxEdge: number) => {
+    let w = videoW;
+    let h = videoH;
     if (firstImgWidth >= firstImgHeight) {
-      if (targetBase >= 2000) {
-        w = targetBase;
-        h = Math.round((targetBase / aspect) / 2) * 2;
-      } else {
-        h = targetBase;
-        w = Math.round((targetBase * aspect) / 2) * 2;
-      }
+      w = maxEdge;
+      h = Math.round((maxEdge / aspect) / 2) * 2;
     } else {
-      if (targetBase >= 2000) {
-        h = targetBase;
-        w = Math.round((targetBase * aspect) / 2) * 2;
-      } else {
-        w = targetBase;
-        h = Math.round((targetBase / aspect) / 2) * 2;
-      }
+      h = maxEdge;
+      w = Math.round((maxEdge * aspect) / 2) * 2;
     }
     return { w: Math.max(2, w), h: Math.max(2, h) };
   };
 
-  const resTiers: { w: number; h: number; bitrate: number; codecs: string[] }[] = [
+  const allH264Codecs = [
+    initialCodec,
+    'avc1.640034',
+    'avc1.640032',
+    'avc1.64002a',
+    'avc1.640029',
+    'avc1.640028',
+    'avc1.4d402a',
+    'avc1.4d4029',
+    'avc1.4d4028',
+    'avc1.4d401f',
+    'avc1.42e02a',
+    'avc1.42e029',
+    'avc1.42e028',
+    'avc1.42e01f',
+    'avc1.420028',
+    'avc1.42001f'
+  ].filter((v, idx, arr) => arr.indexOf(v) === idx);
+
+  const rawTiers: { w: number; h: number; bitrate: number; codecs: string[]; muxCodec: 'avc' | 'vp9' }[] = [
     {
       w: videoW,
       h: videoH,
       bitrate: bitrateBps,
-      codecs: [initialCodec, 'avc1.640034', 'avc1.640032', 'avc1.64002a', 'avc1.4d402a', 'avc1.42e02a']
+      codecs: allH264Codecs,
+      muxCodec: 'avc'
     }
   ];
-  if (Math.max(videoW, videoH) > 2560) {
-    const r2k = computeResolutionPair(2560);
-    resTiers.push({
-      w: r2k.w,
-      h: r2k.h,
-      bitrate: videoQualityMode === 'highSharpen' ? 25_000_000 : 18_000_000,
-      codecs: ['avc1.640032', 'avc1.64002a', 'avc1.4d402a', 'avc1.42e02a']
-    });
-  }
-  if (Math.max(videoW, videoH) > 1920) {
-    const r1080 = computeResolutionPair(1080);
-    // 确保不超过标准 Level 4.0/4.2 硬件编码器常见的 1920x1080 像素上限
-    let w1080 = r1080.w;
-    let h1080 = r1080.h;
-    if (Math.max(w1080, h1080) > 1920) {
-      const scale = 1920 / Math.max(w1080, h1080);
-      w1080 = Math.round((w1080 * scale) / 2) * 2;
-      h1080 = Math.round((h1080 * scale) / 2) * 2;
+
+  for (const edge of [2560, 1920, 1440, 1080, 960, 720]) {
+    if (Math.max(videoW, videoH) > edge) {
+      const pair = fitWithinMaxEdge(edge);
+      const tierBitrate =
+        edge >= 2560 ? (videoQualityMode === 'highSharpen' ? 25_000_000 : 18_000_000) :
+        edge >= 1440 ? (videoQualityMode === 'highSharpen' ? 15_000_000 : 8_000_000) :
+        edge >= 1080 ? (videoQualityMode === 'highSharpen' ? 12_000_000 : 6_000_000) :
+        5_000_000;
+      rawTiers.push({
+        w: pair.w,
+        h: pair.h,
+        bitrate: tierBitrate,
+        codecs: allH264Codecs,
+        muxCodec: 'avc'
+      });
     }
-    resTiers.push({
-      w: w1080,
-      h: h1080,
-      bitrate: videoQualityMode === 'highSharpen' ? 15_000_000 : 8_000_000,
-      codecs: ['avc1.64002a', 'avc1.4d4029', 'avc1.42e029', 'avc1.42001f']
-    });
   }
-  const r720 = computeResolutionPair(720);
-  resTiers.push({
-    w: r720.w,
-    h: r720.h,
-    bitrate: 6_000_000,
-    codecs: ['avc1.64001f', 'avc1.4d401f', 'avc1.42e01f', 'avc1.42001f']
+
+  // 增加 VP9 软编兜底档位（Chrome 内置 libvpx，完全不依赖 Windows Media Foundation / 显卡 H.264 驱动）
+  const vp9Pair1080 = fitWithinMaxEdge(Math.min(1080, Math.max(videoW, videoH)));
+  rawTiers.push({
+    w: vp9Pair1080.w,
+    h: vp9Pair1080.h,
+    bitrate: 8_000_000,
+    codecs: ['vp09.00.10.08'],
+    muxCodec: 'vp9'
   });
 
+  const resTiers = rawTiers.filter(
+    (t, idx, arr) => arr.findIndex(x => x.w === t.w && x.h === t.h && x.muxCodec === t.muxCodec) === idx
+  );
+
   let selectedEncoderConfig: VideoEncoderConfig | null = null;
-  // 通过真实 1 帧试编预检（Probe Encode）探测客户端显卡真正能成功输出 decoderConfig 的最高分辨率与编码参数
-  // （许多核显/办公电脑 H.264 硬件编码器不支持竖屏 height=3840/2560，isConfigSupported 虽返回 true 但实际编码会 0 帧输出并导致 mp4-muxer 读取 null.colorSpace 报错）
+  let selectedMuxCodec: 'avc' | 'vp9' = 'avc';
+
+  // 通过真实 2 帧试编预检（Probe Encode）探测客户端显卡真正能成功输出 decoderConfig 的最高分辨率与编码参数
   const probeEncoderConfig = async (testCfg: VideoEncoderConfig): Promise<boolean> => {
     if (typeof VideoEncoder.isConfigSupported === 'function') {
       try {
@@ -536,8 +547,8 @@ export async function renderVideoClientSide(
 
       try {
         testEncoder = new VideoEncoder({
-          output: (_chunk, meta) => {
-            if (meta && meta.decoderConfig) {
+          output: (chunk, meta) => {
+            if (chunk && chunk.byteLength > 0 && meta && meta.decoderConfig) {
               gotValidChunk = true;
             }
           },
@@ -553,12 +564,15 @@ export async function renderVideoClientSide(
         probeCanvas.height = testCfg.height;
         const pCtx = probeCanvas.getContext('2d');
         if (pCtx) {
-          pCtx.fillStyle = '#000000';
+          pCtx.fillStyle = '#112233';
           pCtx.fillRect(0, 0, testCfg.width, testCfg.height);
         }
-        const probeFrame = new VideoFrame(probeCanvas, { timestamp: 0 });
-        testEncoder.encode(probeFrame, { keyFrame: true });
-        probeFrame.close();
+        const f1 = new VideoFrame(probeCanvas, { timestamp: 0 });
+        testEncoder.encode(f1, { keyFrame: true });
+        f1.close();
+        const f2 = new VideoFrame(probeCanvas, { timestamp: 33333 });
+        testEncoder.encode(f2, { keyFrame: false });
+        f2.close();
         testEncoder.flush().then(() => {
           clearTimeout(timer);
           try { testEncoder?.close(); } catch {}
@@ -589,17 +603,18 @@ export async function renderVideoClientSide(
             bitrate: tier.bitrate,
             framerate: candidateFps,
             hardwareAcceleration: accel,
-            avc: { format: 'avc' }
+            ...(tier.muxCodec === 'avc' ? { avc: { format: 'avc' } } : {})
           };
           const ok = await probeEncoderConfig(testCfg);
           if (ok) {
             selectedEncoderConfig = testCfg;
+            selectedMuxCodec = tier.muxCodec;
             videoW = tier.w;
             videoH = tier.h;
             bitrateBps = tier.bitrate;
             initialCodec = codecStr;
             fps = candidateFps;
-            console.log(`[ClientRender] 已通过真实帧预检，匹配客户端最佳编码配置: ${codecStr} ${videoW}x${videoH} @${fps}fps (${accel})`);
+            console.log(`[ClientRender] 已通过真实帧预检，匹配客户端最佳编码配置: ${codecStr} (${selectedMuxCodec}) ${videoW}x${videoH} @${fps}fps (${accel})`);
             break outerLoop;
           }
         }
@@ -692,7 +707,7 @@ export async function renderVideoClientSide(
   const muxerConfig: any = {
     target: new ArrayBufferTarget(),
     video: {
-      codec: 'avc',
+      codec: selectedMuxCodec,
       width: videoW,
       height: videoH,
     },
@@ -712,8 +727,10 @@ export async function renderVideoClientSide(
 
   let encodeError: any = null;
   let hasReceivedDecoderConfig = false;
+  let encodedChunkCount = 0;
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
+      encodedChunkCount++;
       let safeMeta: EncodedVideoChunkMetadata | undefined = meta;
       if (meta && meta.decoderConfig) {
         hasReceivedDecoderConfig = true;
@@ -727,7 +744,12 @@ export async function renderVideoClientSide(
           decoderConfig: {
             ...dc,
             colorSpace: (validPrimaries && validTransfer && validMatrix)
-              ? cs
+              ? {
+                  primaries: cs.primaries,
+                  transfer: cs.transfer,
+                  matrix: cs.matrix,
+                  fullRange: Boolean(cs.fullRange)
+                }
               : {
                   primaries: 'bt709',
                   transfer: 'bt709',
@@ -744,6 +766,7 @@ export async function renderVideoClientSide(
             codec: initialCodec,
             codedWidth: videoW,
             codedHeight: videoH,
+            description: new Uint8Array(0),
             colorSpace: {
               primaries: 'bt709',
               transfer: 'bt709',
@@ -767,7 +790,7 @@ export async function renderVideoClientSide(
     height: videoH,
     bitrate: bitrateBps,
     framerate: fps,
-    avc: { format: 'avc' }
+    ...(selectedMuxCodec === 'avc' ? { avc: { format: 'avc' } } : {})
   };
 
   try {
@@ -972,6 +995,10 @@ export async function renderVideoClientSide(
   }
 
   encoder.close();
+
+  if (encodedChunkCount === 0) {
+    throw new Error(`客户端浏览器编码器未能输出任何视频帧 (${config.codec} ${videoW}x${videoH} @${fps}fps)。请按 Ctrl+F5 强制刷新页面或检查浏览器硬件加速设置。`);
+  }
 
   // If we have client-side audio, encode and flush audio chunks now
   if (hasAudio && audioBuffer && audioEncoder) {
