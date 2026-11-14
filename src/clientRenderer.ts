@@ -322,6 +322,15 @@ export async function renderVideoClientSide(
     videoQualityMode?: 'highSharpen' | 'standard';
   }
 ): Promise<Blob> {
+  let currentStage = 'init_check';
+  const diagLogs: string[] = [];
+  const logDiag = (msg: string) => {
+    diagLogs.push(msg);
+    console.log(`[ClientRender-Diag] ${msg}`);
+  };
+
+  try {
+  logDiag(`UA=${typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown'}, secure=${typeof window !== 'undefined' ? window.isSecureContext : 'unknown'}, VideoEncoder=${typeof VideoEncoder}`);
   if (typeof VideoEncoder === 'undefined') {
     throw new Error('Your browser does not support the WebCodecs API (VideoEncoder). Please use Chrome, Edge, or update your browser.');
   }
@@ -728,58 +737,70 @@ export async function renderVideoClientSide(
   let encodeError: any = null;
   let hasReceivedDecoderConfig = false;
   let encodedChunkCount = 0;
+  currentStage = 'create_video_encoder';
+  logDiag(`muxerCreated(codec=${selectedMuxCodec}, ${videoW}x${videoH}, fps=${fps}, selectedCfg=${selectedEncoderConfig ? selectedEncoderConfig.codec : 'none-fallback'})`);
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
-      encodedChunkCount++;
-      let safeMeta: EncodedVideoChunkMetadata | undefined = meta;
-      if (meta && meta.decoderConfig) {
-        hasReceivedDecoderConfig = true;
-        const dc = meta.decoderConfig;
-        const cs = dc.colorSpace;
-        const validPrimaries = cs?.primaries && ['bt709', 'bt470bg', 'smpte170m'].includes(cs.primaries);
-        const validTransfer = cs?.transfer && ['bt709', 'smpte170m', 'iec61966-2-1'].includes(cs.transfer);
-        const validMatrix = cs?.matrix && ['rgb', 'bt709', 'bt470bg', 'smpte170m'].includes(cs.matrix);
-        safeMeta = {
-          ...meta,
-          decoderConfig: {
-            ...dc,
-            colorSpace: (validPrimaries && validTransfer && validMatrix)
-              ? {
-                  primaries: cs.primaries,
-                  transfer: cs.transfer,
-                  matrix: cs.matrix,
-                  fullRange: Boolean(cs.fullRange)
-                }
-              : {
-                  primaries: 'bt709',
-                  transfer: 'bt709',
-                  matrix: 'bt709',
-                  fullRange: false
-                }
-          }
-        };
-      } else if (!hasReceivedDecoderConfig) {
-        hasReceivedDecoderConfig = true;
-        safeMeta = {
-          ...(meta || {}),
-          decoderConfig: {
-            codec: initialCodec,
-            codedWidth: videoW,
-            codedHeight: videoH,
-            description: new Uint8Array(0),
-            colorSpace: {
-              primaries: 'bt709',
-              transfer: 'bt709',
-              matrix: 'bt709',
-              fullRange: false
+      try {
+        currentStage = `encoder_output_chunk_${encodedChunkCount}`;
+        encodedChunkCount++;
+        let safeMeta: EncodedVideoChunkMetadata | undefined = meta;
+        if (encodedChunkCount === 1) {
+          logDiag(`firstChunk(type=${chunk?.type}, bytes=${chunk?.byteLength}, hasMeta=${Boolean(meta)}, hasDC=${Boolean(meta?.decoderConfig)}, cs=${JSON.stringify(meta?.decoderConfig?.colorSpace || null)})`);
+        }
+        if (meta && meta.decoderConfig) {
+          hasReceivedDecoderConfig = true;
+          const dc = meta.decoderConfig;
+          const cs = dc.colorSpace;
+          const validPrimaries = cs?.primaries && ['bt709', 'bt470bg', 'smpte170m'].includes(cs.primaries);
+          const validTransfer = cs?.transfer && ['bt709', 'smpte170m', 'iec61966-2-1'].includes(cs.transfer);
+          const validMatrix = cs?.matrix && ['rgb', 'bt709', 'bt470bg', 'smpte170m'].includes(cs.matrix);
+          safeMeta = {
+            ...meta,
+            decoderConfig: {
+              ...dc,
+              colorSpace: (validPrimaries && validTransfer && validMatrix)
+                ? {
+                    primaries: cs.primaries,
+                    transfer: cs.transfer,
+                    matrix: cs.matrix,
+                    fullRange: Boolean(cs.fullRange)
+                  }
+                : {
+                    primaries: 'bt709',
+                    transfer: 'bt709',
+                    matrix: 'bt709',
+                    fullRange: false
+                  }
             }
-          }
-        };
+          };
+        } else if (!hasReceivedDecoderConfig) {
+          hasReceivedDecoderConfig = true;
+          safeMeta = {
+            ...(meta || {}),
+            decoderConfig: {
+              codec: initialCodec,
+              codedWidth: videoW,
+              codedHeight: videoH,
+              description: new Uint8Array(0),
+              colorSpace: {
+                primaries: 'bt709',
+                transfer: 'bt709',
+                matrix: 'bt709',
+                fullRange: false
+              }
+            }
+          };
+        }
+        muxer.addVideoChunk(chunk, safeMeta);
+      } catch (outErr: any) {
+        logDiag(`outputCallbackError: ${outErr?.message || outErr}`);
+        encodeError = outErr;
       }
-      muxer.addVideoChunk(chunk, safeMeta);
     },
     error: (e) => {
       console.error('VideoEncoder error:', e);
+      logDiag(`encoderErrorCallback: ${(e as any)?.message || e}`);
       encodeError = e;
     }
   });
@@ -960,6 +981,7 @@ export async function renderVideoClientSide(
     }
 
     // Submit frame to encoder
+    currentStage = `encode_frame_${f + 1}_of_${totalFrames}`;
     if (encodeError) {
       throw new Error(`硬件编码器在第 ${f + 1}/${totalFrames} 帧发生错误: ${encodeError.message || encodeError}`);
     }
@@ -1042,6 +1064,8 @@ export async function renderVideoClientSide(
     }
   }
 
+  currentStage = 'muxer_finalize';
+  logDiag(`beforeFinalize(encodedChunks=${encodedChunkCount}, hasDC=${hasReceivedDecoderConfig})`);
   onProgress({ status: 'running', progress: 98, message: '正在组织并封包最终 MP4 文件...' });
   muxer.finalize();
 
@@ -1058,4 +1082,9 @@ export async function renderVideoClientSide(
   const finalBlob = new Blob([buffer], { type: 'video/mp4' });
   (finalBlob as any).isAudioMerged = hasAudio;
   return finalBlob;
+  } catch (err: any) {
+    const detailedMsg = `${err?.message || String(err)}\n[阶段]: ${currentStage}\n[诊断日志]: ${diagLogs.join(' | ')}\n[堆栈]: ${err?.stack || '无堆栈'}`;
+    console.error('[ClientRender] Full diagnostic error:', detailedMsg);
+    throw new Error(detailedMsg);
+  }
 }

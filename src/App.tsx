@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Plus, Minus, Trash2, Upload, Settings, X, History, Image as ImageIcon, Download, ExternalLink, List as ListIcon, CheckCircle2, Clock, PlayCircle, Edit2, Camera, ChevronDown, ChevronUp, Film, Scissors, Mic, MicOff, Paintbrush, Target, Sparkles, Crop, Share2, Calendar, Link, Eye, User, Chrome, FolderPlus, Folder, Search, Music, Cpu, CheckSquare, Square, Grid } from 'lucide-react';
 import ImageEditor from './ImageEditor';
 import VideoEditor, { VideoTask } from './VideoEditor';
+import { renderVideoClientSide } from './clientRenderer';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { Login } from './components/Login';
 import { ImageCropper } from './components/ImageCropper';
@@ -3318,8 +3319,6 @@ function MainApp() {
 
                       // 2. Sequential execution loop (One finishes, then next begins, never concurrent!)
                       (async () => {
-                        const { renderVideoClientSide } = await import('./clientRenderer');
-
                         for (const job of jobsToRender) {
                           try {
                             // Update job to active rendering state
@@ -3391,6 +3390,9 @@ function MainApp() {
                             }
                           } catch (err: any) {
                             console.error(`Local render failed for job ${job.id}:`, err);
+                            const fullErrorDetail = err?.stack && !String(err.message || '').includes('[堆栈]')
+                              ? `${err.message || String(err)}\n[Stack]: ${err.stack}`
+                              : (err?.message || String(err));
                             
                             // Send error report to the server to display in command line logs and save to DB
                             try {
@@ -3399,7 +3401,7 @@ function MainApp() {
                                 headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({
                                   jobId: job.id,
-                                  error: err.message || String(err)
+                                  error: fullErrorDetail
                                 })
                               });
                             } catch (reportErr) {
@@ -3409,7 +3411,7 @@ function MainApp() {
                             setVideoJobs(prev => prev.map(j => j.id === job.id ? { 
                               ...j, 
                               status: 'error' as any, 
-                              statusMessage: `渲染失败: ${err.message}` 
+                              statusMessage: `渲染失败: ${fullErrorDetail}` 
                             } : j));
                           }
                         }
