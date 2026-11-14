@@ -696,7 +696,17 @@ export async function renderVideoClientSide(
   if (hasAudio) {
     try {
       audioEncoder = new AudioEncoder({
-        output: (chunk, meta) => muxerInstance && muxerInstance.addAudioChunk(chunk, meta),
+        output: (chunk, meta) => {
+          if (!muxerInstance) return;
+          if (typeof chunk.duration === 'number' && Number.isFinite(chunk.duration) && chunk.duration >= 0) {
+            muxerInstance.addAudioChunk(chunk, meta);
+          } else {
+            const data = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(data);
+            const fallbackAudioDur = Math.round((1024 / targetSampleRate) * 1_000_000);
+            muxerInstance.addAudioChunkRaw(data, chunk.type, Math.max(0, chunk.timestamp || 0), fallbackAudioDur, meta);
+          }
+        },
         error: (e) => {
           console.error('[ClientRender] AudioEncoder error:', e);
         }
@@ -792,7 +802,17 @@ export async function renderVideoClientSide(
             }
           };
         }
-        muxer.addVideoChunk(chunk, safeMeta);
+        if (typeof chunk.duration === 'number' && Number.isFinite(chunk.duration) && chunk.duration >= 0) {
+          muxer.addVideoChunk(chunk, safeMeta);
+        } else {
+          const rawData = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(rawData);
+          const safeTimestamp = (typeof chunk.timestamp === 'number' && Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0)
+            ? chunk.timestamp
+            : Math.round((encodedChunkCount - 1) * frameDurationUs);
+          const safeDuration = Math.max(1, Math.round(frameDurationUs));
+          muxer.addVideoChunkRaw(rawData, chunk.type, safeTimestamp, safeDuration, safeMeta);
+        }
       } catch (outErr: any) {
         logDiag(`outputCallbackError: ${outErr?.message || outErr}`);
         encodeError = outErr;
@@ -986,7 +1006,10 @@ export async function renderVideoClientSide(
       throw new Error(`硬件编码器在第 ${f + 1}/${totalFrames} 帧发生错误: ${encodeError.message || encodeError}`);
     }
 
-    const videoFrame = new VideoFrame(canvas, { timestamp: timestampUs });
+    const videoFrame = new VideoFrame(canvas, {
+      timestamp: Math.round(timestampUs),
+      duration: Math.max(1, Math.round(frameDurationUs))
+    });
     encoder.encode(videoFrame, { keyFrame: f % 30 === 0 });
     videoFrame.close();
 
