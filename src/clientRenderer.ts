@@ -448,6 +448,165 @@ export async function renderVideoClientSide(
     initialCodec = 'avc1.64002a';
   }
 
+  // 探测当前客户端显卡/浏览器真正支持的 VideoEncoder 配置（防止因不支持 4K/2K 或特定 Level 导致 0 帧输出并触发 decoderConfig.colorSpace 为 null）
+  const computeResolutionPair = (targetBase: number) => {
+    let w = 1080;
+    let h = 1440;
+    if (firstImgWidth >= firstImgHeight) {
+      if (targetBase >= 2000) {
+        w = targetBase;
+        h = Math.round((targetBase / aspect) / 2) * 2;
+      } else {
+        h = targetBase;
+        w = Math.round((targetBase * aspect) / 2) * 2;
+      }
+    } else {
+      if (targetBase >= 2000) {
+        h = targetBase;
+        w = Math.round((targetBase * aspect) / 2) * 2;
+      } else {
+        w = targetBase;
+        h = Math.round((targetBase / aspect) / 2) * 2;
+      }
+    }
+    return { w: Math.max(2, w), h: Math.max(2, h) };
+  };
+
+  const resTiers: { w: number; h: number; bitrate: number; codecs: string[] }[] = [
+    {
+      w: videoW,
+      h: videoH,
+      bitrate: bitrateBps,
+      codecs: [initialCodec, 'avc1.640034', 'avc1.640032', 'avc1.64002a', 'avc1.4d402a', 'avc1.42e02a']
+    }
+  ];
+  if (Math.max(videoW, videoH) > 2560) {
+    const r2k = computeResolutionPair(2560);
+    resTiers.push({
+      w: r2k.w,
+      h: r2k.h,
+      bitrate: videoQualityMode === 'highSharpen' ? 25_000_000 : 18_000_000,
+      codecs: ['avc1.640032', 'avc1.64002a', 'avc1.4d402a', 'avc1.42e02a']
+    });
+  }
+  if (Math.max(videoW, videoH) > 1920) {
+    const r1080 = computeResolutionPair(1080);
+    // 确保不超过标准 Level 4.0/4.2 硬件编码器常见的 1920x1080 像素上限
+    let w1080 = r1080.w;
+    let h1080 = r1080.h;
+    if (Math.max(w1080, h1080) > 1920) {
+      const scale = 1920 / Math.max(w1080, h1080);
+      w1080 = Math.round((w1080 * scale) / 2) * 2;
+      h1080 = Math.round((h1080 * scale) / 2) * 2;
+    }
+    resTiers.push({
+      w: w1080,
+      h: h1080,
+      bitrate: videoQualityMode === 'highSharpen' ? 15_000_000 : 8_000_000,
+      codecs: ['avc1.64002a', 'avc1.4d4029', 'avc1.42e029', 'avc1.42001f']
+    });
+  }
+  const r720 = computeResolutionPair(720);
+  resTiers.push({
+    w: r720.w,
+    h: r720.h,
+    bitrate: 6_000_000,
+    codecs: ['avc1.64001f', 'avc1.4d401f', 'avc1.42e01f', 'avc1.42001f']
+  });
+
+  let selectedEncoderConfig: VideoEncoderConfig | null = null;
+  // 通过真实 1 帧试编预检（Probe Encode）探测客户端显卡真正能成功输出 decoderConfig 的最高分辨率与编码参数
+  // （许多核显/办公电脑 H.264 硬件编码器不支持竖屏 height=3840/2560，isConfigSupported 虽返回 true 但实际编码会 0 帧输出并导致 mp4-muxer 读取 null.colorSpace 报错）
+  const probeEncoderConfig = async (testCfg: VideoEncoderConfig): Promise<boolean> => {
+    if (typeof VideoEncoder.isConfigSupported === 'function') {
+      try {
+        const sup = await VideoEncoder.isConfigSupported(testCfg);
+        if (!sup || !sup.supported) return false;
+      } catch {
+        return false;
+      }
+    }
+    return new Promise<boolean>((resolve) => {
+      let gotValidChunk = false;
+      let testEncoder: VideoEncoder | null = null;
+      const timer = setTimeout(() => {
+        try { testEncoder?.close(); } catch {}
+        resolve(false);
+      }, 1500);
+
+      try {
+        testEncoder = new VideoEncoder({
+          output: (_chunk, meta) => {
+            if (meta && meta.decoderConfig) {
+              gotValidChunk = true;
+            }
+          },
+          error: () => {
+            clearTimeout(timer);
+            try { testEncoder?.close(); } catch {}
+            resolve(false);
+          }
+        });
+        testEncoder.configure(testCfg);
+        const probeCanvas = document.createElement('canvas');
+        probeCanvas.width = testCfg.width;
+        probeCanvas.height = testCfg.height;
+        const pCtx = probeCanvas.getContext('2d');
+        if (pCtx) {
+          pCtx.fillStyle = '#000000';
+          pCtx.fillRect(0, 0, testCfg.width, testCfg.height);
+        }
+        const probeFrame = new VideoFrame(probeCanvas, { timestamp: 0 });
+        testEncoder.encode(probeFrame, { keyFrame: true });
+        probeFrame.close();
+        testEncoder.flush().then(() => {
+          clearTimeout(timer);
+          try { testEncoder?.close(); } catch {}
+          resolve(gotValidChunk);
+        }).catch(() => {
+          clearTimeout(timer);
+          try { testEncoder?.close(); } catch {}
+          resolve(false);
+        });
+      } catch {
+        clearTimeout(timer);
+        try { testEncoder?.close(); } catch {}
+        resolve(false);
+      }
+    });
+  };
+
+  outerLoop:
+  for (const tier of resTiers) {
+    const fpsCandidates = fps > 30 ? [fps, 30] : [fps];
+    for (const candidateFps of fpsCandidates) {
+      for (const codecStr of tier.codecs) {
+        for (const accel of ['no-preference', 'prefer-hardware', 'prefer-software'] as const) {
+          const testCfg: VideoEncoderConfig = {
+            codec: codecStr,
+            width: tier.w,
+            height: tier.h,
+            bitrate: tier.bitrate,
+            framerate: candidateFps,
+            hardwareAcceleration: accel,
+            avc: { format: 'avc' }
+          };
+          const ok = await probeEncoderConfig(testCfg);
+          if (ok) {
+            selectedEncoderConfig = testCfg;
+            videoW = tier.w;
+            videoH = tier.h;
+            bitrateBps = tier.bitrate;
+            initialCodec = codecStr;
+            fps = candidateFps;
+            console.log(`[ClientRender] 已通过真实帧预检，匹配客户端最佳编码配置: ${codecStr} ${videoW}x${videoH} @${fps}fps (${accel})`);
+            break outerLoop;
+          }
+        }
+      }
+    }
+  }
+
   // Pre-create high-quality texture buffers (ImageBitmaps with bufferScale = 1.2)
   const texturesMap = new Map<string, ImageBitmap>();
   const bufferScale = 1.2;
@@ -552,47 +711,81 @@ export async function renderVideoClientSide(
   muxerInstance = muxer;
 
   let encodeError: any = null;
+  let hasReceivedDecoderConfig = false;
   const encoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    output: (chunk, meta) => {
+      let safeMeta: EncodedVideoChunkMetadata | undefined = meta;
+      if (meta && meta.decoderConfig) {
+        hasReceivedDecoderConfig = true;
+        const dc = meta.decoderConfig;
+        const cs = dc.colorSpace;
+        const validPrimaries = cs?.primaries && ['bt709', 'bt470bg', 'smpte170m'].includes(cs.primaries);
+        const validTransfer = cs?.transfer && ['bt709', 'smpte170m', 'iec61966-2-1'].includes(cs.transfer);
+        const validMatrix = cs?.matrix && ['rgb', 'bt709', 'bt470bg', 'smpte170m'].includes(cs.matrix);
+        safeMeta = {
+          ...meta,
+          decoderConfig: {
+            ...dc,
+            colorSpace: (validPrimaries && validTransfer && validMatrix)
+              ? cs
+              : {
+                  primaries: 'bt709',
+                  transfer: 'bt709',
+                  matrix: 'bt709',
+                  fullRange: false
+                }
+          }
+        };
+      } else if (!hasReceivedDecoderConfig) {
+        hasReceivedDecoderConfig = true;
+        safeMeta = {
+          ...(meta || {}),
+          decoderConfig: {
+            codec: initialCodec,
+            codedWidth: videoW,
+            codedHeight: videoH,
+            colorSpace: {
+              primaries: 'bt709',
+              transfer: 'bt709',
+              matrix: 'bt709',
+              fullRange: false
+            }
+          }
+        };
+      }
+      muxer.addVideoChunk(chunk, safeMeta);
+    },
     error: (e) => {
       console.error('VideoEncoder error:', e);
       encodeError = e;
     }
   });
 
-  const config = {
+  const config: VideoEncoderConfig = selectedEncoderConfig || {
     codec: initialCodec,
     width: videoW,
     height: videoH,
     bitrate: bitrateBps,
-    framerate: fps
+    framerate: fps,
+    avc: { format: 'avc' }
   };
 
   try {
     encoder.configure(config);
   } catch (err) {
-    console.warn(`Failed to configure VideoEncoder with profile ${initialCodec}, trying standard High Profile...`, err);
+    console.warn(`Failed to configure VideoEncoder with profile ${config.codec}, trying standard High Profile...`, err);
     try {
-      config.codec = 'avc1.64002a';
-      encoder.configure(config);
+      encoder.configure({ ...config, codec: 'avc1.64002a', avc: { format: 'avc' } });
     } catch (err1) {
       console.warn('Failed to configure with standard High Profile, trying Main Profile...', err1);
       try {
-        config.codec = 'avc1.4d4029';
-        encoder.configure(config);
+        encoder.configure({ ...config, codec: 'avc1.4d4029', avc: { format: 'avc' } });
       } catch (err2) {
         console.warn('Failed to configure with Main Profile, trying Baseline Profile...', err2);
         try {
-          config.codec = 'avc1.42e029';
-          encoder.configure(config);
+          encoder.configure({ ...config, codec: 'avc1.42e029', avc: { format: 'avc' } });
         } catch (err3) {
-          console.error('Failed to configure with H.264 profiles, trying VP9...', err3);
-          try {
-            config.codec = 'vp09.00.10.08';
-            encoder.configure(config);
-          } catch (err4) {
-            throw new Error('您的浏览器不支持 H.264 或 VP9 硬件编码，请确保启用了 GPU 硬件加速并使用最新 Chrome/Edge 浏览器。');
-          }
+          throw new Error('您的浏览器不支持 H.264 编码，请确保启用了硬件加速并使用最新 Chrome/Edge 浏览器。');
         }
       }
     }
