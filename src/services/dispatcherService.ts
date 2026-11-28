@@ -278,93 +278,150 @@ export class DispatcherService {
              console.log(`[Dispatcher] Task ${task.id} is VIDEO, forcing server dispatch.`);
          } else if (task.type === 'ai_video') {
              const user = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(task.user_id) as { role: string; bound_worker_id?: string } | undefined;
-             if (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id') {
-                 this.dispatchAiVideoToWorker(user.bound_worker_id, task, taskData);
-                 continue;
+             const executionTarget = taskData.executionTarget;
+             if (executionTarget === 'server') {
+                 if (user?.role !== 'admin') continue;
+                 console.log(`[Dispatcher] AI Video task ${task.id} explicitly set to SERVER by admin.`);
+             } else {
+                 const targetWorkerId =
+                   (typeof taskData.targetWorkerId === 'string' && taskData.targetWorkerId && taskData.targetWorkerId !== 'local-server-id')
+                     ? taskData.targetWorkerId
+                     : (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : null);
+                 if (targetWorkerId) {
+                     this.dispatchAiVideoToWorker(targetWorkerId, task, taskData);
+                     continue;
+                 }
+                 if (executionTarget === 'local' || user?.role !== 'admin') continue;
              }
-             if (user?.role !== 'admin') continue;
          } else {
-             console.log(`[Dispatcher] Task ${task.id} (${task.type}) strategy: ${strategy}`);
-             
-             // Resolve bound worker first
-             const userRow = db.prepare('SELECT bound_worker_id FROM users WHERE id = ?').get(task.user_id) as any;
-             const boundWorkerId = userRow ? userRow.bound_worker_id : null;
+             const userRow = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(task.user_id) as { role: string; bound_worker_id?: string } | undefined;
+             const executionTarget = taskData.executionTarget;
 
-             if (boundWorkerId) {
-                 const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(boundWorkerId) as any;
-                 if (worker && worker.status === 'idle') {
-                     // Find socket
-                     let targetSocketId: string | null = null;
-                     for (const [sid, token] of this.connectedWorkers.entries()) {
-                         if (token === worker.token) { targetSocketId = sid; break; }
-                     }
+             if (executionTarget === 'server') {
+                 if (userRow?.role !== 'admin') {
+                     continue;
+                 }
+                 console.log(`[Dispatcher] Image task ${task.id} explicitly set to SERVER by admin.`);
+             } else if (executionTarget === 'local') {
+                 const targetWorkerId =
+                   (typeof taskData.targetWorkerId === 'string' && taskData.targetWorkerId && taskData.targetWorkerId !== 'local-server-id')
+                     ? taskData.targetWorkerId
+                     : (userRow?.bound_worker_id && userRow.bound_worker_id !== 'local-server-id' ? userRow.bound_worker_id : null);
 
-                     if (targetSocketId) {
-                         const socket = this.io!.sockets.sockets.get(targetSocketId);
-                         const serverUrl = this.getServerUrl(socket);
-                         const taskPayload = {
-                             data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
-                             id: task.id, 
-                             userId: task.user_id,
-                             serverUrl: serverUrl
-                         };
+                 if (targetWorkerId) {
+                     const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(targetWorkerId) as any;
+                     if (worker && worker.status === 'idle') {
+                         let targetSocketId: string | null = null;
+                         for (const [sid, token] of this.connectedWorkers.entries()) {
+                             if (token === worker.token) { targetSocketId = sid; break; }
+                         }
+                         if (targetSocketId) {
+                             const socket = this.io!.sockets.sockets.get(targetSocketId);
+                             const serverUrl = this.getServerUrl(socket);
+                             const taskPayload = {
+                                 data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
+                                 id: task.id,
+                                 userId: task.user_id,
+                                 serverUrl
+                             };
 
-                         db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
-                         db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
-                         this.io!.to(targetSocketId).emit('run_task', taskPayload);
-                         console.log(`[Dispatcher] -> Dispatched task ${task.id} to BOUND WORKER ${worker.name}`);
-                         dispatched = true;
-                         runningImageCount++;
+                             db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
+                             db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
+                             this.io!.to(targetSocketId).emit('run_task', taskPayload);
+                             console.log(`[Dispatcher] -> Dispatched LOCAL task ${task.id} to client ${worker.name}`);
+                             dispatched = true;
+                             runningImageCount++;
+                         }
                      }
                  }
-                 
-                 // If bound but worker is currently offline or busy, hold the task in queue
+                 // Never silently fall back to server when user requested local execution
                  if (!dispatched) {
-                     console.log(`[Dispatcher] Task ${task.id} is bound to worker ${boundWorkerId} which is currently offline or busy. Holding in queue.`);
-                     dispatched = true; // Mark as handled to prevent local server fallback
-                     continue; // Skip next fallback handling
+                     dispatched = true;
+                     continue;
                  }
-             } else if (strategy === 'worker' || strategy === 'all') {
-                const idleWorkers = db.prepare('SELECT * FROM workers WHERE status = ?').all('idle') as any[];
-                const matchedWorker = idleWorkers.find(w => {
-                    try {
-                        const caps = JSON.parse(w.capabilities);
-                        return Array.isArray(caps) && caps.includes('gemini_image');
-                    } catch(e) { return false; }
-                });
+             } else {
+                 console.log(`[Dispatcher] Task ${task.id} (${task.type}) strategy: ${strategy}`);
+                 const boundWorkerId = userRow ? userRow.bound_worker_id : null;
 
-                if (matchedWorker) {
-                    // Find socket
-                    let targetSocketId: string | null = null;
-                    for (const [sid, token] of this.connectedWorkers.entries()) {
-                        if (token === matchedWorker.token) { targetSocketId = sid; break; }
+                 if (boundWorkerId) {
+                     const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(boundWorkerId) as any;
+                     if (worker && worker.status === 'idle') {
+                         let targetSocketId: string | null = null;
+                         for (const [sid, token] of this.connectedWorkers.entries()) {
+                             if (token === worker.token) { targetSocketId = sid; break; }
+                         }
+
+                         if (targetSocketId) {
+                             const socket = this.io!.sockets.sockets.get(targetSocketId);
+                             const serverUrl = this.getServerUrl(socket);
+                             const taskPayload = {
+                                 data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
+                                 id: task.id, 
+                                 userId: task.user_id,
+                                 serverUrl: serverUrl
+                             };
+
+                             db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
+                             db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
+                             this.io!.to(targetSocketId).emit('run_task', taskPayload);
+                             console.log(`[Dispatcher] -> Dispatched task ${task.id} to BOUND WORKER ${worker.name}`);
+                             dispatched = true;
+                             runningImageCount++;
+                         }
+                     }
+                     
+                     if (!dispatched) {
+                         console.log(`[Dispatcher] Task ${task.id} is bound to worker ${boundWorkerId} which is currently offline or busy. Holding in queue.`);
+                         dispatched = true;
+                         continue;
+                     }
+                 } else if (strategy === 'worker' || strategy === 'all') {
+                    const idleWorkers = db.prepare('SELECT * FROM workers WHERE status = ?').all('idle') as any[];
+                    const matchedWorker = idleWorkers.find(w => {
+                        try {
+                            const caps = JSON.parse(w.capabilities);
+                            return Array.isArray(caps) && caps.includes('gemini_image');
+                        } catch(e) { return false; }
+                    });
+
+                    if (matchedWorker) {
+                        let targetSocketId: string | null = null;
+                        for (const [sid, token] of this.connectedWorkers.entries()) {
+                            if (token === matchedWorker.token) { targetSocketId = sid; break; }
+                        }
+
+                        if (targetSocketId) {
+                            const socket = this.io!.sockets.sockets.get(targetSocketId);
+                            const serverUrl = this.getServerUrl(socket);
+                            console.log(`[Dispatcher] Found task ${task.id}, preparing payload with serverUrl: ${serverUrl}`);
+
+                            const taskPayload = {
+                                data: { ...taskData, systemConfig: { ...config, ...(typeof matchedWorker.config === 'string' ? JSON.parse(matchedWorker.config || '{}') : (matchedWorker.config || {})) } },
+                                id: task.id, 
+                                userId: task.user_id,
+                                serverUrl: serverUrl
+                            };
+
+                            db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', matchedWorker.id);
+                            db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', matchedWorker.id, task.id);
+                            this.io!.to(targetSocketId).emit('run_task', taskPayload);
+                            console.log(`[Dispatcher] -> Dispatched task ${task.id} to WORKER ${matchedWorker.name}`);
+                            dispatched = true;
+                            runningImageCount++;
+                        }
                     }
-
-                    if (targetSocketId) {
-                        const socket = this.io!.sockets.sockets.get(targetSocketId);
-                        const serverUrl = this.getServerUrl(socket);
-                        console.log(`[Dispatcher] Found task ${task.id}, preparing payload with serverUrl: ${serverUrl}`);
-
-                        const taskPayload = {
-                            data: { ...taskData, systemConfig: { ...config, ...(typeof matchedWorker.config === 'string' ? JSON.parse(matchedWorker.config || '{}') : (matchedWorker.config || {})) } },
-                            id: task.id, 
-                            userId: task.user_id,
-                            serverUrl: serverUrl
-                        };
-
-                        db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', matchedWorker.id);
-                        db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', matchedWorker.id, task.id);
-                        this.io!.to(targetSocketId).emit('run_task', taskPayload);
-                        console.log(`[Dispatcher] -> Dispatched task ${task.id} to WORKER ${matchedWorker.name}`);
-                        dispatched = true;
-                        runningImageCount++;
-                    }
-                }
+                 }
              }
          }
 
          // Fallback/Direct to local server
-         if (!dispatched && (task.type === 'video' || task.type === 'ai_video' || strategy === 'server' || strategy === 'all')) {
+         const allowServerDispatch =
+           task.type === 'video' ||
+           taskData.executionTarget === 'server' ||
+           (task.type === 'ai_video' && taskData.executionTarget !== 'local') ||
+           (!taskData.executionTarget && (strategy === 'server' || strategy === 'all'));
+
+         if (!dispatched && allowServerDispatch) {
              if (task.type !== 'video' && task.type !== 'ai_video' && runningImageCount >= maxImage) {
                  continue; // Still respect image concurrency
              }

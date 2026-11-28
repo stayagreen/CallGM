@@ -990,6 +990,12 @@ function MainApp() {
   const [availableWorkers, setAvailableWorkers] = useState<any[]>([]);
   const [copiedInstall, setCopiedInstall] = useState(false);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [localClientStatus, setLocalClientStatus] = useState<'checking' | 'connected' | 'offline'>('checking');
+  const [localClientWorkerId, setLocalClientWorkerId] = useState<string>('');
+  const [localClientName, setLocalClientName] = useState<string>('');
+  const [imageExecutionTarget, setImageExecutionTarget] = useState<'local' | 'server'>('local');
+  const [aiVideoExecutionTarget, setAiVideoExecutionTarget] = useState<'local' | 'server'>('local');
+  const [videoExecutionTarget, setVideoExecutionTarget] = useState<'local' | 'server'>('local');
   const [systemConfig, setSystemConfig] = useState<any>({ 
     systemDownloadsDir: '', 
     xhsHomepageUrl: '',
@@ -1307,13 +1313,118 @@ function MainApp() {
 
   const effectiveXhsHomepageUrl = user?.xhs_homepage_url || systemConfig?.xhsHomepageUrl || '';
 
+  const localClientConnectingRef = useRef(false);
+
+  const autoConnectLocalClient = async (silent = true) => {
+    if (!user || localClientConnectingRef.current) return;
+    localClientConnectingRef.current = true;
+    if (!silent) setLocalClientStatus('checking');
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
+      const statusRes = await fetch('http://127.0.0.1:41234/status', {
+        method: 'GET',
+        mode: 'cors',
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      if (!statusRes.ok) {
+        setLocalClientStatus('offline');
+        setLocalClientWorkerId('');
+        return;
+      }
+
+      const statusData = await statusRes.json();
+      if (!statusData?.ok || !statusData?.machineId) {
+        setLocalClientStatus('offline');
+        setLocalClientWorkerId('');
+        return;
+      }
+
+      const pairRes = await fetch('/api/worker/auto-pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machineId: statusData.machineId,
+          hostname: statusData.hostname || ''
+        })
+      });
+
+      if (!pairRes.ok) {
+        setLocalClientStatus('offline');
+        return;
+      }
+
+      const pairData = await pairRes.json();
+      const targetOrigin = window.location.origin;
+
+      const needsConnect =
+        !statusData.connected ||
+        statusData.workerId !== pairData.workerId ||
+        (statusData.serverUrl || '').replace(/\/+$/, '') !== targetOrigin.replace(/\/+$/, '');
+
+      if (needsConnect) {
+        const connectController = new AbortController();
+        const connectTimer = setTimeout(() => connectController.abort(), 6500);
+        try {
+          const connectRes = await fetch('http://127.0.0.1:41234/connect', {
+            method: 'POST',
+            mode: 'cors',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              serverUrl: targetOrigin,
+              workerToken: pairData.workerToken
+            }),
+            signal: connectController.signal
+          });
+          clearTimeout(connectTimer);
+          const connectData = await connectRes.json().catch(() => ({}));
+          setLocalClientStatus(connectData?.connected ? 'connected' : 'checking');
+        } catch {
+          clearTimeout(connectTimer);
+          setLocalClientStatus('checking');
+        }
+      } else {
+        setLocalClientStatus('connected');
+      }
+
+      setLocalClientWorkerId(pairData.workerId || '');
+      setLocalClientName(pairData.workerName || statusData.hostname || '本机');
+      setPersonalBoundWorkerId(pairData.workerId || '');
+      if (pairData.workerId && pairData.workerId !== user.bound_worker_id) {
+        await refreshUser();
+      }
+    } catch {
+      setLocalClientStatus('offline');
+      setLocalClientWorkerId('');
+    } finally {
+      localClientConnectingRef.current = false;
+    }
+  };
+
   useEffect(() => {
     if (user) {
       setPersonalXhsUrl(user.xhs_homepage_url || '');
       setPersonalBoundWorkerId(user.bound_worker_id || '');
+      if (user.role !== 'admin') {
+        setImageExecutionTarget('local');
+        setAiVideoExecutionTarget('local');
+        setVideoExecutionTarget('local');
+      }
       checkAndLaunchCDP();
     }
   }, [user]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    void autoConnectLocalClient(true);
+    const timer = setInterval(() => {
+      void autoConnectLocalClient(true);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [user?.id]);
 
   useEffect(() => {
     if (showProfileModal) {
@@ -2924,16 +3035,151 @@ function MainApp() {
     await handlePasteImageItems(items);
   };
 
+  const renderExecutionTargetBar = (kind: 'image' | 'ai_video' | 'video') => {
+    const isAdmin = user?.role === 'admin';
+    const rawTarget =
+      kind === 'image'
+        ? imageExecutionTarget
+        : kind === 'ai_video'
+          ? aiVideoExecutionTarget
+          : videoExecutionTarget;
+    const effectiveTarget: 'local' | 'server' = isAdmin ? rawTarget : 'local';
+
+    const setTarget = (next: 'local' | 'server') => {
+      if (!isAdmin) return;
+      if (kind === 'image') setImageExecutionTarget(next);
+      else if (kind === 'ai_video') setAiVideoExecutionTarget(next);
+      else setVideoExecutionTarget(next);
+    };
+
+    const labels =
+      kind === 'image'
+        ? { title: '生图位置', local: '本机生图', server: '服务器生图' }
+        : kind === 'ai_video'
+          ? { title: '执行位置', local: '本机执行', server: '服务器执行' }
+          : { title: '渲染位置', local: '本机渲染', server: '服务器渲染' };
+
+    const hasBoundFallback = Boolean(user?.bound_worker_id && user.bound_worker_id !== 'local-server-id');
+
+    return (
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50/90 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs font-bold text-gray-600">{labels.title}：</span>
+          {isAdmin ? (
+            <div className="inline-flex rounded-lg bg-white p-1 border border-gray-200 shadow-xs">
+              <button
+                type="button"
+                onClick={() => setTarget('local')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-md transition cursor-pointer ${
+                  effectiveTarget === 'local'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-gray-600 hover:text-gray-900 hover:bg-gray-50'
+                }`}
+              >
+                {labels.local}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTarget('server')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-md transition cursor-pointer ${
+                  effectiveTarget === 'server'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-gray-600 hover:text-gray-900 hover:bg-gray-50'
+                }`}
+              >
+                {labels.server}
+              </button>
+            </div>
+          ) : (
+            <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 text-xs font-bold">
+              {labels.local}（默认）
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          {effectiveTarget === 'server' ? (
+            <span className="inline-flex items-center gap-1.5 text-indigo-700 font-medium">
+              <span className="w-2 h-2 rounded-full bg-indigo-500" />
+              由服务器自动排队执行
+            </span>
+          ) : kind === 'video' ? (
+            <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              浏览器本机直接渲染
+            </span>
+          ) : localClientStatus === 'connected' ? (
+            <span
+              className="inline-flex items-center gap-1.5 text-emerald-700 font-medium"
+              title={localClientName ? `当前本机设备：${localClientName}` : '本机客户端已自动连接'}
+            >
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              本机已自动连接
+            </span>
+          ) : localClientStatus === 'checking' ? (
+            <span className="inline-flex items-center gap-1.5 text-gray-500 font-medium">
+              <span className="w-2 h-2 rounded-full bg-gray-400 animate-pulse" />
+              正在连接本机...
+            </span>
+          ) : hasBoundFallback ? (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-blue-700 font-medium">
+                <span className="w-2 h-2 rounded-full bg-blue-500" />
+                将发送至已绑定的本机客户端
+              </span>
+              <button
+                type="button"
+                onClick={() => void autoConnectLocalClient(false)}
+                className="text-blue-600 hover:text-blue-800 underline font-medium cursor-pointer"
+              >
+                重新检测
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium">
+                <span className="w-2 h-2 rounded-full bg-amber-500" />
+                未检测到本机客户端
+              </span>
+              <button
+                type="button"
+                onClick={() => void autoConnectLocalClient(false)}
+                className="text-blue-600 hover:text-blue-800 underline font-medium cursor-pointer"
+              >
+                重试连接
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const handleExecute = async () => {
     const validTasks = tasks.filter(t => t.prompt.trim() !== '');
     if (validTasks.length === 0) {
       alert('没有有效的任务！');
       return;
     }
-    
-    // setIsExecuting(true); // 不再禁用按钮，允许连续提交
-    
-    // 创建一个乐观UI的任务记录
+
+    const effectiveTarget: 'local' | 'server' =
+      user?.role === 'admin' ? imageExecutionTarget : 'local';
+    const resolvedWorkerId =
+      effectiveTarget === 'local'
+        ? (localClientWorkerId || (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : ''))
+        : '';
+
+    if (effectiveTarget === 'local' && !resolvedWorkerId) {
+      alert(
+        user?.role === 'admin'
+          ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「服务器生图」。'
+          : '未检测到本机客户端连接，请先在本机启动客户端后重试。'
+      );
+      return;
+    }
+
+    const previousTasks = [...tasks];
+    const previousActiveTaskId = activeTaskId;
     const tempId = `submitting_${Date.now()}`;
     const optimisticJob: Job = {
       id: tempId,
@@ -2943,7 +3189,6 @@ function MainApp() {
       progress: 0
     };
 
-    // 立即更新UI，让用户感觉任务已经提交
     setSubmittingJobs(prev => [optimisticJob, ...prev]);
     setTasks([]);
     setActiveTaskId('');
@@ -2953,20 +3198,29 @@ function MainApp() {
       const response = await fetch('/api/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tasks: validTasks }),
+        body: JSON.stringify({
+          tasks: validTasks,
+          executionTarget: effectiveTarget,
+          targetWorkerId: resolvedWorkerId || undefined
+        }),
       });
 
       if (response.ok) {
-        // 提交成功后，触发一次刷新，并移除乐观UI记录
         await fetchJobs();
       } else {
-        alert('任务提交失败，请检查网络');
+        const error = await response.json().catch(() => ({}));
+        setTasks(previousTasks);
+        setActiveTaskId(previousActiveTaskId);
+        setActiveTab('tasks');
+        alert(error.error || '任务提交失败，请检查网络');
       }
     } catch (error) {
       console.error('Execution failed:', error);
+      setTasks(previousTasks);
+      setActiveTaskId(previousActiveTaskId);
+      setActiveTab('tasks');
       alert('任务提交失败，请检查网络');
     } finally {
-      // setIsExecuting(false);
       setSubmittingJobs(prev => prev.filter(j => j.id !== tempId));
     }
   };
@@ -2978,6 +3232,24 @@ function MainApp() {
       return;
     }
 
+    const effectiveTarget: 'local' | 'server' =
+      user?.role === 'admin' ? aiVideoExecutionTarget : 'local';
+    const resolvedWorkerId =
+      effectiveTarget === 'local'
+        ? (localClientWorkerId || (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : ''))
+        : '';
+
+    if (effectiveTarget === 'local' && !resolvedWorkerId) {
+      alert(
+        user?.role === 'admin'
+          ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「服务器执行」。'
+          : '未检测到本机客户端连接，请先在本机启动客户端后重试。'
+      );
+      return;
+    }
+
+    const previousTasks = [...aiVideoTasks];
+    const previousActiveId = activeAiVideoTaskId;
     const tempId = `submitting_aivideo_${Date.now()}`;
     const optimisticJob: Job = {
       id: tempId,
@@ -2996,17 +3268,27 @@ function MainApp() {
       const response = await fetch('/api/ai-video/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tasks: validTasks }),
+        body: JSON.stringify({
+          tasks: validTasks,
+          executionTarget: effectiveTarget,
+          targetWorkerId: resolvedWorkerId || undefined
+        }),
       });
 
       if (response.ok) {
         await fetchAiVideoJobs();
       } else {
         const error = await response.json().catch(() => ({}));
+        setAiVideoTasks(previousTasks);
+        setActiveAiVideoTaskId(previousActiveId);
+        setActiveTab('ai_video_tasks');
         alert(error.error || 'AI视频任务提交失败，请检查网络');
       }
     } catch (error) {
       console.error('AI Video Execution failed:', error);
+      setAiVideoTasks(previousTasks);
+      setActiveAiVideoTaskId(previousActiveId);
+      setActiveTab('ai_video_tasks');
       alert('AI视频任务提交失败，请检查网络');
     } finally {
       setSubmittingAiVideoJobs(prev => prev.filter(j => j.id !== tempId));
@@ -3434,6 +3716,8 @@ function MainApp() {
           <label className="flex items-center gap-2">执行次数: <input type="number" value={activeTask?.count || 1} onChange={(e) => updateTask({ count: parseInt(e.target.value) })} className="w-20 border border-gray-200 p-2 rounded-lg" /></label>
         </div>
 
+        {renderExecutionTargetBar('image')}
+
         <button 
           onClick={handleExecute} 
           disabled={isExecuting}
@@ -3674,6 +3958,8 @@ function MainApp() {
                 </label>
               </div>
 
+              {renderExecutionTargetBar('ai_video')}
+
               <button 
                 onClick={handleExecuteAiVideo} 
                 className="w-full bg-blue-600 text-white py-4 rounded-xl font-bold text-lg hover:bg-blue-700 transition shadow-lg shadow-blue-200 flex items-center justify-center gap-2"
@@ -3769,7 +4055,11 @@ function MainApp() {
                 </div>
               ))}
               
-              <div className="mt-6 flex justify-end">
+              <div className="mt-6">
+                {renderExecutionTargetBar('video')}
+              </div>
+
+              <div className="flex justify-end">
                 <button 
                   onClick={async () => {
                     const validTasks = videoTasks.filter(t => t.storyboards.length > 0);
@@ -3779,8 +4069,10 @@ function MainApp() {
                     }
                     
                     const currentTasks = [...validTasks];
+                    const effectiveVideoTarget: 'local' | 'server' =
+                      user?.role === 'admin' ? videoExecutionTarget : 'local';
 
-                    if (systemConfig.videoRenderScheme === 'client') {
+                    if (effectiveVideoTarget === 'local') {
                       // ====== CLIENT-SIDE WEBCODECS RENDERING SCHEME ======
                       setVideoTasks([]);
                       setActiveVideoTaskId('');
@@ -7119,7 +7411,7 @@ function MainApp() {
                 </span>
                 
                 <p className="text-[11px] text-gray-600 leading-relaxed">
-                  在您用来运行小红书账号并登录的电脑上，部署并开启 <b>Worker 客户端</b>，系统会自动实现脚本同步，零配置托管发布。
+                  在您使用的电脑上启动 <b>本地客户端</b> 后，无需任何手动配置或同步；只需在浏览器登录账号，系统会自动连接并绑定当前电脑。
                 </p>
 
                 <div className="flex gap-2">
@@ -7136,7 +7428,7 @@ function MainApp() {
 
                 <div className="pt-2 border-t border-blue-100/70">
                   <span className="block text-[11px] font-semibold text-blue-800 mb-1">
-                    或者：用 PowerShell 命令行一键自动安装 (极速推荐)
+                    或者：用 PowerShell 命令行一键安装启动 (免配置)
                   </span>
                   <div className="flex gap-1.5">
                     <input
@@ -7158,7 +7450,7 @@ function MainApp() {
                     </button>
                   </div>
                   <p className="text-[10px] text-gray-400 mt-1.5 leading-snug">
-                    ※ 操作步骤：在目标电脑上打开 <b>PowerShell</b> 窗口，粘贴此命令按下回车。它将自动创建 <code>~/AI_Worker</code>、拉取客户端并连接此服务器。完成后在此界面下拉菜单刷新即可选择。
+                    ※ 操作步骤：在目标电脑上打开 <b>PowerShell</b> 窗口，粘贴此命令回车即可完成安装并后台待命。无需输入地址或 Token，登录网页即自动连接。
                   </p>
                 </div>
               </div>

@@ -7,6 +7,7 @@ import fs from "fs";
 import { exec } from "child_process";
 import { fileURLToPath } from "url";
 import os from "os";
+import crypto from "crypto";
 import sharp from "sharp";
 import session from "express-session";
 import { checkAccess, getUserStoragePath } from "./src/lib/auth-security.js";
@@ -237,6 +238,61 @@ async function startServer() {
     }
   });
 
+  // Zero-config auto-pair for logged-in browser + local client handshake
+  app.post('/api/worker/auto-pair', requireAuth, (req: any, res) => {
+    const user = req.session.user;
+    const rawMachineId = typeof req.body?.machineId === 'string' ? req.body.machineId.trim() : '';
+    const rawHostname = typeof req.body?.hostname === 'string' ? req.body.hostname.trim() : '';
+
+    if (!/^[a-zA-Z0-9_-]{6,128}$/.test(rawMachineId)) {
+      return res.status(400).json({ error: '无效的本机设备标识' });
+    }
+
+    const safeHostname = (rawHostname.replace(/[^\w\u4e00-\u9fa5.-]/g, '').slice(0, 48)) || `${user.username}-PC`;
+    const workerId = 'auto_' + crypto.createHash('sha256').update(rawMachineId).digest('hex').slice(0, 16);
+    const workerName = `${safeHostname} (${user.username})`;
+
+    try {
+      const existing = db.prepare('SELECT id, name, token FROM workers WHERE id = ?').get(workerId) as any;
+      let workerToken: string;
+
+      if (existing) {
+        workerToken = existing.token;
+        db.prepare('UPDATE workers SET name = ?, capabilities = ? WHERE id = ?').run(
+          workerName,
+          JSON.stringify(['gemini_image', 'flow_video']),
+          workerId
+        );
+      } else {
+        workerToken = 'wk-' + crypto.randomBytes(24).toString('hex');
+        db.prepare('INSERT INTO workers (id, name, token, concurrency, capabilities, config, status) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          workerId,
+          workerName,
+          workerToken,
+          1,
+          JSON.stringify(['gemini_image', 'flow_video']),
+          JSON.stringify({}),
+          'offline'
+        );
+      }
+
+      db.prepare('UPDATE users SET bound_worker_id = ? WHERE id = ?').run(workerId, user.id);
+      if (req.session.user) {
+        req.session.user.bound_worker_id = workerId;
+        req.session.save();
+      }
+
+      res.json({
+        workerId,
+        workerName,
+        workerToken
+      });
+    } catch (e: any) {
+      console.error('[AutoPair] Failed to auto-pair local client:', e);
+      res.status(500).json({ error: '自动绑定本机客户端失败' });
+    }
+  });
+
   app.get('/api/admin/workers', requireAdmin, (req, res) => {
     try {
       const workers = db.prepare('SELECT * FROM workers').all();
@@ -330,7 +386,12 @@ async function startServer() {
   app.get('/worker_install.ps1', (req, res) => {
     const psPath = path.join(__dirname, 'worker_install.ps1');
     if (fs.existsSync(psPath)) {
-        const content = fs.readFileSync(psPath, 'utf8');
+        let content = fs.readFileSync(psPath, 'utf8');
+        const proto = req.get('x-forwarded-proto') === 'https' || req.protocol === 'https' ? 'https' : 'http';
+        const rawHost = (req.get('x-forwarded-host') || req.get('host') || 'localhost:4000').split(',')[0].trim();
+        if (/^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost)) {
+          content = content.replace('__SERVER_ORIGIN__', `${proto}://${rawHost}`);
+        }
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.send(content);
     } else {
@@ -709,9 +770,12 @@ async function startServer() {
     }
   });
 
-  // Video Task Execution API
+  // Video Task Execution API (Server-side FFmpeg rendering — admin only)
   app.post("/api/video/execute", requireAuth, checkAccess, (req: any, res) => {
     const user = req.session.user;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: '仅管理员可使用服务器渲染视频，普通用户默认使用本机渲染。' });
+    }
     const taskData = req.body;
     
     // Process base64 images
@@ -1323,6 +1387,34 @@ async function startServer() {
   app.post("/api/execute", requireAuth, checkAccess, (req: any, res) => {
     const user = req.session.user;
     const { tasks } = req.body;
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      return res.status(400).json({ error: "No tasks provided" });
+    }
+
+    const effectiveTarget: 'local' | 'server' =
+      user.role === 'admin' && req.body.executionTarget === 'server' ? 'server' : 'local';
+
+    let resolvedWorkerId: string | null = null;
+    if (effectiveTarget === 'local') {
+      const requestedWorkerId = typeof req.body.targetWorkerId === 'string' ? req.body.targetWorkerId.trim() : '';
+      if (requestedWorkerId && requestedWorkerId !== 'local-server-id') {
+        const w = db.prepare('SELECT id FROM workers WHERE id = ?').get(requestedWorkerId) as { id: string } | undefined;
+        if (w) resolvedWorkerId = w.id;
+      }
+      if (!resolvedWorkerId) {
+        const currentUser = db.prepare('SELECT bound_worker_id FROM users WHERE id = ?').get(user.id) as { bound_worker_id?: string } | undefined;
+        if (currentUser?.bound_worker_id && currentUser.bound_worker_id !== 'local-server-id') {
+          resolvedWorkerId = currentUser.bound_worker_id;
+        }
+      }
+      if (!resolvedWorkerId) {
+        return res.status(409).json({
+          error: user.role === 'admin'
+            ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「服务器」执行。'
+            : '未检测到本机客户端连接，请先在本机启动客户端后重试。'
+        });
+      }
+    }
     
     // Process base64 images and save them as files in user-specific upload directory
     const userUploadsDir = path.join(getUserStoragePath(req, uploadsDir));
@@ -1357,14 +1449,15 @@ async function startServer() {
     const jobId = `task_${user.id}_${Date.now()}`;
     const filename = `${jobId}.json`;
     
-    // Save to JSON file in user-specific task directory (for the engine to pick up)
     const userTaskDir = path.join(getUserStoragePath(req, taskDir));
     if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
-    const filePath = path.join(userTaskDir, filename);
-    const taskData = { ...req.body, userId: user.id, id: jobId };
-    
-    // File writing moved to dispatcherService to allow remote distribution logic
-    // fs.writeFileSync(filePath, JSON.stringify(taskData, null, 2));
+    const taskData = {
+      ...req.body,
+      userId: user.id,
+      id: jobId,
+      executionTarget: effectiveTarget,
+      targetWorkerId: resolvedWorkerId
+    };
 
     // Register job in DB
     db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)').run(
@@ -1389,9 +1482,29 @@ async function startServer() {
       return res.status(400).json({ error: "No tasks provided" });
     }
 
-    const currentUser = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(user.id) as any;
-    if (!currentUser || (currentUser.role !== 'admin' && (!currentUser.bound_worker_id || currentUser.bound_worker_id === 'local-server-id'))) {
-      return res.status(409).json({ error: '请先在个人设置中绑定运行 CallGM Worker 的电脑。' });
+    const effectiveTarget: 'local' | 'server' =
+      user.role === 'admin' && req.body.executionTarget === 'server' ? 'server' : 'local';
+
+    let resolvedWorkerId: string | null = null;
+    if (effectiveTarget === 'local') {
+      const requestedWorkerId = typeof req.body.targetWorkerId === 'string' ? req.body.targetWorkerId.trim() : '';
+      if (requestedWorkerId && requestedWorkerId !== 'local-server-id') {
+        const w = db.prepare('SELECT id FROM workers WHERE id = ?').get(requestedWorkerId) as { id: string } | undefined;
+        if (w) resolvedWorkerId = w.id;
+      }
+      if (!resolvedWorkerId) {
+        const currentUser = db.prepare('SELECT bound_worker_id FROM users WHERE id = ?').get(user.id) as { bound_worker_id?: string } | undefined;
+        if (currentUser?.bound_worker_id && currentUser.bound_worker_id !== 'local-server-id') {
+          resolvedWorkerId = currentUser.bound_worker_id;
+        }
+      }
+      if (!resolvedWorkerId) {
+        return res.status(409).json({
+          error: user.role === 'admin'
+            ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「服务器」执行。'
+            : '未检测到本机客户端连接，请先在本机启动客户端后重试。'
+        });
+      }
     }
 
     const userUploadsDir = path.join(getUserStoragePath(req, uploadsDir));
@@ -1431,7 +1544,13 @@ async function startServer() {
 
     const userAiVideoTaskDir = path.join(getUserStoragePath(req, aiVideoTaskDir));
     if (!fs.existsSync(userAiVideoTaskDir)) fs.mkdirSync(userAiVideoTaskDir, { recursive: true });
-    const taskData = { ...req.body, userId: user.id, id: jobId };
+    const taskData = {
+      ...req.body,
+      userId: user.id,
+      id: jobId,
+      executionTarget: effectiveTarget,
+      targetWorkerId: resolvedWorkerId
+    };
 
     db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)').run(
       jobId,
@@ -1469,8 +1588,12 @@ async function startServer() {
         let progress = row.progress;
         let statusMessage = row.error || '';
         let currentStatus = row.status;
-        if (row.status === 'pending' && row.bound_worker_id && row.bound_worker_id !== 'local-server-id') {
-          statusMessage = '等待绑定的电脑客户端上线并空闲。客户端需支持 AI 视频。';
+        if (row.status === 'pending') {
+          if (data.executionTarget === 'server') {
+            statusMessage = '等待服务器队列空闲执行...';
+          } else if (data.targetWorkerId || (row.bound_worker_id && row.bound_worker_id !== 'local-server-id')) {
+            statusMessage = '等待本机客户端上线并空闲执行...';
+          }
         }
 
         if (progressInfo) {

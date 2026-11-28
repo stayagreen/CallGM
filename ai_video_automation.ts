@@ -1393,16 +1393,16 @@ export function startAiVideoAutomationWatcher() {
 
       for (const { path: filePath, filename } of taskFiles) {
         const jobId = filename.replace('.json', '');
+        const taskData = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        const isExplicitServerTask = taskData?.executionTarget === 'server';
         const assignment = db.prepare(`SELECT tasks.status, tasks.worker_id, users.role, users.bound_worker_id
           FROM tasks JOIN users ON users.id = tasks.user_id WHERE tasks.id = ?`).get(jobId) as
           { status: string; worker_id?: string; role: string; bound_worker_id?: string } | undefined;
         if (assignment && (assignment.role !== 'admin' ||
             (assignment.worker_id && assignment.worker_id !== 'local-server-id') ||
-            (assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id') ||
+            (!isExplicitServerTask && assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id') ||
             !['pending', 'running'].includes(assignment.status))) continue;
         console.log(`\n🎬 [FlowAI] 开始处理 AI 视频任务文件: ${filename}`);
-
-        const taskData = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
 
         try {
           db.prepare('UPDATE tasks SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('running', jobId);
