@@ -4,11 +4,12 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 import fs from "fs";
-import { exec } from "child_process";
+import { exec, execFile } from "child_process";
 import { fileURLToPath } from "url";
 import os from "os";
 import crypto from "crypto";
 import sharp from "sharp";
+import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import session from "express-session";
 import { checkAccess, getUserStoragePath } from "./src/lib/auth-security.js";
 import { getFlowDownloadResolution } from "./src/lib/flowVideoDownload.js";
@@ -2596,6 +2597,115 @@ async function startServer() {
     }
   });
 
+  const videoResolutionCache = new Map<string, { tag: string; width?: number; height?: number }>();
+  let ffprobeAvailable: boolean | null = null;
+
+  const formatVideoResolutionTag = (width: number, height: number): string => {
+    const maxDim = Math.max(width, height);
+    const minDim = Math.min(width, height);
+    if (minDim >= 2000 || maxDim >= 3600) return '4K';
+    if (minDim >= 1350 || maxDim >= 2400) return '2K';
+    if (minDim >= 1000 || maxDim >= 1800) return '1080P';
+    if (minDim >= 680 || maxDim >= 1200) return '720P';
+    if (minDim >= 440) return '480P';
+    if (minDim >= 320) return '360P';
+    return minDim > 0 ? `${minDim}P` : '';
+  };
+
+  const execFileOutput = (bin: string, args: string[], timeoutMs = 8000): Promise<{ stdout: string; stderr: string; code: number | null; enoent: boolean }> =>
+    new Promise((resolve) => {
+      execFile(bin, args, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err: any, stdout, stderr) => {
+        resolve({
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          enoent: err?.code === 'ENOENT'
+        });
+      });
+    });
+
+  const parseFfmpegVideoDimensions = (output: string): { width: number; height: number } | null => {
+    const lines = output.split(/\r?\n/);
+    for (const line of lines) {
+      if (!/Stream\s+#\d+:\d+.*Video:/i.test(line)) continue;
+      const match = line.match(/,\s*(\d{2,5})x(\d{2,5})(?:\s*\[|,|\s|$)/);
+      if (match) {
+        const width = parseInt(match[1], 10);
+        const height = parseInt(match[2], 10);
+        if (width > 0 && height > 0) return { width, height };
+      }
+    }
+    return null;
+  };
+
+  const probeVideoDimensions = async (absPath: string): Promise<{ width: number; height: number } | null> => {
+    if (ffprobeAvailable !== false) {
+      const probe = await execFileOutput('ffprobe', [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height',
+        '-of', 'csv=s=x:p=0',
+        absPath
+      ]);
+      if (probe.enoent) {
+        ffprobeAvailable = false;
+      } else {
+        ffprobeAvailable = true;
+        const m = probe.stdout.trim().match(/^(\d{2,5})x(\d{2,5})/);
+        if (m) {
+          const width = parseInt(m[1], 10);
+          const height = parseInt(m[2], 10);
+          if (width > 0 && height > 0) return { width, height };
+        }
+      }
+    }
+
+    const bins = Array.from(new Set(['ffmpeg', ffmpegInstaller?.path].filter(Boolean) as string[]));
+    for (const bin of bins) {
+      const res = await execFileOutput(bin, ['-hide_banner', '-i', absPath]);
+      if (res.enoent) continue;
+      const dims = parseFfmpegVideoDimensions(res.stderr || res.stdout);
+      if (dims) return dims;
+    }
+    return null;
+  };
+
+  const fallbackResolutionFromTaskData = (taskData: any, finalPath: string): string => {
+    if (!taskData) return '';
+    const subTasks = Array.isArray(taskData) ? taskData : (Array.isArray(taskData.tasks) ? taskData.tasks : []);
+    if (subTasks.length > 0) {
+      const matched = subTasks.find((t: any) =>
+        Array.isArray(t?.downloadedFiles) && t.downloadedFiles.some((f: string) => f.replace(/\\/g, '/') === finalPath)
+      ) || subTasks[0];
+      const raw = matched?.downloadResolution || matched?.resolution;
+      if (typeof raw === 'string' && raw.trim()) {
+        return raw.trim().toUpperCase();
+      }
+    }
+    return '';
+  };
+
+  const getVideoResolutionInfo = async (absVideoPath: string, taskData: any, finalPath: string): Promise<{ tag: string; width?: number; height?: number }> => {
+    try {
+      if (fs.existsSync(absVideoPath)) {
+        const st = fs.statSync(absVideoPath);
+        const cacheKey = `${absVideoPath}:${st.mtimeMs}:${st.size}`;
+        const cached = videoResolutionCache.get(cacheKey);
+        if (cached) return cached;
+
+        const dims = await probeVideoDimensions(absVideoPath);
+        if (dims) {
+          const info = { tag: formatVideoResolutionTag(dims.width, dims.height), width: dims.width, height: dims.height };
+          videoResolutionCache.set(cacheKey, info);
+          return info;
+        }
+      }
+    } catch {
+      // ignore probe failure and fall back below
+    }
+    return { tag: fallbackResolutionFromTaskData(taskData, finalPath) };
+  };
+
   // Get all downloaded videos
   app.get('/api/videos', requireAuth, checkAccess, async (req: any, res) => {
     const user = req.session.user;
@@ -2612,70 +2722,41 @@ async function startServer() {
 
     try {
       const rows = db.prepare(query).all(...params) as any[];
-      const results = await Promise.all(rows.map(async (row) => {
-        let taskData = null;
-        try { if (row.task_data) taskData = JSON.parse(row.task_data); } catch(e) {}
-        
-        let resolutionTag = '1K';
-        
-        // Check if the video has storyboards in taskData to inspect first image resolution
-        if (taskData && taskData.storyboards && taskData.storyboards.length > 0) {
-          const firstImg = taskData.storyboards[0].image;
-          if (firstImg) {
-            let relativeImgPath = firstImg;
-            if (relativeImgPath.startsWith('/uploads/')) {
-              relativeImgPath = relativeImgPath.replace('/uploads/', 'uploads/');
-            } else if (relativeImgPath.startsWith('/downloads/')) {
-              relativeImgPath = relativeImgPath.replace('/downloads/', 'download/');
-            } else if (relativeImgPath.startsWith('download/')) {
-              // keep as is
-            } else if (!relativeImgPath.startsWith('uploads/')) {
-              relativeImgPath = 'download/' + relativeImgPath;
-            }
-            
-            const absImgPath = path.join(process.cwd(), relativeImgPath);
-            
-            const cachedRes = resolutionCache.get(absImgPath);
-            if (cachedRes) {
-              resolutionTag = cachedRes;
-            } else {
-              if (fs.existsSync(absImgPath)) {
-                try {
-                  const meta = await sharp(absImgPath).metadata();
-                  if (meta.width && meta.height) {
-                    const maxDim = Math.max(meta.width, meta.height);
-                    const minDim = Math.min(meta.width, meta.height);
-                    if (maxDim >= 3200 || minDim >= 2160) {
-                      resolutionTag = '4K';
-                    } else if (maxDim >= 2000 || minDim >= 1400) {
-                      resolutionTag = '2K';
-                    }
-                  }
-                } catch (e) {
-                  // ignore
-                }
-              }
-              resolutionCache.set(absImgPath, resolutionTag);
-            }
-          }
-        }
-        
-        let finalPath = row.file_path.replace(/\\/g, '/');
-        if (finalPath.startsWith('downloads/videos/')) {
-          finalPath = finalPath.replace('downloads/videos/', '');
-        }
+      const results: any[] = new Array(rows.length);
+      const concurrency = 6;
+      let cursor = 0;
 
-        return {
-          path: finalPath,
-          userId: row.user_id,
-          username: row.username,
-          createdAt: row.created_at,
-          jobId: row.job_id,
-          taskData: taskData,
-          resolutionTag,
-          isPublished: row.is_published || 0
-        };
-      }));
+      const workerLoop = async () => {
+        while (cursor < rows.length) {
+          const idx = cursor++;
+          const row = rows[idx];
+          let taskData = null;
+          try { if (row.task_data) taskData = JSON.parse(row.task_data); } catch (e) {}
+
+          let finalPath = row.file_path.replace(/\\/g, '/');
+          if (finalPath.startsWith('downloads/videos/')) {
+            finalPath = finalPath.replace('downloads/videos/', '');
+          }
+
+          const absVideoPath = path.join(videoDownloadDir, finalPath);
+          const resInfo = await getVideoResolutionInfo(absVideoPath, taskData, finalPath);
+
+          results[idx] = {
+            path: finalPath,
+            userId: row.user_id,
+            username: row.username,
+            createdAt: row.created_at,
+            jobId: row.job_id,
+            taskData: taskData,
+            resolutionTag: resInfo.tag,
+            videoWidth: resInfo.width,
+            videoHeight: resInfo.height,
+            isPublished: row.is_published || 0
+          };
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, rows.length)) }, () => workerLoop()));
       res.json(results);
     } catch (err) {
       console.error('Failed to read videos from DB:', err);

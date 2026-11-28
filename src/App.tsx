@@ -50,6 +50,8 @@ interface GalleryAsset {
   jobId?: string;
   taskData?: VideoTask;
   resolutionTag?: string;
+  videoWidth?: number;
+  videoHeight?: number;
   isPublished?: number;
 }
 
@@ -6243,14 +6245,20 @@ function MainApp() {
                         }} 
                       />
                       
-                      {vidData.resolutionTag && (
-                        <div className={`absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 rounded text-[9px] font-bold text-white shadow-sm pointer-events-none uppercase tracking-wider ${
-                          vidData.resolutionTag.toUpperCase().includes('1080P') || vidData.resolutionTag.toUpperCase().includes('4K')
-                            ? 'bg-emerald-600/90' : 'bg-blue-600/90'
-                        }`}>
-                          {vidData.resolutionTag}
-                        </div>
-                      )}
+                      {vidData.resolutionTag && (() => {
+                        const tag = vidData.resolutionTag.toUpperCase();
+                        const badgeColor =
+                          tag === '4K' ? 'bg-red-600/90' :
+                          tag === '2K' ? 'bg-indigo-600/90' :
+                          tag.includes('1080P') ? 'bg-emerald-600/90' :
+                          tag.includes('720P') ? 'bg-blue-600/90' :
+                          'bg-slate-600/90';
+                        return (
+                          <div className={`absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 rounded text-[9px] font-bold text-white shadow-sm pointer-events-none uppercase tracking-wider ${badgeColor}`}>
+                            {vidData.resolutionTag}
+                          </div>
+                        );
+                      })()}
 
                       {/* Batch Selection Checkbox overlay */}
                       {isBatchSelectMode && (
