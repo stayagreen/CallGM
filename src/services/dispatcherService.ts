@@ -168,6 +168,15 @@ export class DispatcherService {
       return false;
   }
 
+  /**
+   * 预留接口：将 AI 视频 (Google Flow) 任务分发至远程 Worker 节点执行
+   * 当前按设计预留接口暂不启用，默认返回 false 回退由本地 Server 节点执行
+   */
+  public dispatchAiVideoToWorker(_task: any, _taskData: any, _config: any): boolean {
+      // TODO: 后续启用远程 Worker 分发时，在此处匹配具备 'flow_video' 能力的在线 Worker 并通过 Socket.IO emit('run_ai_video_task', taskPayload)
+      return false;
+  }
+
   private isDispatching = false;
 
   private async dispatchLoop() {
@@ -228,6 +237,12 @@ export class DispatcherService {
          // This simplifies the logic and reflects that workers don't have FFmpeg setups
          if (task.type === 'video') {
              console.log(`[Dispatcher] Task ${task.id} is VIDEO, forcing server dispatch.`);
+         } else if (task.type === 'ai_video') {
+             // AI Video (Google Flow): 先尝试调用预留的远程 Worker 分发接口，默认回退至本地 Server 执行
+             dispatched = this.dispatchAiVideoToWorker(task, taskData, config);
+             if (!dispatched) {
+                 console.log(`[Dispatcher] Task ${task.id} is AI_VIDEO, using local server dispatch (worker dispatch reserved).`);
+             }
          } else {
              console.log(`[Dispatcher] Task ${task.id} (${task.type}) strategy: ${strategy}`);
              
@@ -309,14 +324,14 @@ export class DispatcherService {
          }
 
          // Fallback/Direct to local server
-         if (!dispatched && (task.type === 'video' || strategy === 'server' || strategy === 'all')) {
-             if (task.type !== 'video' && runningImageCount >= maxImage) {
+         if (!dispatched && (task.type === 'video' || task.type === 'ai_video' || strategy === 'server' || strategy === 'all')) {
+             if (task.type !== 'video' && task.type !== 'ai_video' && runningImageCount >= maxImage) {
                  continue; // Still respect image concurrency
              }
              // Dispatch locally
              try {
                 const reqUserId = task.user_id;
-                const baseDirName = task.type === 'video' ? 'task_video' : 'task';
+                const baseDirName = task.type === 'video' ? 'task_video' : (task.type === 'ai_video' ? 'task_ai_video' : 'task');
                 const userTaskDir = path.join(process.cwd(), baseDirName, String(reqUserId));
                 
                 if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
@@ -326,7 +341,7 @@ export class DispatcherService {
                 db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('running', task.id);
                 console.log(`[Dispatcher] -> Dispatched task ${task.id} to LOCAL SERVER (${baseDirName}).`);
                 dispatched = true;
-                if (task.type !== 'video') runningImageCount++;
+                if (task.type !== 'video' && task.type !== 'ai_video') runningImageCount++;
              } catch(e: any) {
                 console.error(`[Dispatcher] Failed to dispatch locally: ${e.message}`);
              }

@@ -32,6 +32,7 @@ declare module 'express-session' {
 import { startAutomationWatcher, jobProgress, handleBrowserDebug, processingImages, cancelledJobs, ensureBrowserLaunched } from "./automation.js";
 import { videoJobProgress, cancelledVideoJobs, startVideoAutomationWatcher, generateXhsCopyBackground } from "./video_automation.js";
 import { executeXhsPublish, startXhsAutomationWatcher, xhsProgressMap } from "./xhs_automation.js";
+import { startAiVideoAutomationWatcher, aiVideoJobProgress, cancelledAiVideoJobs, aiVideoTaskDir, aiVideoHistoryDir } from "./ai_video_automation.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const localFfmpegDir = path.join(__dirname, "node_modules", "@ffmpeg-installer", "win32-x64");
@@ -605,6 +606,7 @@ async function startServer() {
 
     syncTasks(taskDir, 'image');
     syncTasks(videoTaskDir, 'video');
+    syncTasks(aiVideoTaskDir, 'ai_video');
 
     // Sync Assets
     const syncAssets = (baseDir: string, type: string, rootDir: string) => {
@@ -1375,6 +1377,117 @@ async function startServer() {
     res.json({ status: "ok", message: "Tasks queued", filename, jobId });
   });
 
+  // API to submit AI Video (Google Flow) generation request
+  app.post("/api/ai-video/execute", requireAuth, checkAccess, (req: any, res) => {
+    const user = req.session.user;
+    const { tasks } = req.body;
+
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      return res.status(400).json({ error: "No tasks provided" });
+    }
+
+    const userUploadsDir = path.join(getUserStoragePath(req, uploadsDir));
+    if (!fs.existsSync(userUploadsDir)) fs.mkdirSync(userUploadsDir, { recursive: true });
+
+    tasks.forEach((task: any) => {
+      if (task.images && Array.isArray(task.images)) {
+        task.images = task.images.map((img: string) => {
+          if (img.startsWith('data:image')) {
+            const matches = img.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/);
+            if (matches) {
+              const ext = matches[1] === 'jpeg' ? 'jpg' : matches[1];
+              const base64Data = matches[2];
+              const filename = `ref_aivid_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`;
+              const relativePath = path.join(user.id.toString(), filename);
+              fs.writeFileSync(path.join(userUploadsDir, filename), base64Data, 'base64');
+
+              try {
+                db.prepare('INSERT OR IGNORE INTO assets (user_id, type, file_path) VALUES (?, ?, ?)').run(
+                  user.id,
+                  'upload',
+                  `uploads/${relativePath}`
+                );
+              } catch (e) {}
+
+              return `/uploads/${user.id}/${filename}`;
+            }
+          }
+          return img;
+        });
+      }
+    });
+
+    const jobId = `task_aivideo_${user.id}_${Date.now()}`;
+    const filename = `${jobId}.json`;
+
+    const userAiVideoTaskDir = path.join(getUserStoragePath(req, aiVideoTaskDir));
+    if (!fs.existsSync(userAiVideoTaskDir)) fs.mkdirSync(userAiVideoTaskDir, { recursive: true });
+    const taskData = { ...req.body, userId: user.id, id: jobId };
+
+    db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)').run(
+      jobId,
+      user.id,
+      'ai_video',
+      JSON.stringify(taskData),
+      'pending'
+    );
+
+    dispatcherService.poke();
+
+    res.json({ status: "ok", message: "AI Video tasks queued", filename, jobId });
+  });
+
+  // API route to get AI Video jobs
+  app.get("/api/ai-video/jobs", requireAuth, checkAccess, (req: any, res) => {
+    const user = req.session.user;
+
+    let query = 'SELECT tasks.*, users.username FROM tasks LEFT JOIN users ON tasks.user_id = users.id WHERE tasks.type = ?';
+    const params: any[] = ['ai_video'];
+
+    if (user.role !== 'admin') {
+      query += ' AND tasks.user_id = ?';
+      params.push(user.id);
+    }
+
+    query += ' ORDER BY tasks.created_at DESC LIMIT 100';
+
+    try {
+      const rows = db.prepare(query).all(...params) as any[];
+      const jobs = rows.map(row => {
+        const data = JSON.parse(row.data);
+        const progressInfo = aiVideoJobProgress.get(row.id) as any;
+
+        let progress = row.progress;
+        let statusMessage = '';
+        let currentStatus = row.status;
+
+        if (progressInfo) {
+          currentStatus = progressInfo.status;
+          if (progressInfo.total !== undefined && progressInfo.completed !== undefined) {
+            progress = progressInfo.total > 0 ? Math.round((progressInfo.completed / progressInfo.total) * 100) : 0;
+            statusMessage = progressInfo.message || '';
+          }
+        }
+
+        return {
+          id: row.id,
+          userId: row.user_id,
+          username: row.username,
+          status: currentStatus,
+          progress: progress,
+          statusMessage: statusMessage,
+          timestamp: new Date(row.created_at.endsWith('Z') ? row.created_at : row.created_at.replace(' ', 'T') + 'Z').getTime(),
+          tasks: data.tasks || (Array.isArray(data) ? data : []),
+          resultFiles: JSON.parse(row.result_files || '[]')
+        };
+      });
+      res.json(jobs);
+    } catch (e) {
+      console.error('Failed to get AI video jobs from DB', e);
+      res.status(500).json({ error: 'Database error' });
+    }
+  });
+
   // API route for browser to send debug info
   app.post("/api/debug", (req, res) => {
     if (req.body && req.body.message) {
@@ -1467,6 +1580,9 @@ async function startServer() {
           if (videoJobProgress.has(jobId)) {
             cancelledVideoJobs.add(jobId);
           }
+          if (aiVideoJobProgress.has(jobId)) {
+            cancelledAiVideoJobs.add(jobId);
+          }
 
           const rootPath = path.join(baseDir, targetFile);
           const rootPaused = rootPath + '.paused';
@@ -1491,8 +1607,10 @@ async function startServer() {
 
       findAndDelete(historyDir, file);
       findAndDelete(videoHistoryDir, file);
+      findAndDelete(aiVideoHistoryDir, file);
       findAndDelete(taskDir, file);
       findAndDelete(videoTaskDir, file);
+      findAndDelete(aiVideoTaskDir, file);
     }
 
     // 任务删除后立即触发调度器，检查是否有排队的任务可以开始
@@ -1509,9 +1627,9 @@ async function startServer() {
     }
 
     try {
-      const renameFile = (id: string, isVideo: boolean, pause: boolean) => {
-          const baseName = isVideo ? 'task_video' : 'task';
-          const historyBase = isVideo ? 'task_video/history' : 'task/history';
+      const renameFile = (id: string, taskType: string, pause: boolean) => {
+          const baseName = taskType === 'video' ? 'task_video' : (taskType === 'ai_video' ? 'task_ai_video' : 'task');
+          const historyBase = taskType === 'video' ? 'task_video/history' : (taskType === 'ai_video' ? 'task_ai_video/history' : 'task/history');
           const filename = `${id}.json`;
           
           // Helper to rename if exists
@@ -1552,7 +1670,8 @@ async function startServer() {
             dispatcherService.cancelTask(id);
             cancelledJobs.add(id);
             cancelledVideoJobs.add(id);
-            if (task) renameFile(id, task.type === 'video', true);
+            cancelledAiVideoJobs.add(id);
+            if (task) renameFile(id, task.type, true);
 
             // Release worker
             if (task && task.worker_id) {
@@ -4570,6 +4689,9 @@ ${content || '（暂无正文）'}${formattedTags}
     return 1; // Strictly enforce sequential execution (one-by-one)
   };
   startVideoAutomationWatcher(getVideoConcurrency);
+
+  // Start the AI video (Google Flow) automation watcher
+  startAiVideoAutomationWatcher();
 
   // Start Proxy Service
   proxyService.start();

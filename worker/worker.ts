@@ -174,6 +174,11 @@ socket.on("cancel_task", (payload: any) => {
     console.log(`[任务] 已加入取消队列: ${jobId}`);
 });
 
+// 预留接口：接收主服务器下发的 AI 视频 (Google Flow) 生成任务
+socket.on("run_ai_video_task", async (taskData: any) => {
+    console.log(`[AI视频-预留接口] 收到主服务器下发的 AI 视频任务: ${taskData?.id} (当前预留接口暂未启用远程执行)`);
+});
+
 socket.on("admin_command", async (data: any) => {
     if (data && (data.action === 'launch_chrome' || data.action === 'reset_chrome')) {
         console.log(`[Worker] 收到管理命令 '${data.action}', 正在检测并配置 Chrome CDP 端口 9222...`);

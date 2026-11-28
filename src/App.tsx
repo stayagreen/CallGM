@@ -19,6 +19,9 @@ interface Task {
   download: boolean;
   downloadedFiles?: string[];
   executor?: 'js' | 'cdp';
+  aspectRatio?: '16:9' | '9:16';
+  resolution?: '360p' | '720p';
+  duration?: number;
   status?: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'paused';
 }
 
@@ -67,8 +70,10 @@ const JobItem = React.memo(({
   onToggleSelect, 
   onToggleExpand, 
   onViewImage, 
+  onViewVideo,
   onImportTask,
-  galleryUpdateToken
+  galleryUpdateToken,
+  isAiVideo
 }: { 
   job: Job, 
   isSelected: boolean, 
@@ -76,8 +81,10 @@ const JobItem = React.memo(({
   onToggleSelect: (id: string, checked: boolean) => void, 
   onToggleExpand: (id: string) => void, 
   onViewImage: (url: string) => void, 
+  onViewVideo?: (url: string) => void,
   onImportTask: (task: Task) => void,
-  galleryUpdateToken?: number
+  galleryUpdateToken?: number,
+  isAiVideo?: boolean
 }) => {
   return (
     <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-sm hover:shadow-md transition-shadow">
@@ -148,7 +155,20 @@ const JobItem = React.memo(({
                 <div key={idx} className="bg-gray-50 p-4 rounded-xl border border-gray-200">
                   <div className="flex justify-between items-start mb-3">
                     <p className="text-sm font-bold text-gray-800 flex-grow">任务 {idx + 1}: <span className="font-normal text-gray-600">{t.prompt}</span></p>
-                    <div className="flex gap-2">
+                    <div className="flex gap-2 flex-wrap justify-end">
+                      {isAiVideo && (
+                        <>
+                          <span className="text-xs font-medium text-purple-700 bg-purple-100 px-2 py-1 rounded">
+                            {t.aspectRatio === '9:16' ? '竖屏 9:16' : '横屏 16:9'}
+                          </span>
+                          <span className="text-xs font-medium text-indigo-700 bg-indigo-100 px-2 py-1 rounded">
+                            {t.resolution || '720p'}
+                          </span>
+                          <span className="text-xs font-medium text-blue-700 bg-blue-100 px-2 py-1 rounded">
+                            {t.duration || 5} 秒
+                          </span>
+                        </>
+                      )}
                       <span className={`text-xs font-bold px-2 py-1 rounded ${
                         t.status === 'completed' ? 'bg-green-100 text-green-600' :
                         t.status === 'failed' ? 'bg-red-100 text-red-600' :
@@ -180,14 +200,55 @@ const JobItem = React.memo(({
                   
                   {(t.downloadedFiles || (job.status === 'completed' && idx === 0 ? job.resultFiles : [])) && (t.downloadedFiles?.length || (job.status === 'completed' && idx === 0 ? job.resultFiles?.length : 0)) > 0 && (
                     <div className="mt-4">
-                      <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Download size={14}/> 生成的图片 ({(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).length}):</p>
-                      <div className="flex gap-2 flex-wrap">
-                        {(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).map((img: string, i: number) => (
-                          <div key={i} onClick={() => onViewImage(`/downloads/${img}`)} className="block w-20 h-20 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer">
-                            <img src={`/api/thumbnails/downloads/${img}?t=${galleryUpdateToken}`} className="w-full h-full object-cover" loading="lazy" />
+                      {isAiVideo ? (
+                        <>
+                          <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Film size={14}/> 生成的视频 ({(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).length}) · 已自动存入本地视频库:</p>
+                          <div className="flex gap-3 flex-wrap">
+                            {(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).map((vid: string, i: number) => {
+                              const cleanVid = vid.replace(/^downloads\/videos\//, '');
+                              const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
+                              const videoUrl = `/downloads/videos/${cleanVid}`;
+                              return (
+                                <div key={i} className="flex flex-col gap-1.5">
+                                  <div 
+                                    onClick={() => onViewVideo ? onViewVideo(videoUrl) : window.open(videoUrl, '_blank')} 
+                                    className="w-28 h-28 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer bg-black flex items-center justify-center"
+                                  >
+                                    <img 
+                                      src={thumbUrl} 
+                                      className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition" 
+                                      loading="lazy"
+                                      onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                    />
+                                    <div className="absolute inset-0 bg-black/25 group-hover:bg-black/10 transition flex items-center justify-center">
+                                      <PlayCircle className="text-white drop-shadow-md" size={32} />
+                                    </div>
+                                  </div>
+                                  <a
+                                    href={videoUrl}
+                                    download
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="text-[11px] font-bold text-center text-blue-600 bg-blue-50 hover:bg-blue-100 py-1 px-2 rounded-md transition flex items-center justify-center gap-1"
+                                  >
+                                    <Download size={12} /> 下载视频
+                                  </a>
+                                </div>
+                              );
+                            })}
                           </div>
-                        ))}
-                      </div>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Download size={14}/> 生成的图片 ({(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).length}):</p>
+                          <div className="flex gap-2 flex-wrap">
+                            {(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).map((img: string, i: number) => (
+                              <div key={i} onClick={() => onViewImage(`/downloads/${img}`)} className="block w-20 h-20 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer">
+                                <img src={`/api/thumbnails/downloads/${img}?t=${galleryUpdateToken}`} className="w-full h-full object-cover" loading="lazy" />
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -898,10 +959,12 @@ function MainApp() {
   const [activeTaskId, setActiveTaskId] = useState<string>('');
   const [videoTasks, setVideoTasks] = useState<VideoTask[]>([]);
   const [activeVideoTaskId, setActiveVideoTaskId] = useState<string>('');
+  const [aiVideoTasks, setAiVideoTasks] = useState<Task[]>([]);
+  const [activeAiVideoTaskId, setActiveAiVideoTaskId] = useState<string>('');
   const [showAddTaskMenu, setShowAddTaskMenu] = useState(false);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [showTemplateModal, setShowTemplateModal] = useState(false);
-  const [activeTab, setActiveTab] = useState<'tasks' | 'video_tasks' | 'records' | 'video_records' | 'gallery' | 'video_gallery' | 'users' | 'proxy' | 'workers' | 'xhs_notes'>('tasks');
+  const [activeTab, setActiveTab] = useState<'tasks' | 'video_tasks' | 'ai_video_tasks' | 'records' | 'video_records' | 'ai_video_records' | 'gallery' | 'video_gallery' | 'users' | 'proxy' | 'workers' | 'xhs_notes'>('tasks');
   const [xhsNotesList, setXhsNotesList] = useState<any[]>([]);
   const [xhsSearchText, setXhsSearchText] = useState('');
   const [xhsSelectedUser, setXhsSelectedUser] = useState('全部');
@@ -971,6 +1034,9 @@ function MainApp() {
   });
   const [jobs, setJobs] = useState<Job[]>([]);
   const [videoJobs, setVideoJobs] = useState<Job[]>([]);
+  const [aiVideoJobs, setAiVideoJobs] = useState<Job[]>([]);
+  const [selectedAiVideoJobs, setSelectedAiVideoJobs] = useState<Set<string>>(new Set());
+  const [showAiVideoBatchDropdown, setShowAiVideoBatchDropdown] = useState(false);
   const sortedVideoJobs = [...videoJobs].sort((a, b) => {
     const aTime = typeof a.timestamp === 'number' ? a.timestamp : new Date(a.timestamp).getTime();
     const bTime = typeof b.timestamp === 'number' ? b.timestamp : new Date(b.timestamp).getTime();
@@ -1329,13 +1395,22 @@ function MainApp() {
           }
         }
         
-        if (finalTranscript && activeTaskId) {
-          setTasks(prev => prev.map(t => {
-            if (t.id === activeTaskId) {
-              return { ...t, prompt: t.prompt + (t.prompt && !t.prompt.endsWith(' ') ? ' ' : '') + finalTranscript };
-            }
-            return t;
-          }));
+        if (finalTranscript) {
+          if (activeTab === 'ai_video_tasks' && activeAiVideoTaskId) {
+            setAiVideoTasks(prev => prev.map(t => {
+              if (t.id === activeAiVideoTaskId) {
+                return { ...t, prompt: t.prompt + (t.prompt && !t.prompt.endsWith(' ') ? ' ' : '') + finalTranscript };
+              }
+              return t;
+            }));
+          } else if (activeTaskId) {
+            setTasks(prev => prev.map(t => {
+              if (t.id === activeTaskId) {
+                return { ...t, prompt: t.prompt + (t.prompt && !t.prompt.endsWith(' ') ? ' ' : '') + finalTranscript };
+              }
+              return t;
+            }));
+          }
         }
       };
 
@@ -1349,7 +1424,7 @@ function MainApp() {
         setIsRecording(false);
       };
     }
-  }, [activeTaskId]);
+  }, [activeTaskId, activeAiVideoTaskId, activeTab]);
 
   const startRecording = (e?: React.MouseEvent | React.TouchEvent) => {
     e?.preventDefault();
@@ -1586,6 +1661,7 @@ function MainApp() {
 
   const [submittingJobs, setSubmittingJobs] = useState<Job[]>([]);
   const [submittingVideoJobs, setSubmittingVideoJobs] = useState<Job[]>([]);
+  const [submittingAiVideoJobs, setSubmittingAiVideoJobs] = useState<Job[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
 
   useEffect(() => {
@@ -1646,6 +1722,21 @@ function MainApp() {
     } catch (error) {
       console.error('Failed to fetch jobs:', error);
       setJobs([]);
+    }
+  };
+
+  const fetchAiVideoJobs = async () => {
+    try {
+      const res = await fetch('/api/ai-video/jobs');
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setAiVideoJobs(data);
+      } else {
+        setAiVideoJobs([]);
+      }
+    } catch (error) {
+      console.error('Failed to fetch AI video jobs:', error);
+      setAiVideoJobs([]);
     }
   };
 
@@ -1724,6 +1815,9 @@ function MainApp() {
     } else if (activeTab === 'video_records') {
       fetchVideoJobs();
       interval = setInterval(fetchVideoJobs, 3000);
+    } else if (activeTab === 'ai_video_records') {
+      fetchAiVideoJobs();
+      interval = setInterval(fetchAiVideoJobs, 3000);
     } else if (activeTab === 'gallery') {
       fetchGallery();
       fetchProcessingStatus();
@@ -1982,7 +2076,7 @@ function MainApp() {
   };
 
   useEffect(() => {
-    if (activeTab === 'gallery' || activeTab === 'video_tasks') fetchGallery();
+    if (activeTab === 'gallery' || activeTab === 'video_tasks' || activeTab === 'ai_video_tasks') fetchGallery();
     if (activeTab === 'video_gallery') fetchVideoGallery();
     if (activeTab === 'xhs_notes') fetchXhsNotes();
   }, [activeTab]);
@@ -2450,6 +2544,101 @@ function MainApp() {
     setTasks(tasks.map(t => t.id === activeTaskId ? { ...t, ...updates } : t));
   };
 
+  const activeAiVideoTask = aiVideoTasks.find(t => t.id === activeAiVideoTaskId) || aiVideoTasks[0];
+
+  const updateAiVideoTask = (updates: Partial<Task>) => {
+    if (!activeAiVideoTaskId) return;
+    setAiVideoTasks(aiVideoTasks.map(t => t.id === activeAiVideoTaskId ? { ...t, ...updates } : t));
+  };
+
+  const addAiVideoTask = () => {
+    const newTask: Task = {
+      id: Date.now().toString(),
+      prompt: '',
+      images: [],
+      count: 1,
+      download: true,
+      aspectRatio: '16:9',
+      resolution: '720p',
+      duration: 5
+    };
+    setAiVideoTasks([...aiVideoTasks, newTask]);
+    setActiveAiVideoTaskId(newTask.id);
+  };
+
+  const removeAiVideoTask = (e: React.MouseEvent, idToRemove: string) => {
+    e.stopPropagation();
+    const newTasks = aiVideoTasks.filter(t => t.id !== idToRemove);
+    setAiVideoTasks(newTasks);
+    if (activeAiVideoTaskId === idToRemove) {
+      setActiveAiVideoTaskId(newTasks.length > 0 ? newTasks[0].id : '');
+    }
+  };
+
+  const aiVideoFileInputRef = useRef<HTMLInputElement>(null);
+  const aiVideoCameraInputRef = useRef<HTMLInputElement>(null);
+
+  const handleAiVideoImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []) as File[];
+    const promises = files.map(f => {
+      return new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (ev) => resolve(ev.target?.result as string);
+        reader.readAsDataURL(f);
+      });
+    });
+    const base64Images = await Promise.all(promises);
+    if (activeAiVideoTask) {
+      updateAiVideoTask({ images: [...activeAiVideoTask.images, ...base64Images].slice(0, 10) });
+    }
+  };
+
+  const handleAiVideoPaste = async (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const items = e.clipboardData.items;
+    const promises: Promise<string>[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.indexOf('image') !== -1) {
+        const file = items[i].getAsFile();
+        if (file) {
+          promises.push(new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = (ev) => resolve(ev.target?.result as string);
+            reader.readAsDataURL(file);
+          }));
+        }
+      }
+    }
+    if (promises.length > 0 && activeAiVideoTask) {
+      const base64Images = await Promise.all(promises);
+      updateAiVideoTask({ images: [...activeAiVideoTask.images, ...base64Images].slice(0, 10) });
+    }
+  };
+
+  const handleAiVideoBatchAction = async (action: 'pause' | 'pause_delete' | 'delete') => {
+    if (selectedAiVideoJobs.size === 0) return;
+    const taskIds = Array.from(selectedAiVideoJobs).map((f: string) => f.replace('.json', ''));
+    const actionName = action === 'pause' ? '批量暂停' : action === 'delete' ? '批量删除' : '批量暂停并删除';
+    let confirmMsg = `确定要对选中的 AI 视频记录执行 ${actionName} (${selectedAiVideoJobs.size} 条记录) 吗？`;
+    if (action === 'delete' || action === 'pause_delete') {
+      confirmMsg += '\n注意：记录删除后将无法恢复（已生成的视频仍保留在视频库中）。';
+    }
+    if (!window.confirm(confirmMsg)) return;
+
+    try {
+      await fetch('/api/jobs/batch-action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskIds, action })
+      });
+      setSelectedAiVideoJobs(new Set());
+      fetchAiVideoJobs();
+      setShowAiVideoBatchDropdown(false);
+    } catch (error) {
+      console.error('AI Video batch action failed:', error);
+      alert('批量操作失败，请重试');
+    }
+  };
+
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []) as File[];
     const promises = files.map(f => {
@@ -2520,7 +2709,11 @@ function MainApp() {
       });
       const data = await response.json();
       if (data.success) {
-        updateTask({ images: [...activeTask.images, ...data.urls].slice(0, 10) });
+        if (activeTab === 'ai_video_tasks' && activeAiVideoTask) {
+          updateAiVideoTask({ images: [...activeAiVideoTask.images, ...data.urls].slice(0, 10) });
+        } else if (activeTask) {
+          updateTask({ images: [...activeTask.images, ...data.urls].slice(0, 10) });
+        }
       }
     } catch (error) {
       console.error('Failed to copy gallery images to uploads:', error);
@@ -2770,6 +2963,47 @@ function MainApp() {
     }
   };
 
+  const handleExecuteAiVideo = async () => {
+    const validTasks = aiVideoTasks.filter(t => t.prompt.trim() !== '');
+    if (validTasks.length === 0) {
+      alert('请至少为一个 AI 视频任务输入提示词！');
+      return;
+    }
+
+    const tempId = `submitting_aivideo_${Date.now()}`;
+    const optimisticJob: Job = {
+      id: tempId,
+      timestamp: Date.now(),
+      tasks: [...validTasks],
+      status: 'pending',
+      progress: 0
+    };
+
+    setSubmittingAiVideoJobs(prev => [optimisticJob, ...prev]);
+    setAiVideoTasks([]);
+    setActiveAiVideoTaskId('');
+    setActiveTab('ai_video_records');
+
+    try {
+      const response = await fetch('/api/ai-video/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tasks: validTasks }),
+      });
+
+      if (response.ok) {
+        await fetchAiVideoJobs();
+      } else {
+        alert('AI视频任务提交失败，请检查网络');
+      }
+    } catch (error) {
+      console.error('AI Video Execution failed:', error);
+      alert('AI视频任务提交失败，请检查网络');
+    } finally {
+      setSubmittingAiVideoJobs(prev => prev.filter(j => j.id !== tempId));
+    }
+  };
+
   const saveConfig = async () => {
     if (!systemConfig.xhsPrompt || !systemConfig.xhsPrompt.trim()) {
       alert('小红书笔记提示词不能为空！');
@@ -2825,7 +3059,7 @@ function MainApp() {
             <button 
               onClick={() => setShowNavDropdown(showNavDropdown === 'tasks' ? null : 'tasks')} 
               className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-                ['tasks', 'video_tasks'].includes(activeTab) 
+                ['tasks', 'video_tasks', 'ai_video_tasks'].includes(activeTab) 
                   ? 'bg-blue-50 text-blue-600 md:bg-transparent md:border-b-2 md:border-blue-600 font-semibold' 
                   : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
               }`}
@@ -2846,6 +3080,12 @@ function MainApp() {
                 >
                   视频任务
                 </button>
+                <button 
+                  onClick={() => { setActiveTab('ai_video_tasks'); setShowNavDropdown(null); }}
+                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'ai_video_tasks' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
+                >
+                  AI视频
+                </button>
               </div>
             )}
           </div>
@@ -2855,7 +3095,7 @@ function MainApp() {
             <button 
               onClick={() => setShowNavDropdown(showNavDropdown === 'records' ? null : 'records')} 
               className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-                ['records', 'video_records'].includes(activeTab) 
+                ['records', 'video_records', 'ai_video_records'].includes(activeTab) 
                   ? 'bg-blue-50 text-blue-600 md:bg-transparent md:border-b-2 md:border-blue-600 font-semibold' 
                   : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
               }`}
@@ -2875,6 +3115,12 @@ function MainApp() {
                   className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'video_records' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
                 >
                   视频记录
+                </button>
+                <button 
+                  onClick={() => { setActiveTab('ai_video_records'); setShowNavDropdown(null); }}
+                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'ai_video_records' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
+                >
+                  AI视频记录
                 </button>
               </div>
             )}
@@ -3189,6 +3435,232 @@ function MainApp() {
       </div>
       )}
       </>
+      )}
+
+      {activeTab === 'ai_video_tasks' && (
+        <>
+          <div className="flex items-center gap-2 mb-6">
+            <div className="flex gap-2 overflow-x-auto pb-2 flex-grow">
+              {aiVideoTasks.map((t, index) => (
+                <div 
+                  key={t.id} 
+                  onClick={() => setActiveAiVideoTaskId(t.id)}
+                  className={`flex items-center gap-2 px-5 py-2 rounded-full font-medium transition cursor-pointer select-none flex-shrink-0 ${activeAiVideoTaskId === t.id ? 'bg-blue-600 text-white shadow-md' : 'bg-white text-gray-700 border border-gray-200 hover:bg-gray-100'}`}
+                >
+                  <span>AI视频 {index + 1}</span>
+                  <button 
+                    onClick={(e) => removeAiVideoTask(e, t.id)} 
+                    className={`p-0.5 rounded-full transition ${activeAiVideoTaskId === t.id ? 'hover:bg-blue-500 text-white' : 'hover:bg-gray-200 text-gray-500'}`}
+                    title="关闭任务"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="relative flex-shrink-0 mb-2">
+              <button onClick={addAiVideoTask} className="p-2 bg-blue-100 text-blue-600 rounded-full hover:bg-blue-200 transition shadow-sm" title="新建 AI 视频任务"><Plus /></button>
+            </div>
+          </div>
+
+          {aiVideoTasks.length === 0 ? (
+            <div className="bg-white p-12 rounded-2xl shadow-sm border border-gray-100 text-center">
+              <div className="w-20 h-20 bg-blue-50 rounded-full flex items-center justify-center mx-auto mb-4">
+                <Film className="text-blue-500 w-10 h-10" />
+              </div>
+              <h3 className="text-xl font-bold text-gray-800 mb-2">创建 AI 视频任务 (Google Flow)</h3>
+              <p className="text-gray-500 mb-6">输入提示词并上传参考图片，自动通过 Google Flow (Archive 项目) 生成视频并保存至本地视频库</p>
+              <button onClick={addAiVideoTask} className="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-blue-700 transition shadow-lg shadow-blue-200">创建第一个 AI 视频任务</button>
+            </div>
+          ) : (
+            <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+              <div className="mb-6">
+                <label className="block mb-2 font-semibold text-gray-700">提示词模板：</label>
+                <div className="flex gap-2">
+                  <select className="flex-grow p-3 border border-gray-200 rounded-xl bg-gray-50" onChange={(e) => updateAiVideoTask({ prompt: e.target.value })}>
+                    <option value="">-- 选择模板 --</option>
+                    {templates.map(t => <option key={t.id} value={t.prompt}>{t.name}</option>)}
+                  </select>
+                  <button onClick={() => setShowTemplateModal(true)} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200"><Settings size={20}/></button>
+                </div>
+              </div>
+
+              <div className="relative mb-6">
+                <textarea
+                  className="w-full p-4 pr-12 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
+                  placeholder="输入 AI 视频提示词 (描述镜头运动、场景变化、主体动作等)..."
+                  rows={4}
+                  value={activeAiVideoTask?.prompt || ''}
+                  onChange={(e) => updateAiVideoTask({ prompt: e.target.value })}
+                />
+                <button 
+                  onMouseDown={startRecording}
+                  onMouseUp={stopRecording}
+                  onMouseLeave={stopRecording}
+                  onTouchStart={startRecording}
+                  onTouchEnd={stopRecording}
+                  onTouchCancel={stopRecording}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`absolute right-3 bottom-3 p-2 rounded-full transition shadow-sm select-none touch-none ${isRecording ? 'bg-red-500 text-white animate-pulse scale-110' : 'bg-gray-100 text-gray-500 hover:bg-gray-200 hover:text-blue-500'}`}
+                  title="按压即说"
+                >
+                  {isRecording ? <Mic /> : <MicOff />}
+                </button>
+              </div>
+
+              <div className="mb-6">
+                <input type="file" multiple onChange={handleAiVideoImageUpload} className="hidden" ref={aiVideoFileInputRef} accept="image/*" />
+                <input type="file" capture="environment" accept="image/*" className="hidden" ref={aiVideoCameraInputRef} onChange={handleAiVideoImageUpload} />
+                
+                <div className="relative upload-container">
+                  <div 
+                    tabIndex={0}
+                    onPaste={handleAiVideoPaste}
+                    onClick={() => setShowUploadMenu(!showUploadMenu)}
+                    className="cursor-pointer bg-gray-50 p-6 block rounded-2xl border-2 border-dashed border-gray-200 text-center hover:border-blue-300 focus:border-blue-500 focus:bg-blue-50 outline-none transition"
+                    title="点击选择上传方式"
+                  >
+                    <Upload className="mx-auto text-gray-400 mb-2" />
+                    <span className="text-gray-600 font-medium">点击此处上传参考图片 / 素材 (支持 Ctrl+V 粘贴，最多 10 张)</span>
+                  </div>
+
+                  {showUploadMenu && (
+                    <div className="absolute left-1/2 -translate-x-1/2 top-full mt-2 w-56 bg-white rounded-xl shadow-2xl border border-gray-100 z-50 overflow-hidden py-1">
+                      {!isMobile ? (
+                        <>
+                          <button 
+                            onClick={handlePasteFromMenu}
+                            className="w-full text-left px-4 py-3 text-sm font-medium text-gray-700 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-3"
+                          >
+                            <History size={18} className="text-gray-400" /> 粘贴图片 (Ctrl+V)
+                          </button>
+                          <button 
+                            onClick={() => {
+                              aiVideoFileInputRef.current?.click();
+                              setShowUploadMenu(false);
+                            }}
+                            className="w-full text-left px-4 py-3 text-sm font-medium text-gray-700 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-3"
+                          >
+                            <Upload size={18} className="text-gray-400" /> 电脑上传 (可多选)
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button 
+                            onClick={() => {
+                              aiVideoCameraInputRef.current?.click();
+                              setShowUploadMenu(false);
+                            }}
+                            className="w-full text-left px-4 py-3 text-sm font-medium text-gray-700 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-3"
+                          >
+                            <Camera size={18} className="text-gray-400" /> 拍照上传
+                          </button>
+                          <button 
+                            onClick={() => {
+                              aiVideoFileInputRef.current?.click();
+                              setShowUploadMenu(false);
+                            }}
+                            className="w-full text-left px-4 py-3 text-sm font-medium text-gray-700 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-3"
+                          >
+                            <ImageIcon size={18} className="text-gray-400" /> 图册上传 (可多选)
+                          </button>
+                        </>
+                      )}
+                      <button 
+                        onClick={() => {
+                          fetchGallery();
+                          setShowGalleryPicker(true);
+                          setShowUploadMenu(false);
+                        }}
+                        className="w-full text-left px-4 py-3 text-sm font-medium text-gray-700 hover:bg-blue-50 hover:text-blue-600 transition border-t border-gray-50 flex items-center gap-3"
+                      >
+                        <History size={18} className="text-gray-400" /> 本地图库上传 (可多选)
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex gap-3 mt-4 flex-wrap">
+                  {activeAiVideoTask?.images.map((img, i) => (
+                    <div key={i} className="relative group">
+                      <img src={img} className="h-20 w-20 object-cover rounded-lg border border-gray-200" />
+                      <button 
+                        onClick={() => updateAiVideoTask({ images: activeAiVideoTask.images.filter((_, index) => index !== i) })}
+                        className="absolute -top-2 -right-2 bg-red-500 text-white rounded-full p-1 transition shadow-sm z-10"
+                        title="删除图片"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 mb-6 p-4 bg-gray-50 rounded-xl border border-gray-100 text-gray-700">
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-bold text-gray-500">画幅比例</span>
+                  <select 
+                    value={activeAiVideoTask?.aspectRatio || '16:9'} 
+                    onChange={(e) => updateAiVideoTask({ aspectRatio: e.target.value as '16:9' | '9:16' })}
+                    className="border border-gray-200 p-2.5 rounded-lg bg-white font-bold text-blue-600 outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="16:9">横屏 (16:9)</option>
+                    <option value="9:16">竖屏 (9:16)</option>
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-bold text-gray-500">视频分辨率</span>
+                  <select 
+                    value={activeAiVideoTask?.resolution || '720p'} 
+                    onChange={(e) => updateAiVideoTask({ resolution: e.target.value as '360p' | '720p' })}
+                    className="border border-gray-200 p-2.5 rounded-lg bg-white font-bold text-indigo-600 outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="720p">720p (高清)</option>
+                    <option value="360p">360p (标准)</option>
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <div className="flex justify-between items-center">
+                    <span className="text-xs font-bold text-gray-500">生成时长 (3-15秒)</span>
+                    <span className="text-xs font-extrabold text-blue-600 bg-blue-100 px-2 py-0.5 rounded">{activeAiVideoTask?.duration || 5} 秒</span>
+                  </div>
+                  <div className="flex items-center gap-2 pt-1">
+                    <input 
+                      type="range" 
+                      min={3} 
+                      max={15} 
+                      step={1}
+                      value={activeAiVideoTask?.duration || 5} 
+                      onChange={(e) => updateAiVideoTask({ duration: Math.max(3, Math.min(15, parseInt(e.target.value) || 5)) })}
+                      className="w-full accent-blue-600 cursor-pointer"
+                    />
+                  </div>
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-bold text-gray-500">执行次数</span>
+                  <input 
+                    type="number" 
+                    min={1}
+                    max={20}
+                    value={activeAiVideoTask?.count || 1} 
+                    onChange={(e) => updateAiVideoTask({ count: Math.max(1, parseInt(e.target.value) || 1) })} 
+                    className="border border-gray-200 p-2 rounded-lg bg-white font-bold text-gray-800 outline-none focus:ring-2 focus:ring-blue-500" 
+                  />
+                </label>
+              </div>
+
+              <button 
+                onClick={handleExecuteAiVideo} 
+                className="w-full bg-blue-600 text-white py-4 rounded-xl font-bold text-lg hover:bg-blue-700 transition shadow-lg shadow-blue-200 flex items-center justify-center gap-2"
+              >
+                <Sparkles size={20} /> 开始生成 AI 视频
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {activeTab === 'video_tasks' && (
@@ -4735,6 +5207,207 @@ function MainApp() {
                 </div>
               ))}
             </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'ai_video_records' && (
+        <div className="space-y-4">
+          <div className="flex justify-between items-center mb-4">
+            <h2 className="text-xl font-bold text-gray-800">AI视频生成进度与记录</h2>
+            <div className="flex gap-2">
+              <button 
+                onClick={fetchAiVideoJobs} 
+                className="px-4 py-2 text-sm font-medium bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition shadow-sm"
+              >
+                刷新记录
+              </button>
+              <button 
+                onClick={() => {
+                  if (selectedAiVideoJobs.size === aiVideoJobs.length && aiVideoJobs.length > 0) setSelectedAiVideoJobs(new Set());
+                  else setSelectedAiVideoJobs(new Set(aiVideoJobs.map(j => j.id)));
+                }} 
+                className="px-4 py-2 text-sm font-medium bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition shadow-sm"
+              >
+                {selectedAiVideoJobs.size === aiVideoJobs.length && aiVideoJobs.length > 0 ? '取消全选' : '全选'}
+              </button>
+              
+              <div className="relative">
+                <button 
+                  onClick={() => setShowAiVideoBatchDropdown(!showAiVideoBatchDropdown)}
+                  disabled={selectedAiVideoJobs.size === 0} 
+                  className="flex items-center gap-2 px-4 py-2 text-sm font-medium bg-red-50 text-red-600 border border-red-100 rounded-lg hover:bg-red-100 transition disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
+                >
+                  <Trash2 size={16} />
+                  批量操作 ({selectedAiVideoJobs.size})
+                  <ChevronDown size={14} className={`transition-transform duration-200 ${showAiVideoBatchDropdown ? 'rotate-180' : ''}`} />
+                </button>
+                
+                {showAiVideoBatchDropdown && (
+                  <>
+                    <div className="fixed inset-0 z-10" onClick={() => setShowAiVideoBatchDropdown(false)} />
+                    <div className="absolute right-0 mt-2 w-48 bg-white border border-gray-100 rounded-xl shadow-xl z-20 overflow-hidden animate-in fade-in slide-in-from-top-2 duration-200">
+                      <button 
+                        onClick={() => handleAiVideoBatchAction('pause')}
+                        className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 flex items-center gap-2"
+                      >
+                        <Clock size={14} className="text-orange-500" /> 批量暂停任务
+                      </button>
+                      <button 
+                        onClick={() => handleAiVideoBatchAction('pause_delete')}
+                        className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center gap-2 border-t border-gray-50"
+                      >
+                        <Trash2 size={14} /> 批量暂停并删除
+                      </button>
+                      <button 
+                        onClick={() => handleAiVideoBatchAction('delete')}
+                        className="w-full text-left px-4 py-2 text-sm text-gray-400 hover:bg-gray-50 flex items-center gap-2 border-t border-gray-50"
+                      >
+                        <Trash2 size={14} /> 仅批量删除记录
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+          
+          {aiVideoJobs.length === 0 && submittingAiVideoJobs.length === 0 ? (
+            <div className="text-center py-12 text-gray-500 bg-white rounded-2xl border border-gray-200 border-dashed">
+              <Film className="w-12 h-12 mx-auto mb-3 text-gray-300" />
+              <p>暂无 AI 视频生成记录</p>
+            </div>
+          ) : (
+            <>
+              {submittingAiVideoJobs.map(job => (
+                <div key={job.id} className="bg-white border border-blue-200 rounded-2xl p-5 shadow-sm opacity-70 animate-pulse">
+                  <div className="flex items-start gap-4">
+                    <div className="pt-1">
+                      <div className="w-5 h-5 rounded border-gray-200 bg-gray-100" />
+                    </div>
+                    <div className="flex-grow">
+                      <div className="flex justify-between items-start mb-4">
+                        <div>
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className="font-bold text-gray-800">正在提交 AI 视频任务...</span>
+                            <span className="px-2 py-0.5 rounded text-xs font-bold bg-blue-100 text-blue-600 flex items-center gap-1">
+                              <Clock size={12} className="animate-spin" /> 等待中
+                            </span>
+                          </div>
+                          <p className="text-xs text-gray-400">{new Date(job.timestamp).toLocaleString()}</p>
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        {job.tasks.map((t, idx) => (
+                          <div key={idx} className="text-sm text-gray-500 bg-gray-50 p-2 rounded">
+                            任务 {idx + 1}: {t.prompt} ({t.aspectRatio || '16:9'} · {t.resolution || '720p'} · {t.duration || 5}秒)
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+              {user?.role === 'admin' ? (
+                Object.entries(groupByUser(aiVideoJobs)).map(([uname, userJobs]: [string, any[]]) => (
+                  <div key={uname} className="mb-6 bg-white border border-gray-200 rounded-2xl shadow-sm overflow-hidden">
+                    <div 
+                      onClick={() => toggleUserExpand(uname)}
+                      className="bg-gray-50 px-6 py-4 cursor-pointer flex justify-between items-center border-b border-gray-200 hover:bg-gray-100 transition"
+                    >
+                      <h3 className="text-lg font-bold text-gray-800 flex items-center gap-2">
+                        <span>👤 {uname}</span>
+                        <span className="bg-blue-100 text-blue-700 text-xs px-2 py-1 rounded-full font-bold">{userJobs.length} 条记录</span>
+                      </h3>
+                      {expandedUsers.has(uname) ? <ChevronUp size={20} className="text-gray-500" /> : <ChevronDown size={20} className="text-gray-500" />}
+                    </div>
+                    {expandedUsers.has(uname) && (
+                      <div className="p-4 space-y-4 bg-gray-50/50">
+                        {userJobs.map((job: any) => (
+                          <JobItem 
+                            key={job.id}
+                            job={job}
+                            isAiVideo={true}
+                            isSelected={selectedAiVideoJobs.has(job.id)}
+                            isExpanded={expandedJobs.has(job.id)}
+                            onToggleSelect={(id, checked) => {
+                              const newSet = new Set(selectedAiVideoJobs);
+                              if (checked) newSet.add(id);
+                              else newSet.delete(id);
+                              setSelectedAiVideoJobs(newSet);
+                            }}
+                            onToggleExpand={(id) => {
+                              const newSet = new Set(expandedJobs);
+                              if (newSet.has(id)) newSet.delete(id);
+                              else newSet.add(id);
+                              setExpandedJobs(newSet);
+                            }}
+                            onViewImage={setViewingImage}
+                            onViewVideo={setViewingVideo}
+                            onImportTask={(t) => {
+                              const newTask: Task = {
+                                id: Date.now().toString(),
+                                prompt: t.prompt,
+                                images: t.images || [],
+                                count: t.count || 1,
+                                download: true,
+                                aspectRatio: t.aspectRatio || '16:9',
+                                resolution: t.resolution || '720p',
+                                duration: t.duration || 5
+                              };
+                              setAiVideoTasks([...aiVideoTasks, newTask]);
+                              setActiveAiVideoTaskId(newTask.id);
+                              setActiveTab('ai_video_tasks');
+                            }}
+                            galleryUpdateToken={galleryUpdateToken}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))
+              ) : (
+                aiVideoJobs.map(job => (
+                  <JobItem 
+                    key={job.id}
+                    job={job}
+                    isAiVideo={true}
+                    isSelected={selectedAiVideoJobs.has(job.id)}
+                    isExpanded={expandedJobs.has(job.id)}
+                    onToggleSelect={(id, checked) => {
+                      const newSet = new Set(selectedAiVideoJobs);
+                      if (checked) newSet.add(id);
+                      else newSet.delete(id);
+                      setSelectedAiVideoJobs(newSet);
+                    }}
+                    onToggleExpand={(id) => {
+                      const newSet = new Set(expandedJobs);
+                      if (newSet.has(id)) newSet.delete(id);
+                      else newSet.add(id);
+                      setExpandedJobs(newSet);
+                    }}
+                    onViewImage={setViewingImage}
+                    onViewVideo={setViewingVideo}
+                    onImportTask={(t) => {
+                      const newTask: Task = {
+                        id: Date.now().toString(),
+                        prompt: t.prompt,
+                        images: t.images || [],
+                        count: t.count || 1,
+                        download: true,
+                        aspectRatio: t.aspectRatio || '16:9',
+                        resolution: t.resolution || '720p',
+                        duration: t.duration || 5
+                      };
+                      setAiVideoTasks([...aiVideoTasks, newTask]);
+                      setActiveAiVideoTaskId(newTask.id);
+                      setActiveTab('ai_video_tasks');
+                    }}
+                    galleryUpdateToken={galleryUpdateToken}
+                  />
+                ))
+              )}
+            </>
           )}
         </div>
       )}
