@@ -2177,6 +2177,62 @@ function MainApp() {
     }
   };
 
+  const videoResPollTimerRef = useRef<number | null>(null);
+
+  const pollMissingVideoResolutions = (initialMissingPaths: string[]) => {
+    if (videoResPollTimerRef.current) {
+      window.clearTimeout(videoResPollTimerRef.current);
+      videoResPollTimerRef.current = null;
+    }
+    let remaining = Array.from(new Set(initialMissingPaths));
+    let attempts = 0;
+
+    const tick = async () => {
+      if (remaining.length === 0 || attempts >= 20) {
+        videoResPollTimerRef.current = null;
+        return;
+      }
+      attempts++;
+      try {
+        const res = await fetch('/api/videos/resolutions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: remaining })
+        });
+        if (!res.ok) return;
+        const payload = await res.json();
+        const resolvedMap: Record<string, { resolutionTag: string; videoWidth?: number; videoHeight?: number }> = payload?.resolutions || {};
+        const resolvedKeys = Object.keys(resolvedMap);
+
+        if (resolvedKeys.length > 0) {
+          setVideoGallery(prev =>
+            prev.map(item => {
+              const info = resolvedMap[item.path];
+              if (!info || !info.resolutionTag) return item;
+              return {
+                ...item,
+                resolutionTag: info.resolutionTag,
+                videoWidth: info.videoWidth ?? item.videoWidth,
+                videoHeight: info.videoHeight ?? item.videoHeight
+              };
+            })
+          );
+          remaining = remaining.filter(p => !resolvedMap[p]?.resolutionTag);
+        }
+
+        if (remaining.length > 0 && (payload?.pendingCount > 0 || attempts < 4)) {
+          videoResPollTimerRef.current = window.setTimeout(tick, 700);
+        } else {
+          videoResPollTimerRef.current = null;
+        }
+      } catch {
+        videoResPollTimerRef.current = null;
+      }
+    };
+
+    videoResPollTimerRef.current = window.setTimeout(tick, 350);
+  };
+
   const fetchVideoGallery = async () => {
     try {
       const res = await fetch(`/api/videos?t=${Date.now()}`, { cache: 'no-store' });
@@ -2184,6 +2240,15 @@ function MainApp() {
       if (Array.isArray(data)) {
         setVideoGallery(data);
         setGalleryUpdateToken(Date.now());
+        const missingPaths = data
+          .filter((item: any) => item?.path && !item?.resolutionTag)
+          .map((item: any) => item.path);
+        if (missingPaths.length > 0) {
+          pollMissingVideoResolutions(missingPaths);
+        } else if (videoResPollTimerRef.current) {
+          window.clearTimeout(videoResPollTimerRef.current);
+          videoResPollTimerRef.current = null;
+        }
       } else {
         console.error('Video gallery data is not an array:', data);
         setVideoGallery([]);
@@ -2213,6 +2278,12 @@ function MainApp() {
     if (activeTab === 'gallery' || activeTab === 'video_tasks' || activeTab === 'ai_video_tasks') fetchGallery();
     if (activeTab === 'video_gallery') fetchVideoGallery();
     if (activeTab === 'xhs_notes') fetchXhsNotes();
+    return () => {
+      if (videoResPollTimerRef.current) {
+        window.clearTimeout(videoResPollTimerRef.current);
+        videoResPollTimerRef.current = null;
+      }
+    };
   }, [activeTab]);
 
   const getViewingXhsVideoUrl = (videoId?: string) => {

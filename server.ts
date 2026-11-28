@@ -2597,7 +2597,6 @@ async function startServer() {
     }
   });
 
-  const videoResolutionCache = new Map<string, { tag: string; width?: number; height?: number }>();
   let ffprobeAvailable: boolean | null = null;
 
   const formatVideoResolutionTag = (width: number, height: number): string => {
@@ -2610,6 +2609,112 @@ async function startServer() {
     if (minDim >= 440) return '480P';
     if (minDim >= 320) return '360P';
     return minDim > 0 ? `${minDim}P` : '';
+  };
+
+  /**
+   * 纯 Node.js 快速解析 MP4/MOV moov->trak->tkhd 盒子读取真实分辨率（零外部进程，跳过 mdat，单文件 <1ms）
+   */
+  const readMp4DimensionsFast = (absPath: string): { width: number; height: number } | null => {
+    let fd: number | null = null;
+    try {
+      const stat = fs.statSync(absPath);
+      const fileSize = stat.size;
+      if (fileSize < 32) return null;
+
+      fd = fs.openSync(absPath, 'r');
+      const headerBuf = Buffer.alloc(16);
+      let offset = 0;
+
+      for (let boxCount = 0; boxCount < 64 && offset + 8 <= fileSize; boxCount++) {
+        const readLen = Math.min(16, fileSize - offset);
+        const bytes = fs.readSync(fd, headerBuf, 0, readLen, offset);
+        if (bytes < 8) break;
+
+        let boxSize = headerBuf.readUInt32BE(0);
+        const boxType = headerBuf.toString('ascii', 4, 8);
+        let headerSize = 8;
+
+        if (boxSize === 1) {
+          if (bytes < 16) break;
+          boxSize = Number(headerBuf.readBigUInt64BE(8));
+          headerSize = 16;
+        } else if (boxSize === 0) {
+          boxSize = fileSize - offset;
+        }
+
+        if (!Number.isFinite(boxSize) || boxSize < headerSize || offset + boxSize > fileSize) {
+          break;
+        }
+
+        if (boxType === 'moov') {
+          const payloadLen = boxSize - headerSize;
+          if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) return null;
+          const moovBuf = Buffer.alloc(payloadLen);
+          const got = fs.readSync(fd, moovBuf, 0, payloadLen, offset + headerSize);
+          if (got < 16) return null;
+
+          // 在 moov 内遍历 trak -> tkhd
+          let pos = 0;
+          while (pos + 8 <= got) {
+            let childSize = moovBuf.readUInt32BE(pos);
+            const childType = moovBuf.toString('ascii', pos + 4, pos + 8);
+            let childHeader = 8;
+            if (childSize === 1 && pos + 16 <= got) {
+              childSize = Number(moovBuf.readBigUInt64BE(pos + 8));
+              childHeader = 16;
+            } else if (childSize === 0) {
+              childSize = got - pos;
+            }
+            if (childSize < childHeader || pos + childSize > got) break;
+
+            if (childType === 'trak') {
+              let tPos = pos + childHeader;
+              const tEnd = pos + childSize;
+              while (tPos + 8 <= tEnd) {
+                let subSize = moovBuf.readUInt32BE(tPos);
+                const subType = moovBuf.toString('ascii', tPos + 4, tPos + 8);
+                let subHeader = 8;
+                if (subSize === 1 && tPos + 16 <= tEnd) {
+                  subSize = Number(moovBuf.readBigUInt64BE(tPos + 8));
+                  subHeader = 16;
+                } else if (subSize === 0) {
+                  subSize = tEnd - tPos;
+                }
+                if (subSize < subHeader || tPos + subSize > tEnd) break;
+
+                if (subType === 'tkhd') {
+                  const dataStart = tPos + subHeader;
+                  if (dataStart + 84 <= tPos + subSize) {
+                    const version = moovBuf[dataStart];
+                    const wOff = dataStart + (version === 1 ? 88 : 76);
+                    const hOff = dataStart + (version === 1 ? 92 : 80);
+                    if (hOff + 4 <= tPos + subSize) {
+                      const width = Math.round(moovBuf.readUInt32BE(wOff) / 65536);
+                      const height = Math.round(moovBuf.readUInt32BE(hOff) / 65536);
+                      if (width >= 64 && height >= 64 && width <= 16384 && height <= 16384) {
+                        return { width, height };
+                      }
+                    }
+                  }
+                }
+                tPos += subSize;
+              }
+            }
+            pos += childSize;
+          }
+          return null;
+        }
+
+        offset += boxSize;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
   };
 
   const execFileOutput = (bin: string, args: string[], timeoutMs = 8000): Promise<{ stdout: string; stderr: string; code: number | null; enoent: boolean }> =>
@@ -2638,7 +2743,7 @@ async function startServer() {
     return null;
   };
 
-  const probeVideoDimensions = async (absPath: string): Promise<{ width: number; height: number } | null> => {
+  const probeVideoDimensionsFallback = async (absPath: string): Promise<{ width: number; height: number } | null> => {
     if (ffprobeAvailable !== false) {
       const probe = await execFileOutput('ffprobe', [
         '-v', 'error',
@@ -2685,29 +2790,64 @@ async function startServer() {
     return '';
   };
 
-  const getVideoResolutionInfo = async (absVideoPath: string, taskData: any, finalPath: string): Promise<{ tag: string; width?: number; height?: number }> => {
-    try {
-      if (fs.existsSync(absVideoPath)) {
-        const st = fs.statSync(absVideoPath);
-        const cacheKey = `${absVideoPath}:${st.mtimeMs}:${st.size}`;
-        const cached = videoResolutionCache.get(cacheKey);
-        if (cached) return cached;
+  // 非阻塞后台视频分辨率探测队列（结果持久化写入 SQLite assets 表，重启后 0 耗时）
+  interface VideoProbeJob {
+    assetId: number;
+    absVideoPath: string;
+    finalPath: string;
+    taskData: any;
+  }
+  const videoProbeQueue: VideoProbeJob[] = [];
+  const queuedVideoProbeIds = new Set<number>();
+  let activeVideoProbes = 0;
+  const MAX_BG_VIDEO_PROBES = 4;
 
-        const dims = await probeVideoDimensions(absVideoPath);
-        if (dims) {
-          const info = { tag: formatVideoResolutionTag(dims.width, dims.height), width: dims.width, height: dims.height };
-          videoResolutionCache.set(cacheKey, info);
-          return info;
+  const updateAssetResolutionStmt = db.prepare(
+    'UPDATE assets SET video_width = ?, video_height = ?, resolution_tag = ? WHERE id = ?'
+  );
+
+  const pumpVideoProbeQueue = () => {
+    while (activeVideoProbes < MAX_BG_VIDEO_PROBES && videoProbeQueue.length > 0) {
+      const job = videoProbeQueue.shift()!;
+      activeVideoProbes++;
+      setImmediate(async () => {
+        try {
+          let dims: { width: number; height: number } | null = null;
+          if (fs.existsSync(job.absVideoPath)) {
+            dims = readMp4DimensionsFast(job.absVideoPath);
+            if (!dims) {
+              dims = await probeVideoDimensionsFallback(job.absVideoPath);
+            }
+          }
+          if (dims) {
+            const tag = formatVideoResolutionTag(dims.width, dims.height);
+            updateAssetResolutionStmt.run(dims.width, dims.height, tag, job.assetId);
+          } else {
+            const fallbackTag = fallbackResolutionFromTaskData(job.taskData, job.finalPath);
+            if (fallbackTag) {
+              updateAssetResolutionStmt.run(null, null, fallbackTag, job.assetId);
+            }
+          }
+        } catch {
+          // ignore individual probe failures
+        } finally {
+          queuedVideoProbeIds.delete(job.assetId);
+          activeVideoProbes--;
+          pumpVideoProbeQueue();
         }
-      }
-    } catch {
-      // ignore probe failure and fall back below
+      });
     }
-    return { tag: fallbackResolutionFromTaskData(taskData, finalPath) };
   };
 
-  // Get all downloaded videos
-  app.get('/api/videos', requireAuth, checkAccess, async (req: any, res) => {
+  const enqueueVideoResolutionProbe = (job: VideoProbeJob) => {
+    if (queuedVideoProbeIds.has(job.assetId)) return;
+    queuedVideoProbeIds.add(job.assetId);
+    videoProbeQueue.push(job);
+    pumpVideoProbeQueue();
+  };
+
+  // Get all downloaded videos（立即返回数据库记录不阻塞前端首屏，缺失分辨率的视频异步后台探测入库）
+  app.get('/api/videos', requireAuth, checkAccess, (req: any, res) => {
     const user = req.session.user;
 
     let query = 'SELECT assets.*, users.username, tasks.data AS task_data FROM assets LEFT JOIN users ON assets.user_id = users.id LEFT JOIN tasks ON assets.job_id = tasks.id WHERE assets.type = ?';
@@ -2722,44 +2862,94 @@ async function startServer() {
 
     try {
       const rows = db.prepare(query).all(...params) as any[];
-      const results: any[] = new Array(rows.length);
-      const concurrency = 6;
-      let cursor = 0;
+      const results = rows.map((row) => {
+        let taskData = null;
+        try { if (row.task_data) taskData = JSON.parse(row.task_data); } catch (e) {}
 
-      const workerLoop = async () => {
-        while (cursor < rows.length) {
-          const idx = cursor++;
-          const row = rows[idx];
-          let taskData = null;
-          try { if (row.task_data) taskData = JSON.parse(row.task_data); } catch (e) {}
-
-          let finalPath = row.file_path.replace(/\\/g, '/');
-          if (finalPath.startsWith('downloads/videos/')) {
-            finalPath = finalPath.replace('downloads/videos/', '');
-          }
-
-          const absVideoPath = path.join(videoDownloadDir, finalPath);
-          const resInfo = await getVideoResolutionInfo(absVideoPath, taskData, finalPath);
-
-          results[idx] = {
-            path: finalPath,
-            userId: row.user_id,
-            username: row.username,
-            createdAt: row.created_at,
-            jobId: row.job_id,
-            taskData: taskData,
-            resolutionTag: resInfo.tag,
-            videoWidth: resInfo.width,
-            videoHeight: resInfo.height,
-            isPublished: row.is_published || 0
-          };
+        let finalPath = row.file_path.replace(/\\/g, '/');
+        if (finalPath.startsWith('downloads/videos/')) {
+          finalPath = finalPath.replace('downloads/videos/', '');
         }
-      };
 
-      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, rows.length)) }, () => workerLoop()));
+        const resolutionTag = typeof row.resolution_tag === 'string' ? row.resolution_tag : '';
+        if (!resolutionTag) {
+          enqueueVideoResolutionProbe({
+            assetId: row.id,
+            absVideoPath: path.join(videoDownloadDir, finalPath),
+            finalPath,
+            taskData
+          });
+        }
+
+        return {
+          path: finalPath,
+          userId: row.user_id,
+          username: row.username,
+          createdAt: row.created_at,
+          jobId: row.job_id,
+          taskData,
+          resolutionTag,
+          videoWidth: row.video_width || undefined,
+          videoHeight: row.video_height || undefined,
+          isPublished: row.is_published || 0
+        };
+      });
       res.json(results);
     } catch (err) {
       console.error('Failed to read videos from DB:', err);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // 轻量接口：前端后台静默拉取已探测完成的视频分辨率角标（纯 SQLite 查询，毫秒级返回）
+  app.post('/api/videos/resolutions', requireAuth, checkAccess, (req: any, res) => {
+    const user = req.session.user;
+    const rawPaths: unknown = req.body?.paths;
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+      return res.json({ resolutions: {}, pendingCount: 0 });
+    }
+
+    const wanted = new Set(
+      rawPaths
+        .filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length < 300)
+        .slice(0, 500)
+        .map(p => p.replace(/\\/g, '/'))
+    );
+    if (wanted.size === 0) {
+      return res.json({ resolutions: {}, pendingCount: 0 });
+    }
+
+    try {
+      let query = 'SELECT id, file_path, resolution_tag, video_width, video_height FROM assets WHERE type = ?';
+      const params: any[] = ['video'];
+      if (user.role !== 'admin') {
+        query += ' AND user_id = ?';
+        params.push(user.id);
+      }
+      const rows = db.prepare(query).all(...params) as any[];
+      const resolutions: Record<string, { resolutionTag: string; videoWidth?: number; videoHeight?: number }> = {};
+      let pendingCount = 0;
+
+      for (const row of rows) {
+        let normalized = String(row.file_path || '').replace(/\\/g, '/');
+        if (normalized.startsWith('downloads/videos/')) {
+          normalized = normalized.replace('downloads/videos/', '');
+        }
+        if (!wanted.has(normalized)) continue;
+        if (row.resolution_tag) {
+          resolutions[normalized] = {
+            resolutionTag: row.resolution_tag,
+            videoWidth: row.video_width || undefined,
+            videoHeight: row.video_height || undefined
+          };
+        } else if (queuedVideoProbeIds.has(row.id)) {
+          pendingCount++;
+        }
+      }
+
+      res.json({ resolutions, pendingCount });
+    } catch (err) {
+      console.error('Failed to fetch video resolutions:', err);
       res.status(500).json({ error: 'Internal server error' });
     }
   });

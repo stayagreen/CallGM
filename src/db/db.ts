@@ -124,6 +124,9 @@ try { db.exec('ALTER TABLE users ADD COLUMN bound_worker_id TEXT;'); } catch (e)
 try { db.exec('ALTER TABLE xhs_notes ADD COLUMN is_draft INTEGER DEFAULT 0;'); } catch (e) {}
 try { db.exec('ALTER TABLE assets ADD COLUMN group_id INTEGER;'); } catch (e) {}
 try { db.exec('ALTER TABLE assets ADD COLUMN is_published INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE assets ADD COLUMN video_width INTEGER;'); } catch (e) {}
+try { db.exec('ALTER TABLE assets ADD COLUMN video_height INTEGER;'); } catch (e) {}
+try { db.exec('ALTER TABLE assets ADD COLUMN resolution_tag TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE asset_groups ADD COLUMN type TEXT NOT NULL DEFAULT "image";'); } catch (e) {}
 try {
   db.exec(`
