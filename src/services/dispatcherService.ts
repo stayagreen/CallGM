@@ -3,6 +3,7 @@ import db from "../db/db.js";
 import path from "path";
 import os from "os";
 import fs from "fs";
+import { aiVideoJobProgress } from "../../ai_video_automation.js";
 
 export class DispatcherService {
   private io: Server | null = null;
@@ -31,7 +32,7 @@ export class DispatcherService {
     this.io.on("connection", (socket) => {
       console.log(`[Dispatcher] New connection: ${socket.id}`);
 
-      socket.on("register", (data: { token: string }) => {
+      socket.on("register", (data: { token: string; flowVideo?: boolean; activeFlowJobId?: string }) => {
         const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(data.token) as any;
         if (!workerRow) {
           socket.emit("auth_error", "Invalid token");
@@ -39,8 +40,16 @@ export class DispatcherService {
           return;
         }
 
+        socket.data.flowVideo = data.flowVideo === true;
+        socket.data.flowJobId = socket.data.flowVideo && typeof data.activeFlowJobId === 'string' ? data.activeFlowJobId : null;
+        if (socket.data.flowVideo) {
+          db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE type = 'ai_video' AND worker_id = ? AND status = 'running' AND id != ?`)
+            .run('电脑客户端已重启，请重新提交任务。', workerRow.id, socket.data.flowJobId || '');
+        }
         const ip = socket.handshake.address;
-        db.prepare('UPDATE workers SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?').run('idle', ip, workerRow.id);
+        db.prepare('UPDATE workers SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(socket.data.flowJobId ? 'running' : 'idle', ip, workerRow.id);
         
         this.connectedWorkers.set(socket.id, data.token);
         socket.emit("registered", { 
@@ -59,6 +68,7 @@ export class DispatcherService {
       });
 
       socket.on("task_status", (data: { jobId: string, progress: any, status: string }) => {
+        if (db.prepare("SELECT 1 FROM tasks WHERE id = ? AND type = 'ai_video'").get(data.jobId)) return;
         // Here we pipe updates to the global jobProgress which the UI reads
         // Need to import jobProgress dynamically to avoid circular dependencies if any
         import("../../automation.js").then(({ jobProgress }) => {
@@ -102,6 +112,28 @@ export class DispatcherService {
         });
       });
 
+      socket.on('ai_video_progress', (data: { jobId: string; completed: number; total: number; message?: string }) => {
+        if (!this.connectedWorkers.has(socket.id) || !data || socket.data.flowJobId !== data.jobId ||
+            !Number.isFinite(data.completed) || !Number.isFinite(data.total)) return;
+        if (!db.prepare("SELECT 1 FROM tasks WHERE id = ? AND status = 'running'").get(data.jobId)) return;
+        aiVideoJobProgress.set(data.jobId, {
+          status: 'running', completed: Math.max(0, Math.min(data.completed, data.total)), total: data.total,
+          message: typeof data.message === 'string' ? data.message.slice(0, 500) : undefined
+        });
+      });
+
+      socket.on('ai_video_ready', (data: { jobId: string }) => {
+        const token = this.connectedWorkers.get(socket.id);
+        if (!token || !data || typeof data.jobId !== 'string' || socket.data.flowJobId !== data.jobId) return;
+        aiVideoJobProgress.delete(data.jobId);
+        socket.data.flowJobId = null;
+        db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'running' AND worker_id = (SELECT id FROM workers WHERE token = ?)`)
+          .run('服务器未收到客户端的任务完成回执。', data.jobId, token);
+        db.prepare("UPDATE workers SET status = 'idle' WHERE token = ?").run(token);
+        this.poke();
+      });
+
       socket.on("xhs_publish_progress", (data: { noteId: number, status: string, progress: number, message: string, url?: string, errorMessage?: string }) => {
         import("../../xhs_automation.js").then(({ xhsProgressMap }) => {
             xhsProgressMap.set(data.noteId, {
@@ -124,6 +156,7 @@ export class DispatcherService {
       socket.on("disconnect", () => {
         const token = this.connectedWorkers.get(socket.id);
         if (token) {
+          if (socket.data.flowJobId) aiVideoJobProgress.delete(socket.data.flowJobId);
           db.prepare('UPDATE workers SET status = ? WHERE token = ?').run('offline', token);
           this.connectedWorkers.delete(socket.id);
           console.log(`[Dispatcher] Worker disconnected: ${token}`);
@@ -168,13 +201,19 @@ export class DispatcherService {
       return false;
   }
 
-  /**
-   * 预留接口：将 AI 视频 (Google Flow) 任务分发至远程 Worker 节点执行
-   * 当前按设计预留接口暂不启用，默认返回 false 回退由本地 Server 节点执行
-   */
-  public dispatchAiVideoToWorker(_task: any, _taskData: any, _config: any): boolean {
-      // TODO: 后续启用远程 Worker 分发时，在此处匹配具备 'flow_video' 能力的在线 Worker 并通过 Socket.IO emit('run_ai_video_task', taskPayload)
-      return false;
+  private dispatchAiVideoToWorker(workerId: string, task: { id: string; user_id: number }, data: any) {
+      const worker = db.prepare("SELECT token FROM workers WHERE id = ? AND status = 'idle'").get(workerId) as { token: string } | undefined;
+      if (!worker) return;
+      const socketId = [...this.connectedWorkers].find(([, token]) => token === worker.token)?.[0];
+      const socket = socketId && this.io?.sockets.sockets.get(socketId);
+      if (!socket || !socket.data.flowVideo || socket.data.flowJobId) return;
+
+      db.transaction(() => {
+        db.prepare("UPDATE tasks SET status = 'running', worker_id = ?, error = NULL WHERE id = ?").run(workerId, task.id);
+        db.prepare("UPDATE workers SET status = 'running' WHERE id = ?").run(workerId);
+      })();
+      socket.data.flowJobId = task.id;
+      socket.emit('run_ai_video_task', { id: task.id, userId: task.user_id, data });
   }
 
   private isDispatching = false;
@@ -219,7 +258,7 @@ export class DispatcherService {
       const counts = db.prepare('SELECT type, COUNT(*) as count FROM tasks WHERE status = ? GROUP BY type').all('running') as any[];
       let runningImageCount = 0;
       counts.forEach(c => {
-          if (c.type !== 'video') runningImageCount = c.count;
+          if (c.type === 'image') runningImageCount = c.count;
       });
 
       const maxImage = config.globalConcurrency || 10;
@@ -238,11 +277,12 @@ export class DispatcherService {
          if (task.type === 'video') {
              console.log(`[Dispatcher] Task ${task.id} is VIDEO, forcing server dispatch.`);
          } else if (task.type === 'ai_video') {
-             // AI Video (Google Flow): 先尝试调用预留的远程 Worker 分发接口，默认回退至本地 Server 执行
-             dispatched = this.dispatchAiVideoToWorker(task, taskData, config);
-             if (!dispatched) {
-                 console.log(`[Dispatcher] Task ${task.id} is AI_VIDEO, using local server dispatch (worker dispatch reserved).`);
+             const user = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(task.user_id) as { role: string; bound_worker_id?: string } | undefined;
+             if (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id') {
+                 this.dispatchAiVideoToWorker(user.bound_worker_id, task, taskData);
+                 continue;
              }
+             if (user?.role !== 'admin') continue;
          } else {
              console.log(`[Dispatcher] Task ${task.id} (${task.type}) strategy: ${strategy}`);
              
@@ -338,7 +378,7 @@ export class DispatcherService {
                 const filename = `${task.id}.json`;
                 fs.writeFileSync(path.join(userTaskDir, filename), JSON.stringify(taskData, null, 2));
 
-                db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('running', task.id);
+                db.prepare('UPDATE tasks SET status = ?, worker_id = NULL WHERE id = ?').run('running', task.id);
                 console.log(`[Dispatcher] -> Dispatched task ${task.id} to LOCAL SERVER (${baseDirName}).`);
                 dispatched = true;
                 if (task.type !== 'video' && task.type !== 'ai_video') runningImageCount++;

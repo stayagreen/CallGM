@@ -1,0 +1,127 @@
+import type { Express, Request, Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
+import db from '../db/db.js';
+import { getFlowDownloadResolution } from '../lib/flowVideoDownload.js';
+import { generateVideoThumbnail } from '../../ai_video_automation.js';
+
+interface WorkerVideoTask {
+  user_id: number;
+  status: string;
+  data: string;
+  result_files: string;
+}
+
+function assignedTask(req: Request, res: Response): WorkerVideoTask | undefined {
+  const token = req.get('authorization')?.match(/^Bearer (.+)$/i)?.[1];
+  const worker = token && db.prepare('SELECT id FROM workers WHERE token = ? AND id != ?').get(token, 'local-server-id') as { id: string } | undefined;
+  if (!worker) {
+    res.status(401).json({ error: 'Worker authentication required' });
+    return;
+  }
+
+  const task = db.prepare(`SELECT user_id, status, data, result_files FROM tasks
+    WHERE id = ? AND type = 'ai_video' AND worker_id = ?`).get(req.params.jobId, worker.id) as WorkerVideoTask | undefined;
+  if (!task) {
+    res.status(404).json({ error: 'AI video task not assigned to this worker' });
+    return;
+  }
+  return task;
+}
+
+export function registerAiVideoWorkerRoutes(app: Express, videoDir: string, thumbnailDir: string) {
+  app.post('/api/worker/ai-video-result/:jobId/:filename', async (req, res) => {
+    const { jobId, filename } = req.params;
+    if (!/^task_aivideo_\d+_\d+$/.test(jobId) || !/^flow_video_\d+_\d+\.(mp4|webm|mov)$/i.test(filename)) {
+      return res.status(400).json({ error: 'Invalid video result name' });
+    }
+
+    const task = assignedTask(req, res);
+    if (!task) return;
+
+    const resultFilename = `${jobId}_${filename}`;
+    const relativePath = `${task.user_id}/${resultFilename}`;
+    const targetDir = path.join(videoDir, String(task.user_id));
+    const targetPath = path.join(targetDir, resultFilename);
+    if (JSON.parse(task.result_files || '[]').includes(relativePath) && fs.existsSync(targetPath)) {
+      return res.json({ file: relativePath });
+    }
+    if (task.status !== 'running') return res.status(409).json({ error: 'AI video task is no longer running' });
+
+    const length = Number(req.get('content-length'));
+    if (!req.is('application/octet-stream') || !Number.isSafeInteger(length) || length <= 0) {
+      return res.status(400).json({ error: 'A video stream with a content length is required' });
+    }
+    if (length > 500 * 1024 * 1024) return res.status(413).json({ error: 'Video exceeds 500 MiB' });
+
+    const temporaryPath = path.join(targetDir, `.${randomUUID()}.upload`);
+    let moved = false;
+    try {
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      await pipeline(req, fs.createWriteStream(temporaryPath, { flags: 'wx' }));
+      if ((await fs.promises.stat(temporaryPath)).size !== length) {
+        return res.status(400).json({ error: 'Incomplete video stream' });
+      }
+
+      const current = assignedTask(req, res);
+      if (!current) return;
+      const files: string[] = JSON.parse(current.result_files || '[]');
+      if (files.includes(relativePath) && fs.existsSync(targetPath)) return res.json({ file: relativePath });
+      if (current.status !== 'running') return res.status(409).json({ error: 'AI video task is no longer running' });
+
+      fs.renameSync(temporaryPath, targetPath);
+      moved = true;
+      db.transaction(() => {
+        db.prepare(`INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path)
+          VALUES (?, ?, 'video', ?)`).run(task.user_id, jobId, relativePath);
+        if (!files.includes(relativePath)) files.push(relativePath);
+        db.prepare('UPDATE tasks SET result_files = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(JSON.stringify(files), jobId);
+      })();
+
+      const thumbnailPath = path.join(thumbnailDir, relativePath.replace(/\.[^.]+$/, '.jpg'));
+      void generateVideoThumbnail(targetPath, thumbnailPath).catch(console.error);
+      return res.json({ file: relativePath });
+    } catch (error) {
+      if (moved) await fs.promises.rm(targetPath, { force: true }).catch(console.error);
+      console.error('[FlowAI] Worker video upload failed:', error);
+      if (!res.destroyed) return res.status(500).json({ error: 'Unable to save video' });
+    } finally {
+      await fs.promises.rm(temporaryPath, { force: true }).catch(console.error);
+    }
+  });
+
+  app.post('/api/worker/ai-video-finish/:jobId', (req, res) => {
+    const task = assignedTask(req, res);
+    if (!task) return;
+    if (task.status !== 'running') return res.json({ status: task.status });
+
+    const data = JSON.parse(task.data);
+    const originalTasks = Array.isArray(data) ? data : (data.tasks || []);
+    const files: string[] = JSON.parse(task.result_files || '[]');
+    const reportedTasks = Array.isArray(req.body?.tasks) ? req.body.tasks : [];
+    const tasks = originalTasks.map((original: { downloadResolution?: unknown }, index: number) => {
+      const report = reportedTasks[index];
+      const downloadedFiles = Array.isArray(report?.downloadedFiles)
+        ? report.downloadedFiles.filter((file: string) => files.includes(file))
+        : [];
+      return {
+        ...original,
+        downloadResolution: getFlowDownloadResolution(original.downloadResolution),
+        downloadedFiles,
+        status: downloadedFiles.length && report.status === 'completed' ? 'completed' : 'failed'
+      };
+    });
+    const status = files.length && tasks.length && tasks.every((item: { status: string }) => item.status === 'completed')
+      ? 'completed' : 'failed';
+    const requested = originalTasks.reduce((total: number, item: { count?: number }) =>
+      total + Math.max(1, parseInt(String(item.count)) || 1), 0);
+    const progress = status === 'completed' ? 100 : requested ? Math.min(99, Math.round(files.length / requested * 100)) : 0;
+    const error = typeof req.body?.message === 'string' ? req.body.message.slice(0, 500) : '';
+    db.prepare(`UPDATE tasks SET status = ?, progress = ?, data = ?, error = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'running'`).run(status, progress, JSON.stringify(Array.isArray(data) ? tasks : { ...data, tasks }), error, req.params.jobId);
+    return res.json({ status });
+  });
+}

@@ -1,8 +1,10 @@
 import io from "socket.io-client";
 import fs from "fs";
 import path from "path";
+import os from "node:os";
 import { pathToFileURL } from "url";
 import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched } from "../automation.js";
+import { aiVideoJobProgress, cancelledAiVideoJobs, executeAiVideoBatch, videoDownloadDir } from "../ai_video_automation.js";
 
 // ========= 配置加载逻辑 =========
 const configPath = path.join(process.cwd(), "config.json");
@@ -40,10 +42,12 @@ const socket = io(DEFAULT_SERVER_URL, {
     reconnection: true,
     reconnectionAttempts: Infinity
 });
+let activeFlowJobId: string | null = null;
+let flowCancelled = false;
 
 socket.on("connect", () => {
     console.log("成功连接到主服务器! 等待鉴权...");
-    socket.emit("register", { token: WORKER_TOKEN });
+    socket.emit("register", { token: WORKER_TOKEN, flowVideo: true, activeFlowJobId });
 });
 
 socket.on("registered", (info: any) => {
@@ -72,14 +76,19 @@ socket.on("registered", (info: any) => {
         }
     }
     
-    // 定期上报心跳和任务进度
-    setInterval(() => {
-        socket.emit("heartbeat");
-        for (const [jobId, progress] of jobProgress.entries()) {
-            socket.emit("task_status", { jobId, progress, status: (progress as any).status || 'running' });
-        }
-    }, 5000);
 });
+
+setInterval(() => {
+    if (!socket.connected) return;
+    socket.emit("heartbeat");
+    for (const [jobId, progress] of jobProgress.entries()) {
+        socket.emit("task_status", { jobId, progress, status: progress.status || 'running' });
+    }
+    if (activeFlowJobId) {
+        const progress = aiVideoJobProgress.get(activeFlowJobId);
+        if (progress) socket.emit('ai_video_progress', { ...progress, jobId: activeFlowJobId });
+    }
+}, 2000);
 
 socket.on("run_task", async (taskData: any) => {
     const { id: jobId, data, serverUrl, userId } = taskData;
@@ -170,13 +179,102 @@ socket.on("run_task", async (taskData: any) => {
 
 socket.on("cancel_task", (payload: any) => {
     const jobId = payload.jobId;
+    if (jobId === activeFlowJobId) {
+        flowCancelled = true;
+        cancelledAiVideoJobs.add(jobId);
+        return;
+    }
     cancelledJobs.add(jobId);
     console.log(`[任务] 已加入取消队列: ${jobId}`);
 });
 
-// 预留接口：接收主服务器下发的 AI 视频 (Google Flow) 生成任务
-socket.on("run_ai_video_task", async (taskData: any) => {
-    console.log(`[AI视频-预留接口] 收到主服务器下发的 AI 视频任务: ${taskData?.id} (当前预留接口暂未启用远程执行)`);
+async function postFlowResult(endpoint: string, makeRequest: () => RequestInit & { duplex?: 'half' }) {
+    for (let attempt = 1; ; attempt++) {
+        const request = makeRequest();
+        try {
+            const response = await fetch(`${DEFAULT_SERVER_URL.replace(/\/+$/, '')}${endpoint}`, request);
+            if (response.status < 500) return response;
+            await response.body?.cancel();
+            throw new Error(`HTTP ${response.status}`);
+        } catch (error) {
+            if (attempt === 3 || flowCancelled) throw error;
+            await new Promise(resolve => setTimeout(resolve, attempt * 2000));
+        } finally {
+            if (request.body instanceof fs.ReadStream) request.body.destroy();
+        }
+    }
+}
+
+socket.on('run_ai_video_task', async ({ id: jobId, data, userId }: { id: string; data: any; userId: number }) => {
+    if (activeFlowJobId) return;
+    activeFlowJobId = jobId;
+    flowCancelled = false;
+    const headers = { Authorization: `Bearer ${WORKER_TOKEN}` };
+    const reports: { downloadedFiles: string[]; status: string }[] = [];
+    let message = '';
+    let downloadDirectory: string | undefined;
+
+    try {
+        downloadDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'callgm-flow-'));
+        const tasks = (Array.isArray(data) ? data : data.tasks).map((task: object) => ({ ...task, downloadedFiles: [] }));
+        const uploadedFiles = new Map<string, string>();
+        const result = await executeAiVideoBatch({ tasks }, jobId, userId, {
+            serverUrl: DEFAULT_SERVER_URL,
+            downloadDirectory,
+            onVideo: async (file) => {
+                if (flowCancelled) return;
+                const progress = aiVideoJobProgress.get(jobId);
+                if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: '正在将电脑上的视频回传服务器…' });
+                const filename = path.basename(file);
+                const localPath = path.join(videoDownloadDir, String(userId), filename);
+                try {
+                    const { size } = await fs.promises.stat(localPath);
+                    const response = await postFlowResult(`/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}`, () => ({
+                        method: 'POST',
+                        headers: { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
+                        body: fs.createReadStream(localPath) as unknown as BodyInit,
+                        duplex: 'half',
+                        signal: AbortSignal.timeout(240_000)
+                    }));
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const { file: remotePath } = await response.json() as { file: string };
+                    uploadedFiles.set(file, remotePath);
+                } catch (error) {
+                    message = '有视频未能回传，生成的视频已保存在电脑客户端。';
+                    console.error(`[FlowAI] 上传 ${filename} 失败:`, error);
+                }
+            }
+        });
+        const progress = aiVideoJobProgress.get(jobId);
+        if (progress?.status === 'failed' && progress.message) {
+            message = [progress.message, message].filter(Boolean).join('。');
+        }
+        for (const task of result.tasks) {
+            const downloadedFiles = (task.downloadedFiles || []).flatMap((file: string) => uploadedFiles.get(file) || []);
+            const expected = Math.max(1, parseInt(task.count) || 1);
+            reports.push({ downloadedFiles, status: downloadedFiles.length === expected ? 'completed' : 'failed' });
+        }
+        if (!message && reports.some(report => report.status === 'failed')) message = '部分视频未能生成，请检查电脑上的 Flow 浏览器。';
+    } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+        console.error(`[FlowAI] 任务 ${jobId} 失败:`, error);
+    } finally {
+        try {
+            const response = await postFlowResult(`/api/worker/ai-video-finish/${encodeURIComponent(jobId)}`, () => ({
+                method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tasks: reports, message }), signal: AbortSignal.timeout(20_000)
+            }));
+            if (!response.ok && !flowCancelled) throw new Error(`HTTP ${response.status}`);
+        } catch (error) {
+            console.error(`[FlowAI] 任务 ${jobId} 回执失败:`, error);
+        } finally {
+            aiVideoJobProgress.delete(jobId);
+            cancelledAiVideoJobs.delete(jobId);
+            activeFlowJobId = null;
+            if (socket.connected) socket.emit('ai_video_ready', { jobId });
+            if (downloadDirectory) await fs.promises.rm(downloadDirectory, { recursive: true, force: true }).catch(console.error);
+        }
+    }
 });
 
 socket.on("admin_command", async (data: any) => {

@@ -9,6 +9,7 @@ import { ImageCropper } from './components/ImageCropper';
 import { VideoCropper } from './components/VideoCropper';
 import { VideoBgmChanger } from './components/VideoBgmChanger';
 import { XhsPhonePreview } from './components/XhsPhonePreview';
+import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
 
 // Shared type interfaces
 interface Task {
@@ -21,6 +22,7 @@ interface Task {
   executor?: 'js' | 'cdp';
   aspectRatio?: '16:9' | '9:16';
   resolution?: '360p' | '720p';
+  downloadResolution?: FlowDownloadResolution;
   duration?: number;
   status?: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'paused';
 }
@@ -98,7 +100,7 @@ const JobItem = React.memo(({
           />
         </div>
         
-        <div className="flex-grow">
+        <div className={isAiVideo ? 'min-w-0 flex-grow' : 'flex-grow'}>
           <div 
             className="cursor-pointer select-none"
             onClick={() => onToggleExpand(job.id)}
@@ -146,6 +148,9 @@ const JobItem = React.memo(({
                   )}
                 </>
               )}
+              {isAiVideo && job.status !== 'running' && job.statusMessage && (
+                <span className="text-xs text-gray-600">{job.statusMessage}</span>
+              )}
             </div>
           </div>
           
@@ -153,16 +158,18 @@ const JobItem = React.memo(({
             <div className="mt-5 pt-5 border-t border-gray-100 space-y-4">
               {job.tasks.map((t: any, idx: number) => (
                 <div key={idx} className="bg-gray-50 p-4 rounded-xl border border-gray-200">
-                  <div className="flex justify-between items-start mb-3">
-                    <p className="text-sm font-bold text-gray-800 flex-grow">任务 {idx + 1}: <span className="font-normal text-gray-600">{t.prompt}</span></p>
-                    <div className="flex gap-2 flex-wrap justify-end">
+                  <div className={`mb-3 flex ${isAiVideo ? 'flex-col gap-2 sm:flex-row sm:items-center' : 'items-start justify-between'}`}>
+                    <p className={`text-sm font-bold text-gray-800 ${isAiVideo ? 'order-2 min-w-0 truncate sm:order-1 sm:flex-1' : 'flex-grow'}`}>
+                      任务 {idx + 1}: <span className="font-normal text-gray-600">{t.prompt}</span>
+                    </p>
+                    <div className={isAiVideo ? 'order-1 flex max-w-full flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap sm:order-2 sm:shrink-0' : 'flex flex-wrap justify-end gap-2'}>
                       {isAiVideo && (
                         <>
                           <span className="text-xs font-medium text-purple-700 bg-purple-100 px-2 py-1 rounded">
                             {t.aspectRatio === '9:16' ? '竖屏 9:16' : '横屏 16:9'}
                           </span>
                           <span className="text-xs font-medium text-indigo-700 bg-indigo-100 px-2 py-1 rounded">
-                            {t.resolution || '720p'}
+                            下载 {t.downloadResolution || t.resolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}
                           </span>
                           <span className="text-xs font-medium text-blue-700 bg-blue-100 px-2 py-1 rounded">
                             {t.duration || 5} 秒
@@ -2560,6 +2567,7 @@ function MainApp() {
       download: true,
       aspectRatio: '16:9',
       resolution: '720p',
+      downloadResolution: DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
       duration: 5
     };
     setAiVideoTasks([...aiVideoTasks, newTask]);
@@ -2994,7 +3002,8 @@ function MainApp() {
       if (response.ok) {
         await fetchAiVideoJobs();
       } else {
-        alert('AI视频任务提交失败，请检查网络');
+        const error = await response.json().catch(() => ({}));
+        alert(error.error || 'AI视频任务提交失败，请检查网络');
       }
     } catch (error) {
       console.error('AI Video Execution failed:', error);
@@ -3596,7 +3605,7 @@ function MainApp() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 mb-6 p-4 bg-gray-50 rounded-xl border border-gray-100 text-gray-700">
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4 mb-6 p-4 bg-gray-50 rounded-xl border border-gray-100 text-gray-700">
                 <label className="flex flex-col gap-1.5">
                   <span className="text-xs font-bold text-gray-500">画幅比例</span>
                   <select 
@@ -3610,7 +3619,7 @@ function MainApp() {
                 </label>
 
                 <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-bold text-gray-500">视频分辨率</span>
+                  <span className="text-xs font-bold text-gray-500">生成分辨率</span>
                   <select 
                     value={activeAiVideoTask?.resolution || '720p'} 
                     onChange={(e) => updateAiVideoTask({ resolution: e.target.value as '360p' | '720p' })}
@@ -3618,6 +3627,19 @@ function MainApp() {
                   >
                     <option value="720p">720p (高清)</option>
                     <option value="360p">360p (标准)</option>
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-bold text-gray-500">下载清晰度</span>
+                  <select
+                    value={getFlowDownloadResolution(activeAiVideoTask?.downloadResolution)}
+                    onChange={(e) => updateAiVideoTask({ downloadResolution: getFlowDownloadResolution(e.target.value) })}
+                    className="border border-gray-200 p-2.5 rounded-lg bg-white font-bold text-indigo-600 outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    {FLOW_DOWNLOAD_RESOLUTIONS.map(option => (
+                      <option key={option} value={option}>{option === '270p' ? '270p (无声)' : option}</option>
+                    ))}
                   </select>
                 </label>
 
@@ -5285,7 +5307,7 @@ function MainApp() {
                     <div className="pt-1">
                       <div className="w-5 h-5 rounded border-gray-200 bg-gray-100" />
                     </div>
-                    <div className="flex-grow">
+                    <div className="min-w-0 flex-grow">
                       <div className="flex justify-between items-start mb-4">
                         <div>
                           <div className="flex items-center gap-2 mb-1">
@@ -5299,8 +5321,9 @@ function MainApp() {
                       </div>
                       <div className="space-y-2">
                         {job.tasks.map((t, idx) => (
-                          <div key={idx} className="text-sm text-gray-500 bg-gray-50 p-2 rounded">
-                            任务 {idx + 1}: {t.prompt} ({t.aspectRatio || '16:9'} · {t.resolution || '720p'} · {t.duration || 5}秒)
+                          <div key={idx} className="flex flex-col gap-1 rounded bg-gray-50 p-2 text-sm text-gray-500 sm:flex-row sm:items-baseline sm:gap-2">
+                            <p className="min-w-0 truncate">任务 {idx + 1}: {t.prompt}</p>
+                            <span className="shrink-0 text-xs">{t.aspectRatio || '16:9'} · 下载 {getFlowDownloadResolution(t.downloadResolution)} · {t.duration || 5}秒</span>
                           </div>
                         ))}
                       </div>
@@ -5353,6 +5376,7 @@ function MainApp() {
                                 download: true,
                                 aspectRatio: t.aspectRatio || '16:9',
                                 resolution: t.resolution || '720p',
+                                downloadResolution: getFlowDownloadResolution(t.downloadResolution),
                                 duration: t.duration || 5
                               };
                               setAiVideoTasks([...aiVideoTasks, newTask]);
@@ -5397,6 +5421,7 @@ function MainApp() {
                         download: true,
                         aspectRatio: t.aspectRatio || '16:9',
                         resolution: t.resolution || '720p',
+                        downloadResolution: getFlowDownloadResolution(t.downloadResolution),
                         duration: t.duration || 5
                       };
                       setAiVideoTasks([...aiVideoTasks, newTask]);

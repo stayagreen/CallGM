@@ -10,10 +10,12 @@ import os from "os";
 import sharp from "sharp";
 import session from "express-session";
 import { checkAccess, getUserStoragePath } from "./src/lib/auth-security.js";
+import { getFlowDownloadResolution } from "./src/lib/flowVideoDownload.js";
 import bcrypt from "bcryptjs";
 import db from "./src/db/db.js";
 import { proxyService } from "./src/services/proxyService.js";
 import { dispatcherService } from "./src/services/dispatcherService.js";
+import { registerAiVideoWorkerRoutes } from "./src/services/aiVideoWorkerRoutes.js";
 import { downloadAndSetupRealESRGAN } from "./src/services/realesrganSetup.js";
 import { createServer } from "http";
 
@@ -539,6 +541,7 @@ async function startServer() {
   const videoHistoryDir = path.join(videoTaskDir, "history");
   const videoDownloadDir = path.join(__dirname, "download", "videos");
   const videoThumbDir = path.join(__dirname, "thumbnails", "videos");
+  registerAiVideoWorkerRoutes(app, videoDownloadDir, videoThumbDir);
   const bgmDir = path.join(__dirname, "bgm");
   
   const tempZipsDir = path.join(uploadsDir, "temp_zips");
@@ -1386,10 +1389,16 @@ async function startServer() {
       return res.status(400).json({ error: "No tasks provided" });
     }
 
+    const currentUser = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(user.id) as any;
+    if (!currentUser || (currentUser.role !== 'admin' && (!currentUser.bound_worker_id || currentUser.bound_worker_id === 'local-server-id'))) {
+      return res.status(409).json({ error: '请先在个人设置中绑定运行 CallGM Worker 的电脑。' });
+    }
+
     const userUploadsDir = path.join(getUserStoragePath(req, uploadsDir));
     if (!fs.existsSync(userUploadsDir)) fs.mkdirSync(userUploadsDir, { recursive: true });
 
     tasks.forEach((task: any) => {
+      task.downloadResolution = getFlowDownloadResolution(task.downloadResolution);
       if (task.images && Array.isArray(task.images)) {
         task.images = task.images.map((img: string) => {
           if (img.startsWith('data:image')) {
@@ -1441,7 +1450,7 @@ async function startServer() {
   app.get("/api/ai-video/jobs", requireAuth, checkAccess, (req: any, res) => {
     const user = req.session.user;
 
-    let query = 'SELECT tasks.*, users.username FROM tasks LEFT JOIN users ON tasks.user_id = users.id WHERE tasks.type = ?';
+    let query = 'SELECT tasks.*, users.username, users.bound_worker_id FROM tasks LEFT JOIN users ON tasks.user_id = users.id WHERE tasks.type = ?';
     const params: any[] = ['ai_video'];
 
     if (user.role !== 'admin') {
@@ -1458,8 +1467,11 @@ async function startServer() {
         const progressInfo = aiVideoJobProgress.get(row.id) as any;
 
         let progress = row.progress;
-        let statusMessage = '';
+        let statusMessage = row.error || '';
         let currentStatus = row.status;
+        if (row.status === 'pending' && row.bound_worker_id && row.bound_worker_id !== 'local-server-id') {
+          statusMessage = '等待绑定的电脑客户端上线并空闲。客户端需支持 AI 视频。';
+        }
 
         if (progressInfo) {
           currentStatus = progressInfo.status;
@@ -1562,6 +1574,8 @@ async function startServer() {
     
     for (const file of filenames) {
       const jobId = file.replace('.json', '');
+      const task = db.prepare('SELECT user_id FROM tasks WHERE id = ?').get(jobId) as { user_id: number } | undefined;
+      if (!task || (req.session.user.role !== 'admin' && task.user_id !== req.session.user.id)) continue;
       
       // Notify dispatcher if it was running on a worker
       dispatcherService.cancelTask(jobId);
@@ -1664,17 +1678,20 @@ async function startServer() {
       };
 
       for (const id of taskIds) {
+        if (typeof id !== 'string') continue;
+        const task = db.prepare('SELECT type, worker_id, user_id FROM tasks WHERE id = ?').get(id) as any;
+        if (!task || (req.session.user.role !== 'admin' && task.user_id !== req.session.user.id)) continue;
+        const remoteAiVideo = task.type === 'ai_video' && task.worker_id && task.worker_id !== 'local-server-id';
         if (action === 'pause' || action === 'pause_delete') {
-            const task = db.prepare('SELECT type, worker_id FROM tasks WHERE id = ?').get(id) as any;
             db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('paused', id);
             dispatcherService.cancelTask(id);
             cancelledJobs.add(id);
             cancelledVideoJobs.add(id);
-            cancelledAiVideoJobs.add(id);
-            if (task) renameFile(id, task.type, true);
+            if (!remoteAiVideo) cancelledAiVideoJobs.add(id);
+            renameFile(id, task.type, true);
 
             // Release worker
-            if (task && task.worker_id) {
+            if (task.worker_id && !remoteAiVideo) {
                const otherRunning = db.prepare('SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = ? AND id != ?').get(task.worker_id, 'running', id) as any;
                if (!otherRunning || otherRunning.count === 0) {
                    db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('idle', task.worker_id);
@@ -1683,12 +1700,11 @@ async function startServer() {
         }
 
         if (action === 'delete' || action === 'pause_delete') {
-            // Need worker_id before delete
-            const task = db.prepare('SELECT worker_id FROM tasks WHERE id = ?').get(id) as any;
+            if (action === 'delete' && remoteAiVideo) dispatcherService.cancelTask(id);
             db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
 
             // Release worker
-            if (task && task.worker_id) {
+            if (task.worker_id && !remoteAiVideo) {
                const otherRunning = db.prepare('SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = ? AND id != ?').get(task.worker_id, 'running', id) as any;
                if (!otherRunning || otherRunning.count === 0) {
                    db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('idle', task.worker_id);

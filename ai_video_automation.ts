@@ -5,10 +5,12 @@ import { fileURLToPath } from 'url';
 import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { randomUUID } from 'crypto';
 import CDP from 'chrome-remote-interface';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import db from './src/db/db.js';
-import { ensureBrowserLaunched, getAutomationConfig } from './automation.js';
+import { ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig } from './automation.js';
+import { getFlowDownloadResolution, matchesFlowDownloadOption, type FlowDownloadResolution } from './src/lib/flowVideoDownload.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,18 +31,8 @@ export const cancelledAiVideoJobs = new Set<string>();
 let isAiVideoWatcherRunning = false;
 let lastHeartbeat = Date.now();
 
-// 记忆鼠标当前所在坐标，避免每次移动都从固定左上角瞬移，降低 reCAPTCHA v3 异常行为评分
-let lastMousePos = {
-  x: 450 + Math.floor(Math.random() * 200),
-  y: 380 + Math.floor(Math.random() * 160)
-};
-
-function randomBetween(min: number, max: number): number {
-  return min + Math.random() * (max - min);
-}
-
 function randomInt(min: number, max: number): number {
-  return Math.floor(randomBetween(min, max + 1));
+  return min + Math.floor(Math.random() * (max - min + 1));
 }
 
 interface RectBox {
@@ -50,126 +42,181 @@ interface RectBox {
   height?: number;
 }
 
-/**
- * 三次贝塞尔曲线 + Ease-In-Out 变速 + 生理微抖动 (模拟真人鼠标轨迹)
- */
-function getHumanBezierPath(start: { x: number; y: number }, end: { x: number; y: number }) {
-  const dist = Math.hypot(end.x - start.x, end.y - start.y);
-  const steps = Math.max(14, Math.min(42, Math.floor(dist / 18) + randomInt(4, 10)));
-
-  const spread = Math.min(140, Math.max(25, dist * 0.25));
-  const cp1 = {
-    x: start.x + (end.x - start.x) * randomBetween(0.2, 0.45) + randomBetween(-spread, spread),
-    y: start.y + (end.y - start.y) * randomBetween(0.2, 0.45) + randomBetween(-spread, spread)
-  };
-  const cp2 = {
-    x: start.x + (end.x - start.x) * randomBetween(0.55, 0.85) + randomBetween(-spread * 0.6, spread * 0.6),
-    y: start.y + (end.y - start.y) * randomBetween(0.55, 0.85) + randomBetween(-spread * 0.6, spread * 0.6)
-  };
-
-  const points: { x: number; y: number; delay: number }[] = [];
-  for (let i = 1; i <= steps; i++) {
-    const rawT = i / steps;
-    // Ease-in-out 映射：起步加速，接近目标减速
-    const t = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2;
-    const u = 1 - t;
-
-    let x = u * u * u * start.x + 3 * u * u * t * cp1.x + 3 * u * t * t * cp2.x + t * t * t * end.x;
-    let y = u * u * u * start.y + 3 * u * u * t * cp1.y + 3 * u * t * t * cp2.y + t * t * t * end.y;
-
-    // 接近终点前加入 ±1.5px 生理微抖动
-    if (i < steps - 2) {
-      x += randomBetween(-1.5, 1.5);
-      y += randomBetween(-1.5, 1.5);
-    }
-
-    // 末端减速停顿略长
-    const delay = rawT > 0.8 ? randomInt(12, 22) : randomInt(6, 14);
-    points.push({ x: Math.round(x), y: Math.round(y), delay });
-  }
-  return points;
+interface WorkerFlowOptions {
+  serverUrl: string;
+  downloadDirectory: string;
+  onVideo: (file: string) => Promise<void>;
 }
 
-/**
- * 计算目标矩形内的随机安全落点（避免每次点击死中心点）
- */
-function pickTargetPoint(rect: RectBox): { x: number; y: number } {
-  const w = rect.width || 10;
-  const h = rect.height || 10;
-  const offsetX = w > 12 ? randomBetween(-w * 0.2, w * 0.2) : randomBetween(-2, 2);
-  const offsetY = h > 12 ? randomBetween(-h * 0.2, h * 0.2) : randomBetween(-2, 2);
-  return {
-    x: Math.max(2, Math.round(rect.x + offsetX)),
-    y: Math.max(2, Math.round(rect.y + offsetY))
-  };
+async function moveTo(Input: any, rect: RectBox) {
+  const point = { x: Math.round(rect.x), y: Math.round(rect.y) };
+  await Input.dispatchMouseEvent({ type: 'mouseMoved', ...point });
+  return point;
 }
 
-/**
- * 拟真平滑移动鼠标到目标区域
- */
-async function humanMoveTo(Input: any, rect: RectBox): Promise<{ x: number; y: number }> {
-  const target = pickTargetPoint(rect);
-  const pathPoints = getHumanBezierPath(lastMousePos, target);
-  for (const pt of pathPoints) {
-    await Input.dispatchMouseEvent({ type: 'mouseMoved', x: pt.x, y: pt.y });
-    await new Promise(r => setTimeout(r, pt.delay));
-  }
-  lastMousePos = { x: target.x, y: target.y };
-  return target;
+async function click(Input: any, rect: RectBox) {
+  const point = await moveTo(Input, rect);
+  await Input.dispatchMouseEvent({ type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+  await Input.dispatchMouseEvent({ type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
 }
 
-/**
- * 100% 原生可信物理点击 (event.isTrusted === true)
- */
-async function humanClick(Input: any, rect: RectBox): Promise<{ x: number; y: number }> {
-  const pt = await humanMoveTo(Input, rect);
-  // 悬停确认延迟
-  await new Promise(r => setTimeout(r, randomInt(120, 310)));
-  await Input.dispatchMouseEvent({ type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-  await new Promise(r => setTimeout(r, randomInt(48, 115)));
-  await Input.dispatchMouseEvent({ type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-  await new Promise(r => setTimeout(r, randomInt(150, 320)));
-  return pt;
-}
-
-/**
- * 直接一次性粘贴注入提示词 (模拟真人复制粘贴动作)
- */
-async function humanPasteText(Input: any, text: string, checkCancel?: () => void) {
-  if (checkCancel) checkCancel();
-  if (!text) return;
-  await new Promise(r => setTimeout(r, randomInt(150, 320)));
-  await Input.insertText({ text });
-  await new Promise(r => setTimeout(r, randomInt(250, 500)));
-}
-
-/**
- * 等待视频生成期间的微活跃模拟（轻微游走鼠标或微滚轮），维持页面自然活跃度
- */
-async function simulateHumanIdlePresence(Input: any) {
-  const nextX = Math.max(120, Math.min(1100, lastMousePos.x + randomInt(-140, 140)));
-  const nextY = Math.max(120, Math.min(720, lastMousePos.y + randomInt(-100, 100)));
-  await humanMoveTo(Input, { x: nextX, y: nextY, width: 16, height: 16 });
-
-  if (Math.random() > 0.5) {
-    const deltaY = randomInt(40, 110) * (Math.random() > 0.5 ? 1 : -1);
-    try {
-      await Input.dispatchMouseEvent({
-        type: 'mouseWheel',
-        x: lastMousePos.x,
-        y: lastMousePos.y,
-        deltaX: 0,
-        deltaY
+export async function trackFlowVideoGeneration(Runtime: any) {
+  const tracker = await Runtime.evaluate({
+    expression: `(() => {
+      const gridEntries = 'flow-grid-tile-container';
+      const cardSelector = document.querySelector(gridEntries) || !document.querySelector('flow-tile-container')
+        ? gridEntries : 'flow-tile-container';
+      const cards = () => Array.from(document.querySelectorAll(cardSelector));
+      const originalCards = new Set(cards());
+      const knownMedia = new Set();
+      const candidates = new Set();
+      const videoTile = card => card.querySelector('flow-video-tile');
+      const mediaKeys = card => Array.from(card.querySelectorAll('video[src], video source[src], img.thumbnail[src], flow-image-tile img[src]'))
+        .flatMap(item => {
+          try {
+            const src = item.getAttribute('src');
+            if (!src) return [];
+            const url = new URL(src, location.href);
+            if (url.protocol !== 'https:' && url.protocol !== 'http:') return [];
+            const path = url.hostname === 'flow.google.com' && url.pathname.startsWith('/api/')
+              ? url.pathname.split('=')[0] : url.pathname;
+            return [url.origin + path];
+          } catch { return []; }
+        });
+      const menuOf = card => videoTile(card)?.querySelector('flow-video-hotbar button.mat-mdc-menu-trigger');
+      const failureOf = card => {
+        if (!videoTile(card)) return undefined;
+        const errorTile = card.querySelector('flow-error-tile');
+        const title = errorTile?.querySelector('.error-title');
+        if (!title || title.checkVisibility?.({ visibilityProperty: true }) === false) return undefined;
+        const detail = errorTile.querySelector('.error-message-text') || errorTile.querySelector('.error-subtitle');
+        return (detail?.textContent || title.textContent || '失败').replace(/\\s+/g, ' ').trim() || '失败';
+      };
+      const isGenerating = card => !!card.querySelector(
+        'flow-generating-tile, flow-pending-tile, flow-generation-placeholder, flow-video-placeholder, .generation-progress, [aria-busy="true"], [role="progressbar"][aria-valuenow]'
+      ) || /^(?:正在生成|生成中|排队中|generating(?: video)?|rendering(?: video)?|queued)[\\s.…0-9%]*$/i.test(card.getAttribute('aria-label') || '');
+      const isEmptyVideoPlaceholder = card => !card.querySelector('flow-image-tile, [src]') &&
+        (videoTile(card) && !menuOf(card) || card.firstElementChild?.matches('flow-tile-container') && !videoTile(card));
+      const ready = card => {
+        const tile = videoTile(card);
+        if (!tile || !menuOf(card) || isGenerating(card)) return false;
+        return Array.from(tile.querySelectorAll('video, img.thumbnail')).some(media => (
+          media.matches('video') ? media.readyState >= 2 && media.videoWidth > 0 :
+          media.complete && media.naturalWidth > 0
+        )) && mediaKeys(tile).length > 0;
+      };
+      const scan = () => {
+        for (const card of originalCards) for (const key of mediaKeys(card)) knownMedia.add(key);
+        const entries = cards();
+        const isOld = card => originalCards.has(card) || mediaKeys(card).some(key => knownMedia.has(key));
+        const oldBoundary = entries.findIndex(isOld);
+        const newLeadingCards = oldBoundary >= 0 ? entries.slice(0, oldBoundary) : originalCards.size ? [] : entries;
+        const liveCards = new Set(newLeadingCards);
+        for (const card of candidates) {
+          if (!liveCards.has(card) || isOld(card) || (card.querySelector('flow-image-tile') && !videoTile(card))) candidates.delete(card);
+        }
+        for (const card of newLeadingCards) {
+          if (isOld(card) || (card.querySelector('flow-image-tile') && !videoTile(card))) continue;
+          if (isGenerating(card) || isEmptyVideoPlaceholder(card) || failureOf(card)) candidates.add(card);
+        }
+        const readyCards = [];
+        const readyMedia = new Set();
+        let pendingVideo = false;
+        for (const card of newLeadingCards) {
+          if (!candidates.has(card) || !videoTile(card)) continue;
+          const failure = failureOf(card);
+          if (failure) return { readyCount: 0, failure };
+          if (!ready(card)) {
+            pendingVideo = true;
+            continue;
+          }
+          const keys = mediaKeys(videoTile(card));
+          if (!keys.some(key => readyMedia.has(key))) readyCards.push(card);
+          for (const key of keys) readyMedia.add(key);
+        }
+        return { readyCount: readyCards.length, card: readyCards.length === 1 && !pendingVideo ? readyCards[0] : undefined };
+      };
+      scan();
+      const observer = new MutationObserver(records => {
+        // Flow can swap a rendering placeholder for a new component in the same slot.
+        for (const record of records) {
+          if (record.type !== 'childList') continue;
+          const removed = Array.from(record.removedNodes).filter(node => candidates.has(node));
+          const inserted = Array.from(record.addedNodes).filter(node => node.matches?.(cardSelector));
+          if (removed.length === 1 && inserted.length === 1 && !originalCards.has(inserted[0])) {
+            candidates.add(inserted[0]);
+          }
+        }
+        scan();
       });
-    } catch (e) {}
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'aria-busy', 'src'] });
+      return {
+        locate() {
+          const { card, readyCount, failure } = scan();
+          if (failure) return { status: 'failed', failure };
+          if (readyCount > 1) return { status: 'ambiguous', readyCount };
+          if (!card) return { status: 'waiting' };
+          card.scrollIntoView({ block: 'center' });
+          const box = videoTile(card).getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) return { status: 'waiting' };
+          return { status: 'ready', tileRect: { x: box.left + box.width / 2, y: box.top + box.height / 2 } };
+        },
+        openMenu() {
+          const { card } = scan();
+          if (!card) return false;
+          const button = menuOf(card);
+          const box = button.getBoundingClientRect();
+          if (button.disabled || button.getAttribute('aria-disabled') === 'true' || box.width <= 0 || box.height <= 0 ||
+              button.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return false;
+          button.click();
+          return true;
+        },
+        dispose() { observer.disconnect(); }
+      };
+    })()`,
+    returnByValue: false
+  });
+  const objectId = tracker.result?.objectId;
+  if (!objectId || tracker.exceptionDetails) throw new Error('无法记录 Flow 生成前的视频卡片');
+
+  async function call(method: 'locate' | 'openMenu' | 'dispose') {
+    const response = await Runtime.callFunctionOn({
+      objectId, functionDeclaration: `function() { return this.${method}(); }`, returnByValue: true, userGesture: method === 'openMenu'
+    });
+    if (response.exceptionDetails) throw new Error('Flow 任务卡片跟踪已中断');
+    return response.result?.value;
   }
+  return {
+    locate: () => call('locate') as Promise<{ status: 'ready' | 'waiting' | 'ambiguous' | 'failed'; tileRect?: RectBox; readyCount?: number; failure?: string }>,
+    openMenu: () => call('openMenu') as Promise<boolean>,
+    async dispose() {
+      await call('dispose').catch(() => {});
+      await Runtime.releaseObject({ objectId }).catch(() => {});
+    }
+  };
 }
 
 /**
  * 解析本地参考图路径（兼容 /uploads/、/downloads/ 及远程主节点拉取）
  */
-async function resolveReferenceImagePath(imgUrl: string, serverUrl?: string): Promise<string> {
+async function resolveReferenceImagePath(imgUrl: string, serverUrl?: string, worker?: WorkerFlowOptions): Promise<string> {
   if (!imgUrl) return '';
+  if (worker) {
+    const server = new URL(worker.serverUrl);
+    const url = new URL(imgUrl, server);
+    const extension = path.extname(url.pathname).toLowerCase();
+    if (url.origin !== server.origin || !/^\/(uploads|downloads)\//.test(url.pathname) ||
+        !['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(extension)) {
+      throw new Error('参考图必须是服务器素材库中的图片');
+    }
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
+    if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) {
+      throw new Error(`无法下载服务器参考图 (${response.status})`);
+    }
+    const localPath = path.join(worker.downloadDirectory, `ref_${randomUUID()}${extension}`);
+    await fs.promises.writeFile(localPath, Buffer.from(await response.arrayBuffer()));
+    return localPath;
+  }
   if (imgUrl.startsWith('http')) {
     try {
       const res = await fetch(imgUrl);
@@ -223,7 +270,7 @@ async function resolveReferenceImagePath(imgUrl: string, serverUrl?: string): Pr
 /**
  * 为下载完成的视频截取首帧生成缩略图
  */
-async function generateVideoThumbnail(videoFullPath: string, thumbFullPath: string) {
+export async function generateVideoThumbnail(videoFullPath: string, thumbFullPath: string) {
   const thumbDir = path.dirname(thumbFullPath);
   if (!fs.existsSync(thumbDir)) fs.mkdirSync(thumbDir, { recursive: true });
 
@@ -256,12 +303,14 @@ async function waitForAndMoveVideoDownload(
   clickTime: number,
   systemDownloadsDir: string,
   userVideoDownloadDir: string,
-  maxWaitSeconds: number = 90,
+  existingFiles: Set<string>,
+  resolution: FlowDownloadResolution,
   checkCancel?: () => void
 ): Promise<string[]> {
   console.log(`[FlowAI-下载监控] 正在监听下载目录: ${systemDownloadsDir} -> ${userVideoDownloadDir}`);
   let attempts = 0;
   const movedFiles: string[] = [];
+  const maxWaitSeconds = resolution === '4K' ? 600 : resolution === '1080p' ? 300 : 90;
 
   if (!fs.existsSync(userVideoDownloadDir)) {
     fs.mkdirSync(userVideoDownloadDir, { recursive: true });
@@ -281,7 +330,7 @@ async function waitForAndMoveVideoDownload(
       let isDownloading = false;
 
       for (const file of currentFiles) {
-        if (file === '.DS_Store' || file === 'desktop.ini' || file.startsWith('.')) continue;
+        if (existingFiles.has(file) || file.startsWith('.')) continue;
 
         if (
           file.endsWith('.crdownload') ||
@@ -302,12 +351,13 @@ async function waitForAndMoveVideoDownload(
           continue;
         }
 
-        if (!file.match(/\.(mp4|webm|mov)$/i)) continue;
+        const isGif = /\.gif$/i.test(file);
+        if (!/\.(mp4|webm|mov)$/i.test(file) && !(resolution === '270p' && isGif)) continue;
 
         const fp = path.join(systemDownloadsDir, file);
         try {
           const stat = fs.statSync(fp);
-          if (stat.size < 1024) continue; // 忽略尚未写入完成的空文件
+          if (stat.size <= 0) continue;
           const fileTime = Math.max(stat.ctimeMs, stat.mtimeMs, stat.birthtimeMs || 0);
           if (fileTime > newestTime) {
             newestTime = fileTime;
@@ -323,21 +373,25 @@ async function waitForAndMoveVideoDownload(
         continue;
       }
 
-      if (newestFile && newestTime > clickTime - 25000) {
+      if (newestFile && newestTime >= clickTime - 1000) {
         console.log(`[FlowAI-下载监控] ✅ 检测到新下载的视频文件: ${newestFile}`);
         await new Promise(r => setTimeout(r, 2500)); // 等待文件句柄释放
 
         const oldPath = path.join(systemDownloadsDir, newestFile);
-        const ext = path.extname(newestFile) || '.mp4';
-        const targetFilename = `flow_video_${Date.now()}_${randomInt(100, 999)}${ext}`;
+        const ext = path.extname(newestFile).toLowerCase();
+        const targetFilename = `flow_video_${Date.now()}_${randomInt(100, 999)}${ext === '.gif' ? '.mp4' : ext}`;
         const newPath = path.join(userVideoDownloadDir, targetFilename);
 
         if (fs.existsSync(oldPath)) {
-          try {
-            fs.renameSync(oldPath, newPath);
-          } catch (e) {
-            fs.copyFileSync(oldPath, newPath);
-            fs.unlinkSync(oldPath);
+          if (ext === '.gif') {
+            await convertFlowGif(oldPath, newPath);
+          } else {
+            try {
+              fs.renameSync(oldPath, newPath);
+            } catch (e) {
+              fs.copyFileSync(oldPath, newPath);
+              fs.unlinkSync(oldPath);
+            }
           }
           console.log(`[FlowAI-下载监控] 📦 视频已移入视频库目录: ${newPath}`);
           movedFiles.push(targetFilename);
@@ -345,11 +399,27 @@ async function waitForAndMoveVideoDownload(
         }
       }
     } catch (err: any) {
+      if (err instanceof FlowGifConversionError) throw err;
       console.warn(`[FlowAI-下载监控] 扫描异常: ${err.message}`);
     }
   }
 
   return movedFiles;
+}
+
+class FlowGifConversionError extends Error {}
+
+export async function convertFlowGif(gifPath: string, videoPath: string) {
+  try {
+    await execFileAsync(ffmpegInstaller.path, [
+      '-v', 'error', '-ignore_loop', '1', '-i', gifPath, '-an',
+      '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', videoPath
+    ]);
+  } catch (error) {
+    await fs.promises.rm(videoPath, { force: true }).catch(console.error);
+    throw new FlowGifConversionError('270p GIF 已下载，但转换为 MP4 失败', { cause: error });
+  }
 }
 
 /**
@@ -367,139 +437,231 @@ async function closeOverlayIfPresent(Runtime: any, Input: any) {
     returnByValue: true
   });
   if (backdropRes.result?.value) {
-    await humanClick(Input, backdropRes.result.value);
+    await click(Input, backdropRes.result.value);
     await new Promise(r => setTimeout(r, randomInt(350, 650)));
   }
 }
 
-/**
- * 确保当前标签页已打开 Google Flow 并进入 Archive 项目工作区
- */
-async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: any, checkCancel: () => void): Promise<boolean> {
-  for (let round = 0; round < 3; round++) {
-    checkCancel();
+const flowDownloadMenuItems = `Array.from(document.querySelectorAll(
+  '[role="menuitem"], [role="menuitemradio"], [role="option"], [role="menu"] button, [role="menu"] a, .mat-mdc-menu-item'
+)).filter(item => !item.matches(':disabled, .mat-mdc-menu-item-disabled') &&
+  !item.closest('[aria-disabled="true"], [inert], [data-state="closed"]') &&
+  !item.matches('[aria-haspopup="menu"], [aria-expanded="true"]') &&
+  item.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false &&
+  item.getBoundingClientRect().width > 0 && item.getBoundingClientRect().height > 0
+).map(item => ({ item, label: [item.innerText, item.getAttribute('aria-label'), item.getAttribute('title'),
+  ...Array.from(item.children, child => child.innerText)].filter(Boolean).join(' ').trim() }))`;
 
-    // 检查是否已经在 Archive 项目工作区且输入框已就绪
-    const workspaceCheck = await Runtime.evaluate({
-      expression: `(() => {
-        const hasEditor = !!document.querySelector('.ProseMirror[role="textbox"]');
-        const hasSettings = !!document.querySelector('.settings-trigger-button');
-        const titleInput = document.querySelector('input.editable-text-input');
-        const isArchive = (titleInput && titleInput.value && titleInput.value.trim() === 'Archive') || document.title.includes('Archive');
-        return { hasEditor, hasSettings, isArchive, url: location.href, title: document.title };
-      })()`,
+export async function activateFlowDownloadOption(Runtime: any, Input: any, resolution: FlowDownloadResolution, checkCancel: () => void) {
+  for (let attempt = 0; attempt < 12; attempt++) {
+    checkCancel();
+    const response = await Runtime.evaluate({
+      expression: `(${flowDownloadMenuItems}).map(({ label }) => label)`,
       returnByValue: true
     });
-
-    const state = workspaceCheck.result?.value;
-    if (state?.hasEditor && state?.hasSettings && state?.isArchive) {
-      console.log(`[FlowAI] ✅ 当前已处于 Archive 项目工作区 (${state.url})`);
-      return true;
-    }
-
-    // 如果不在 Flow 域名下，或者在其他项目中，先导航至 Flow 首页
-    if (!state?.url?.includes('flow.google.com') || (state?.url?.includes('/project/') && !state?.isArchive)) {
-      console.log(`[FlowAI] 🌐 正在导航至 https://flow.google.com/ ...`);
-      await Page.navigate({ url: 'https://flow.google.com/' });
-      await new Promise(r => setTimeout(r, randomInt(4000, 6000)));
-    }
-
-    // 等待项目列表或工作区加载完成
-    let foundArchiveCard: RectBox | null = null;
-    for (let wait = 0; wait < 35; wait++) {
+    const labels: string[] = response.result?.value || [];
+    const label = labels.find(text => matchesFlowDownloadOption(text, resolution));
+    if (label) {
       checkCancel();
-
-      const scanRes = await Runtime.evaluate({
+      // Activate the live menu item without moving the pointer off the submenu trigger.
+      const selection = await Runtime.evaluate({
         expression: `(() => {
-          // 1. 检查是否已经直接进入了 Archive 工作区
-          const hasEditor = !!document.querySelector('.ProseMirror[role="textbox"]');
-          const hasSettings = !!document.querySelector('.settings-trigger-button');
-          const titleInput = document.querySelector('input.editable-text-input');
-          const isArchive = (titleInput && titleInput.value && titleInput.value.trim() === 'Archive') || document.title.includes('Archive');
-          if (hasEditor && hasSettings && isArchive) {
-            return { status: 'in_workspace' };
+          const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(label)});
+          if (!match) return null;
+          const { item } = match;
+          if (item.matches('button, a[href]')) {
+            item.focus({ preventScroll: true });
+            if (item.isConnected && document.activeElement === item) return 'focused';
+            if (!item.isConnected || item.checkVisibility?.({ visibilityProperty: true }) === false) return null;
           }
-
-          // 2. 检查是否处于 Google 登录拦截页
-          if (
-            location.href.includes('accounts.google.com') ||
-            document.title.includes('Sign in') ||
-            document.title.includes('登录')
-          ) {
-            return { status: 'need_login' };
-          }
-
-          // 3. 在首页项目列表中查找名为 Archive 的项目卡片
-          const titleEls = Array.from(document.querySelectorAll('.project-title-text, span, div, h2, h3')).filter(el => {
-            return el.children.length === 0 && (el.textContent || '').trim() === 'Archive';
-          });
-
-          for (const el of titleEls) {
-            let cur = el;
-            let link = null;
-            for (let i = 0; i < 6 && cur; i++) {
-              link = cur.querySelector && cur.querySelector('a[href*="/project/"]');
-              if (link) break;
-              cur = cur.parentElement;
-            }
-            const targetEl = link || el;
-            const r = targetEl.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
-              return {
-                status: 'found_archive_card',
-                rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
-              };
-            }
-          }
-
-          return { status: 'waiting' };
+          item.click();
+          return 'clicked';
         })()`,
-        returnByValue: true
+        returnByValue: true,
+        userGesture: true
       });
-
-      const val = scanRes.result?.value;
-      if (val?.status === 'in_workspace') {
-        return true;
+      if (selection.result?.value === 'focused') {
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+        await Input.dispatchKeyEvent({ type: 'keyDown', text: '\r', unmodifiedText: '\r', ...enter });
+        await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
+        return label;
       }
-      if (val?.status === 'need_login') {
-        throw new Error('检测到 Google Flow 未登录，请在受控 Chrome 浏览器中登录 Google 账号');
-      }
-      if (val?.status === 'found_archive_card' && val.rect) {
-        foundArchiveCard = val.rect;
-        break;
-      }
-
-      await new Promise(r => setTimeout(r, 1000));
+      if (selection.result?.value === 'clicked') return label;
     }
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  throw new Error(`Flow 未提供可用的 ${resolution} 下载选项，请检查模型和账号权限`);
+}
 
-    if (foundArchiveCard) {
-      console.log(`[FlowAI] 🖱️ 已定位 Archive 项目卡片，正在执行拟真点击进入...`);
-      await humanClick(Input, foundArchiveCard);
+async function checkFlowVerification(Runtime: any) {
+  const result = await Runtime.evaluate({
+    expression: `(() => {
+      if (location.hostname === 'accounts.google.com' || location.pathname.startsWith('/sorry/')) return true;
+      return Array.from(document.querySelectorAll('iframe[src*="/recaptcha/"][src*="/bframe"], iframe[src*="/recaptcha/enterprise/bframe"]'))
+        .some(frame => frame.checkVisibility({ visibilityProperty: true }) && frame.getBoundingClientRect().width > 0);
+    })()`,
+    returnByValue: true
+  });
+  if (result.result?.value) {
+    throw new Error('请在这台电脑的 Flow 浏览器中完成 Google 登录或验证后重新提交任务');
+  }
+}
 
-      // 等待 Archive 工作区加载完毕（"正在加载" / "Loading" 消失且输入框就绪）
-      for (let wait = 0; wait < 45; wait++) {
-        checkCancel();
-        const readyRes = await Runtime.evaluate({
-          expression: `(() => {
-            const hasEditor = !!document.querySelector('.ProseMirror[role="textbox"]');
-            const hasSettings = !!document.querySelector('.settings-trigger-button');
-            const bodyText = document.body.innerText || '';
-            const isLoading = bodyText.includes('正在加载') || bodyText.includes('Loading...');
-            return { ready: hasEditor && hasSettings && !isLoading };
-          })()`,
-          returnByValue: true
-        });
-        if (readyRes.result?.value?.ready) {
-          await new Promise(r => setTimeout(r, randomInt(1200, 2200)));
-          console.log(`[FlowAI] 🎉 成功进入 Archive 工作区且编辑器已就绪！`);
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 1000));
+const FLOW_HOME_URL = 'https://flow.google.com/';
+
+function isFlowPage(url: string) {
+  return /^https:\/\/(?:flow\.google(?:\.com)?(?:[/?#]|$)|labs\.google\/(?:[^/?#]+\/)*flow(?:[/?#]|$))/.test(url);
+}
+
+async function readFlowProjects(Runtime: any, projectPath?: string, focusRename = false) {
+  const response = await Runtime.evaluate({
+    expression: `(() => {
+      const targetPath = ${JSON.stringify(projectPath ?? '')};
+      const rect = element => {
+        if (!element || element.checkVisibility?.({ visibilityProperty: true }) === false) return null;
+        const box = element.getBoundingClientRect();
+        return box.width > 0 && box.height > 0 ? { x: box.left + box.width / 2, y: box.top + box.height / 2 } : null;
+      };
+      const label = element => [
+        element.getAttribute('aria-label'),
+        element.getAttribute('title'),
+        element.getAttribute('mattooltip'),
+        element.innerText
+      ].filter(Boolean).join(' ').trim();
+      const enabled = element => !element.matches(':disabled, [aria-disabled="true"]') && rect(element);
+      const buttons = scope => Array.from(scope.querySelectorAll('button, [role="button"], a'));
+      const links = Array.from(document.querySelectorAll('a[href*="/project/"]'));
+      const titleOf = scope => scope.querySelector('.project-title-text, input.editable-text-input');
+      const hasArchiveTitle = element => (element?.value || element?.textContent || '').trim() === 'Archive';
+      const titleInput = document.querySelector('input.editable-text-input');
+      const workspaceReady = !!document.querySelector('.ProseMirror[role="textbox"]') &&
+        !!document.querySelector('.settings-trigger-button');
+      const needsLogin = location.hostname === 'accounts.google.com' || /^(?:sign in|登录)/i.test(document.title);
+      const archiveWorkspace = hasArchiveTitle(titleInput) || /^Archive(?:$| [|–—-] )/.test(document.title);
+      const isProject = location.pathname.includes('/project/');
+      if (isProject || needsLogin) {
+        return { url: location.href, needsLogin, workspaceReady, archiveWorkspace, projectPath: isProject ? location.pathname : null };
       }
-    }
+
+      // Scope rename controls to the card for the exact project that was just created.
+      const targetLink = targetPath && links.find(link => new URL(link.href).pathname === targetPath);
+      let targetCard = targetLink || null;
+      for (let i = 0; targetCard?.parentElement && i < 4; i++) {
+        const parent = targetCard.parentElement;
+        if (Array.from(parent.querySelectorAll('a[href*="/project/"]')).some(link => new URL(link.href).pathname !== targetPath)) break;
+        targetCard = parent;
+        if (buttons(targetCard).some(button => /edit project|rename project|编辑项目|重新命名|重命名|^edit$/i.test(label(button)))) break;
+      }
+      const archiveTitle = Array.from(document.querySelectorAll('.project-title-text, h2, h3, span'))
+        .find(element => element.children.length === 0 && hasArchiveTitle(element) && rect(element));
+      let archiveLink = links.find(link => hasArchiveTitle(titleOf(link)) || hasArchiveTitle(link)) ||
+        archiveTitle?.closest('a[href*="/project/"]');
+      for (let parent = archiveTitle?.parentElement, i = 0; !archiveLink && parent && i < 4; parent = parent.parentElement, i++) {
+        const nearbyLinks = parent.querySelectorAll('a[href*="/project/"]');
+        if (nearbyLinks.length === 1) archiveLink = nearbyLinks[0];
+        if (nearbyLinks.length > 1) break;
+      }
+      const newProject = buttons(document).find(button => /\\b(?:new project|create project)\\b|新建项目|创建项目|新增项目|新增專案|建立專案/i.test(label(button)) && enabled(button));
+      const renameButton = targetCard && buttons(targetCard).find(button =>
+        /edit project|rename project|编辑项目|重新命名|重命名|^edit$/i.test(label(button)) && enabled(button));
+      const dialogs = Array.from(document.querySelectorAll('dialog[open], [role="dialog"]')).filter(rect);
+      const renameScope = targetCard && (dialogs.at(-1) || targetCard);
+      const renameInput = renameScope && Array.from(renameScope.querySelectorAll('input:not([type]), input[type="text"]'))
+        .find(input => !input.readOnly && enabled(input));
+      if (renameInput && ${focusRename}) {
+        renameInput.focus();
+        renameInput.select();
+      }
+      const saveRename = renameScope && buttons(renameScope).find(button =>
+        /\\b(?:check|done|save)\\b|保存|完成|确认|確定/i.test(label(button)) && enabled(button));
+      const busy = document.readyState !== 'complete' || Array.from(document.querySelectorAll(
+        'main [aria-busy="true"], main [role="progressbar"], main mat-spinner'
+      )).some(rect);
+      const entry = targetLink || archiveLink || archiveTitle;
+      const action = renameInput || renameButton || (targetPath ? entry : (entry || newProject));
+      if (action) action.scrollIntoView({ block: 'nearest' });
+      return {
+        url: location.href,
+        busy,
+        archiveEntry: !targetPath && rect(archiveLink || archiveTitle),
+        archiveHref: archiveLink?.href,
+        targetHref: targetLink?.href,
+        targetIsArchive: targetCard && (hasArchiveTitle(titleOf(targetCard)) ||
+          Array.from(targetCard.querySelectorAll('.project-title-text, h2, h3, span')).some(hasArchiveTitle)),
+        newProject: rect(newProject),
+        renameButton: rect(renameButton),
+        renameInput: rect(renameInput),
+        saveRename: rect(saveRename)
+      };
+    })()`,
+    returnByValue: true
+  });
+  return response.result?.value;
+}
+
+async function waitForFlowProject(Runtime: any, checkCancel: () => void, condition: (state: any) => boolean,
+  error: string, projectPath?: string, attempts = 30) {
+  for (let i = 0; i < attempts; i++) {
+    checkCancel();
+    const state = await readFlowProjects(Runtime, projectPath);
+    if (state?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
+    if (state?.url && isFlowPage(state.url) && condition(state)) return state;
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  throw new Error(error);
+}
+
+export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: any, checkCancel: () => void) {
+  const initial = await readFlowProjects(Runtime);
+  if (initial?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
+  if (initial?.url && isFlowPage(initial.url) && initial.workspaceReady && initial.archiveWorkspace) return;
+  if (!initial?.url || !isFlowPage(initial.url) || initial.projectPath) {
+    await Page.navigate({ url: FLOW_HOME_URL });
   }
 
-  return false;
+  let readyScans = 0;
+  const home = await waitForFlowProject(Runtime, checkCancel, state => {
+    if (state.archiveEntry) return true;
+    readyScans = state.newProject && !state.busy ? readyScans + 1 : 0;
+    return readyScans >= 3;
+  }, '未能加载 Flow 项目列表或找到新建项目按钮');
+  if (home.archiveEntry) {
+    if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
+    else await click(Input, home.archiveEntry);
+  } else {
+    // Click once and remember the new project URL before returning to the list to rename it.
+    await click(Input, home.newProject);
+    const created = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath,
+      'Flow 未打开新建的项目');
+    await Page.navigate({ url: home.url });
+    let card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref &&
+      (state.targetIsArchive || !!state.renameButton || !!state.renameInput),
+      '在 Flow 项目列表中找不到新建项目的重命名入口', created.projectPath);
+    if (!card.targetIsArchive) {
+      if (!card.renameInput) await click(Input, card.renameButton);
+      await waitForFlowProject(Runtime, checkCancel, state => !!state.renameInput,
+        'Flow 未打开项目名称输入框', created.projectPath, 8);
+      const field = await readFlowProjects(Runtime, created.projectPath, true);
+      if (!field?.renameInput) throw new Error('Flow 项目名称输入框已关闭');
+      await Input.insertText({ text: 'Archive' });
+
+      const editing = await readFlowProjects(Runtime, created.projectPath);
+      if (editing?.saveRename) {
+        await click(Input, editing.saveRename);
+      } else {
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+        await Input.dispatchKeyEvent({ type: 'keyDown', ...enter });
+        await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
+      }
+      card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref && state.targetIsArchive && !state.renameInput,
+        'Flow 未确认 Archive 项目名称', created.projectPath);
+    }
+    if (!isFlowPage(card.targetHref)) throw new Error('新建的 Archive 项目地址无效');
+    await Page.navigate({ url: card.targetHref });
+  }
+
+  await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+    '未能加载 Archive 项目编辑器');
 }
 
 /**
@@ -529,7 +691,7 @@ async function configureFlowVideoSettings(
     throw new Error('找不到 Flow 参数设置触发按钮 (.settings-trigger-button)');
   }
 
-  await humanClick(Input, triggerRes.result.value);
+  await click(Input, triggerRes.result.value);
   await new Promise(r => setTimeout(r, randomInt(750, 1250)));
 
   // 辅助函数：查找并点击未选中的 mat-button-toggle（使用语言无关的图标或固定数值匹配）
@@ -558,7 +720,7 @@ async function configureFlowVideoSettings(
 
     const info = toggleRes.result?.value;
     if (info?.found && !info.alreadyChecked && info.rect) {
-      await humanClick(Input, info.rect);
+      await click(Input, info.rect);
       await new Promise(r => setTimeout(r, randomInt(550, 950)));
     }
   };
@@ -608,8 +770,8 @@ async function configureFlowVideoSettings(
     if (trackInfo.currentVal !== desiredSliderVal) {
       const ratio = Math.max(0, Math.min(1, desiredSliderVal / 12));
       const targetX = Math.round(trackInfo.left + trackInfo.width * ratio);
-      const targetY = Math.round(trackInfo.y + randomBetween(-2, 2));
-      await humanClick(Input, { x: targetX, y: targetY, width: 8, height: 8 });
+      const targetY = Math.round(trackInfo.y);
+      await click(Input, { x: targetX, y: targetY, width: 8, height: 8 });
       await new Promise(r => setTimeout(r, randomInt(450, 750)));
     }
   }
@@ -640,7 +802,7 @@ async function clearPromptBox(Runtime: any, Input: any) {
   });
 
   if (clearBtnRes.result?.value) {
-    await humanClick(Input, clearBtnRes.result.value);
+    await click(Input, clearBtnRes.result.value);
     await new Promise(r => setTimeout(r, randomInt(450, 750)));
   }
 
@@ -660,7 +822,7 @@ async function clearPromptBox(Runtime: any, Input: any) {
   });
 
   if (editorRes.result?.value?.hasText && editorRes.result.value.rect) {
-    await humanClick(Input, editorRes.result.value.rect);
+    await click(Input, editorRes.result.value.rect);
     const isMac = os.platform() === 'darwin';
     await Input.dispatchKeyEvent({
       type: 'keyDown',
@@ -684,39 +846,49 @@ async function clearPromptBox(Runtime: any, Input: any) {
 }
 
 /**
- * 直接在输入框中粘贴参考图片，并检测 flow-ingredient-chip 上传完成状态 (aria-busy="false" 且 img.chip-image 加载完毕)
+ * 上传期间保持 Flow 页面活跃，让后台标签页也能处理粘贴和上传。
  */
-async function uploadReferenceImagesToFlow(
-  _Page: any,
+export async function uploadReferenceImagesToFlow(
+  Emulation: any,
   Runtime: any,
-  Input: any,
-  _DOM: any,
   imageUrls: string[],
   serverUrl: string | undefined,
-  checkCancel: () => void
+  checkCancel: () => void,
+  worker?: WorkerFlowOptions
 ) {
   if (!imageUrls || imageUrls.length === 0) return;
+  checkCancel();
 
-  // 先点击聚焦 .ProseMirror 输入框
-  const editorRectRes = await Runtime.evaluate({
-    expression: `(() => {
-      const el = document.querySelector('.ProseMirror[role="textbox"]');
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
-    })()`,
-    returnByValue: true
-  });
-
-  if (editorRectRes.result?.value) {
-    await humanClick(Input, editorRectRes.result.value);
+  const pageKeptActive = await Emulation.setFocusEmulationEnabled({ enabled: true }).then(
+    () => true,
+    (error: Error) => {
+      console.warn(`[FlowAI] 无法在后台保持 Flow 页面活跃: ${error.message}`);
+      return false;
+    }
+  );
+  try {
+    await pasteFlowReferenceImages(Runtime, imageUrls, serverUrl, checkCancel, worker);
+  } finally {
+    if (pageKeptActive) {
+      await Emulation.setFocusEmulationEnabled({ enabled: false }).catch((error: Error) => {
+        console.warn(`[FlowAI] 恢复 Flow 页面焦点状态失败: ${error.message}`);
+      });
+    }
   }
+}
 
+async function pasteFlowReferenceImages(
+  Runtime: any,
+  imageUrls: string[],
+  serverUrl: string | undefined,
+  checkCancel: () => void,
+  worker?: WorkerFlowOptions
+) {
   let expectedChipCount = 0;
 
   for (const imgUrl of imageUrls) {
     checkCancel();
-    const localPath = await resolveReferenceImagePath(imgUrl, serverUrl);
+    const localPath = await resolveReferenceImagePath(imgUrl, serverUrl, worker);
     if (!localPath) {
       console.warn(`[FlowAI] ⚠️ 跳过找不到的参考图: ${imgUrl}`);
       continue;
@@ -738,7 +910,7 @@ async function uploadReferenceImagesToFlow(
         try {
           const el = document.querySelector('.ProseMirror[role="textbox"]') || document.querySelector('.base-prompt-box');
           if (!el) return { success: false, reason: '找不到 .ProseMirror 输入框' };
-          el.focus();
+          el.focus({ preventScroll: true });
 
           const dataUrl = ${JSON.stringify(`data:${mimeType};base64,${base64Data}`)};
           const res = await fetch(dataUrl);
@@ -826,7 +998,7 @@ async function uploadReferenceImagesToFlow(
 /**
  * 批量执行 Flow AI 视频生成任务
  */
-export async function executeAiVideoBatch(input: any, filename: string, userId?: string | number) {
+export async function executeAiVideoBatch(input: any, filename: string, userId?: string | number, worker?: WorkerFlowOptions) {
   const jobId = filename.replace('.json', '');
   const tasks = Array.isArray(input) ? input : (input?.tasks || []);
   if (!Array.isArray(tasks) || tasks.length === 0) {
@@ -860,7 +1032,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     }
   };
 
-  const launched = await ensureBrowserLaunched();
+  const port = worker ? FLOW_CHROME_PORT : 9222;
+  const launched = await ensureBrowserLaunched({ flow: Boolean(worker) });
   if (!launched) {
     tasks.forEach((t: any) => (t.status = 'failed'));
     aiVideoJobProgress.set(jobId, {
@@ -873,20 +1046,19 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
   }
 
   let client: any = null;
+  let videoTracker: Awaited<ReturnType<typeof trackFlowVideoGeneration>> | undefined;
 
   try {
-    // 优先复用已打开的 flow.google.com 标签页，避免频繁新建和关闭标签页触发 reCAPTCHA 风控
-    const targets = await CDP.List({ port: 9222 });
-    let flowTarget = targets.find(
-      (t: any) => t.type === 'page' && (t.url.includes('flow.google.com') || t.url.includes('labs.google'))
-    );
+    // 优先复用已打开的 Flow 标签页
+    const targets = await CDP.List({ port });
+    let flowTarget = targets.find((target: any) => target.type === 'page' && isFlowPage(target.url));
     if (!flowTarget) {
-      flowTarget = await CDP.New({ url: 'https://flow.google.com/', port: 9222 });
+      flowTarget = await CDP.New({ url: FLOW_HOME_URL, port });
       await new Promise(r => setTimeout(r, randomInt(3500, 5500)));
     }
 
-    client = await CDP({ target: flowTarget.id, port: 9222 });
-    const { Page, Runtime, Input, Network, DOM } = client;
+    client = await CDP({ target: flowTarget.id, port });
+    const { Page, Runtime, Input, Network, DOM, Emulation } = client;
 
     await Network.enable();
     await Page.enable();
@@ -897,9 +1069,9 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       await Page.bringToFront();
     } catch (e) {}
 
-    // 配置下载目录（注意：绝不调用 Emulation.setDeviceMetricsOverride，保护原生窗口指纹）
+    // 配置下载目录
     const config = await getAutomationConfig();
-    const sysDir =
+    const sysDir = worker?.downloadDirectory ||
       config.systemDownloadsDir ||
       (tasks[0]?.systemConfig && tasks[0].systemConfig.systemDownloadsDir) ||
       path.join(os.homedir(), 'Downloads');
@@ -918,6 +1090,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       const loopCount = Math.max(1, parseInt(task.count) || 1);
       const aspectRatio: '16:9' | '9:16' = task.aspectRatio === '9:16' ? '9:16' : '16:9';
       const resolution: '360p' | '720p' = task.resolution === '360p' ? '360p' : '720p';
+      const downloadResolution = getFlowDownloadResolution(task.downloadResolution);
+      task.downloadResolution = downloadResolution;
       const duration = Math.max(3, Math.min(15, parseInt(task.duration) || 5));
 
       for (let i = 0; i < loopCount; i++) {
@@ -933,10 +1107,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
         });
 
         // 1. 确保进入 Archive 项目工作区
-        const inArchive = await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
-        if (!inArchive) {
-          throw new Error('未能找到或进入 Flow 中的 Archive 项目，请确认账号下存在 Archive 项目');
-        }
+        if (worker) await checkFlowVerification(Runtime);
+        await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
 
         // 2. 配置视频比例、分辨率、时长等参数
         aiVideoJobProgress.set(jobId, {
@@ -957,7 +1129,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             status: 'running',
             message: `🖼️ 正在上传 ${task.images.length} 张参考图...`
           });
-          await uploadReferenceImagesToFlow(Page, Runtime, Input, DOM, task.images, task.serverUrl, checkCancel);
+          await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker);
         }
 
         // 4. 聚焦提示框并直接一次性粘贴提示词
@@ -982,23 +1154,9 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
         }
 
-        await humanClick(Input, editorRectRes.result.value);
-        await humanPasteText(Input, task.prompt || '', checkCancel);
+        await click(Input, editorRectRes.result.value);
+        if (task.prompt) await Input.insertText({ text: task.prompt });
         await new Promise(r => setTimeout(r, randomInt(600, 1100)));
-
-        // 5. 记录生成前页面已有的视频卡片快照
-        const beforeSnapshotRes = await Runtime.evaluate({
-          expression: `(() => {
-            const tiles = Array.from(document.querySelectorAll('flow-video-tile'));
-            const srcs = tiles.map(t => {
-              const img = t.querySelector('img.thumbnail');
-              return img ? img.getAttribute('src') || '' : '';
-            }).filter(Boolean);
-            return { count: tiles.length, srcs };
-          })()`,
-          returnByValue: true
-        });
-        const beforeSrcs: string[] = beforeSnapshotRes.result?.value?.srcs || [];
 
         // 6. 点击「开始生成」按钮 (.generate-icon-button)
         const genBtnRes = await Runtime.evaluate({
@@ -1019,7 +1177,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
         }
 
-        await humanClick(Input, genBtnRes.result.value.rect);
+        videoTracker = await trackFlowVideoGeneration(Runtime);
+        await click(Input, genBtnRes.result.value.rect);
         console.log(`${stepPrefix} 🚀 已触发视频生成，正在等待 Flow 渲染完成...`);
 
         aiVideoJobProgress.set(jobId, {
@@ -1029,10 +1188,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           message: `🎬 视频生成中，请稍候...`
         });
 
-        // 7. 循环监控新生成的 <flow-video-tile> 就绪
-        // 重要：生成刚开始后，等待至少 5 秒让新卡片挂载到 DOM
-        await new Promise(r => setTimeout(r, 5000));
-
         let newVideoDownloaded = false;
         const maxPollAttempts = 120; // 120 * 4s = 最多等待 8 分钟
 
@@ -1040,11 +1195,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           checkCancel();
           await new Promise(r => setTimeout(r, 4000));
           checkCancel();
-
-          // 每隔 5 次轮询进行一次微活跃鼠标游走，防止页面休眠并维持真人行为特征
-          if (attempt % 5 === 0) {
-            await simulateHumanIdlePresence(Input);
-          }
+          if (worker) await checkFlowVerification(Runtime);
 
           const miniProgress = Math.min(0.85, 0.38 + (attempt / maxPollAttempts) * 0.47);
           aiVideoJobProgress.set(jobId, {
@@ -1054,83 +1205,37 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             message: `🎬 AI 视频渲染中 [${attempt * 4}s]...`
           });
 
-          // 检测是否有新的 flow-video-tile 生成完毕（拥有新的 img.thumbnail src 且带有 more_vert 菜单按钮）
-          const detectNewVideoRes = await Runtime.evaluate({
-            expression: `(() => {
-              const knownSrcs = new Set(${JSON.stringify(beforeSrcs)});
-              const tiles = Array.from(document.querySelectorAll('flow-video-tile'));
+          const detected = await videoTracker.locate();
+          if (detected.status === 'failed') {
+            throw new Error(`Flow 生成失败：${detected.failure}`);
+          }
+          if (detected.status === 'ambiguous') {
+            throw new Error(`Flow 显示 ${detected.readyCount} 条不同的新增视频，无法确认下载目标`);
+          }
+          if (detected.status === 'ready' && detected.tileRect) {
+            await moveTo(Input, detected.tileRect);
+            await new Promise(r => setTimeout(r, 500));
+            checkCancel();
+            if (!(await videoTracker.openMenu())) continue;
 
-              for (const tile of tiles) {
-                const img = tile.querySelector('img.thumbnail');
-                const src = img ? (img.getAttribute('src') || '') : '';
-                if (!src || knownSrcs.has(src)) continue;
-
-                // 确保图片已加载且不是加载占位中
-                if (!img.complete || img.naturalWidth === 0) continue;
-
-                const menuBtn = tile.querySelector('flow-video-hotbar button.mat-mdc-menu-trigger');
-                if (!menuBtn) continue;
-
-                tile.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                const tileRect = tile.getBoundingClientRect();
-                const btnRect = menuBtn.getBoundingClientRect();
-
-                if (tileRect.width > 0 && tileRect.height > 0) {
-                  return {
-                    found: true,
-                    src,
-                    tileRect: { x: tileRect.left + tileRect.width / 2, y: tileRect.top + tileRect.height / 2, width: tileRect.width, height: tileRect.height },
-                    menuBtnRect: { x: btnRect.left + btnRect.width / 2, y: btnRect.top + btnRect.height / 2, width: Math.max(16, btnRect.width), height: Math.max(16, btnRect.height) }
-                  };
-                }
-              }
-              return { found: false };
-            })()`,
-            returnByValue: true
-          });
-
-          const detected = detectNewVideoRes.result?.value;
-          if (detected?.found) {
-            console.log(`${stepPrefix} ✅ 检测到新视频渲染完成！准备触发下载...`);
+            console.log(`${stepPrefix} ✅ 已定位本轮生成的视频，正在打开下载菜单...`);
             aiVideoJobProgress.set(jobId, {
               completed: completedLoops + 0.88,
               total: totalLoops,
               status: 'running',
-              message: `⬇️ 视频已生成，正在打开下载菜单...`
+              message: '⬇️ 正在打开本轮视频的下载菜单...'
             });
-
-            // 7.1 先将鼠标移动到视频卡片上悬停，唤出悬浮工具栏 (flow-video-hotbar)
-            await humanMoveTo(Input, detected.tileRect);
-            await new Promise(r => setTimeout(r, randomInt(450, 800)));
-
-            // 重新获取一次 menuBtn 精确坐标并物理点击
-            const freshMenuBtnRes = await Runtime.evaluate({
-              expression: `(() => {
-                const tiles = Array.from(document.querySelectorAll('flow-video-tile'));
-                const targetTile = tiles.find(t => {
-                  const img = t.querySelector('img.thumbnail');
-                  return img && img.getAttribute('src') === ${JSON.stringify(detected.src)};
-                }) || tiles[0];
-                if (!targetTile) return null;
-                const menuBtn = targetTile.querySelector('flow-video-hotbar button.mat-mdc-menu-trigger');
-                if (!menuBtn) return null;
-                const r = menuBtn.getBoundingClientRect();
-                return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: Math.max(16, r.width), height: Math.max(16, r.height) };
-              })()`,
-              returnByValue: true
-            });
-
-            const menuRect = freshMenuBtnRes.result?.value || detected.menuBtnRect;
-            await humanClick(Input, menuRect);
-            await new Promise(r => setTimeout(r, randomInt(700, 1100)));
+            await new Promise(r => setTimeout(r, 700));
 
             // 7.2 在弹出的菜单中定位 download (下载 / Download) 菜单项并悬停/点击展开分辨率子菜单
             const dlMenuItemRes = await Runtime.evaluate({
               expression: `(() => {
-                const items = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"]'));
+                const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
                 const dlItem = items.find(el => {
-                  const txt = (el.innerText || '').toLowerCase();
-                  return txt.includes('download') || txt.includes('下载');
+                  const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+                  return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
+                    el.checkVisibility?.({ visibilityProperty: true }) !== false &&
+                    !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
                 });
                 if (!dlItem) return null;
                 const r = dlItem.getBoundingClientRect();
@@ -1140,43 +1245,17 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             });
 
             if (dlMenuItemRes.result?.value) {
+              const existingDownloads = new Set(await fs.promises.readdir(sysDir));
+              await click(Input, dlMenuItemRes.result.value);
               const clickTime = Date.now();
-              await humanClick(Input, dlMenuItemRes.result.value);
-              await new Promise(r => setTimeout(r, randomInt(700, 1100)));
-
-              // 7.3 在子菜单中选择对应分辨率 (720p / 360p / 原始尺寸 / Original)
-              const subItemRes = await Runtime.evaluate({
-                expression: `(() => {
-                  const items = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"]'));
-                  const targetRes = ${JSON.stringify(resolution)};
-                  // 优先匹配目标分辨率或“原始尺寸 / Original size”
-                  const match = items.find(el => {
-                    if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled')) return false;
-                    const txt = (el.innerText || '').toLowerCase();
-                    return txt.includes(targetRes.toLowerCase()) || txt.includes('原始尺寸') || txt.includes('original');
-                  }) || items.find(el => {
-                    if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('mat-mdc-menu-item-disabled')) return false;
-                    const txt = (el.innerText || '').toLowerCase();
-                    return txt.includes('720p') || txt.includes('360p');
-                  });
-
-                  if (!match) return null;
-                  const r = match.getBoundingClientRect();
-                  return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, text: (match.innerText || '').trim() };
-                })()`,
-                returnByValue: true
-              });
-
-              if (subItemRes.result?.value) {
-                console.log(`${stepPrefix} 🖱️ 正在点击下载分辨率选项: ${subItemRes.result.value.text.replace(/\n/g, ' ')}`);
-                await humanClick(Input, subItemRes.result.value);
-              }
+              const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
+              console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
 
               aiVideoJobProgress.set(jobId, {
                 completed: completedLoops + 0.93,
                 total: totalLoops,
                 status: 'running',
-                message: `⬇️ 正在下载视频文件并写入视频库...`
+                message: `⬇️ 正在等待 Flow 下载 ${downloadResolution}，完成后将写入视频库...`
               });
 
               // 7.4 等待视频文件下载落盘并移入 download/videos/{userId}/
@@ -1184,39 +1263,37 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
               const userThumbDir = path.join(videoThumbDir, String(targetUserId));
 
-              const movedVideos = await waitForAndMoveVideoDownload(clickTime, sysDir, userVideoDir, 90, checkCancel);
+              const movedVideos = await waitForAndMoveVideoDownload(clickTime, sysDir, userVideoDir, existingDownloads, downloadResolution, checkCancel);
               if (movedVideos.length > 0) {
                 for (const vidFile of movedVideos) {
                   const fullVideoPath = path.join(userVideoDir, vidFile);
                   const thumbFile = vidFile.replace(/\.[^/.]+$/, '.jpg');
                   const fullThumbPath = path.join(userThumbDir, thumbFile);
 
-                  await generateVideoThumbnail(fullVideoPath, fullThumbPath);
+                  if (!worker) await generateVideoThumbnail(fullVideoPath, fullThumbPath);
 
                   const relativePath = `${targetUserId}/${vidFile}`.replace(/\\/g, '/');
                   task.downloadedFiles.push(relativePath);
 
                   // 实时登记到 assets 表 (type = 'video')，使其立即进入本地视频库
-                  try {
-                    db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
-                      targetUserId,
-                      jobId,
-                      'video',
-                      relativePath
-                    );
-                  } catch (dbErr: any) {
-                    console.warn(`${stepPrefix} 写入 assets 表警告: ${dbErr.message}`);
+                  if (worker) {
+                    await worker.onVideo(relativePath);
+                  } else {
+                    try {
+                      db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
+                        targetUserId, jobId, 'video', relativePath
+                      );
+                    } catch (dbErr: any) {
+                      console.warn(`${stepPrefix} 写入 assets 表警告: ${dbErr.message}`);
+                    }
                   }
                 }
 
-                // 将该新视频的缩略图加入已处理快照，防止下一轮循环重复识别
-                beforeSrcs.push(detected.src);
                 task.status = 'completed';
                 newVideoDownloaded = true;
                 break;
               } else {
-                console.warn(`${stepPrefix} ⚠️ 触发下载后未在下载目录检测到新视频，继续尝试...`);
-                await closeOverlayIfPresent(Runtime, Input);
+                throw new Error(`等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`);
               }
             } else {
               await closeOverlayIfPresent(Runtime, Input);
@@ -1224,9 +1301,10 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           }
         }
 
+        await videoTracker.dispose();
+        videoTracker = undefined;
         if (!newVideoDownloaded) {
-          console.error(`${stepPrefix} ❌ AI 视频生成超时或下载失败`);
-          task.status = 'failed';
+          throw new Error('未能确认本轮 Flow 视频已生成并可下载');
         }
 
         completedLoops++;
@@ -1236,20 +1314,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           status: completedLoops >= totalLoops ? 'completed' : 'running',
           message: `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`
         });
-
-        // 多任务/多循环之间的随机冷却休息 (8 ~ 18 秒)，规避高频自动化风控
-        const hasMoreLoops = i < loopCount - 1 || tIdx < tasks.length - 1;
-        if (hasMoreLoops) {
-          const cooldownMs = randomInt(8000, 18000);
-          console.log(`${stepPrefix} 🛡️ 账号防风控冷却休息 ${Math.round(cooldownMs / 1000)} 秒...`);
-          aiVideoJobProgress.set(jobId, {
-            completed: completedLoops,
-            total: totalLoops,
-            status: 'running',
-            message: `🛡️ 账号安全冷却休息中 (${Math.round(cooldownMs / 1000)}秒)...`
-          });
-          await new Promise(r => setTimeout(r, cooldownMs));
-        }
       }
     }
   } catch (err: any) {
@@ -1268,15 +1332,17 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
         completed: completedLoops,
         total: totalLoops,
         status: 'failed',
-        message: `❌ 异常: ${msg.slice(0, 50)}`
+        message: msg.slice(0, 480)
       });
     }
     tasks.forEach((t: any) => {
-      if (t.status !== 'completed') t.status = 'failed';
+      const requested = Math.max(1, parseInt(t.count) || 1);
+      if (t.status !== 'completed' || (t.downloadedFiles?.length || 0) < requested) t.status = 'failed';
     });
   } finally {
+    await videoTracker?.dispose();
     cancelledAiVideoJobs.delete(jobId);
-    // 仅断开 CDP 客户端连接，保留 Archive 标签页不关闭，避免下次任务重新打开标签页触发 reCAPTCHA
+    // 断开调试连接，保留 Flow 标签页
     if (client) {
       try {
         await client.close();
@@ -1327,6 +1393,13 @@ export function startAiVideoAutomationWatcher() {
 
       for (const { path: filePath, filename } of taskFiles) {
         const jobId = filename.replace('.json', '');
+        const assignment = db.prepare(`SELECT tasks.status, tasks.worker_id, users.role, users.bound_worker_id
+          FROM tasks JOIN users ON users.id = tasks.user_id WHERE tasks.id = ?`).get(jobId) as
+          { status: string; worker_id?: string; role: string; bound_worker_id?: string } | undefined;
+        if (assignment && (assignment.role !== 'admin' ||
+            (assignment.worker_id && assignment.worker_id !== 'local-server-id') ||
+            (assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id') ||
+            !['pending', 'running'].includes(assignment.status))) continue;
         console.log(`\n🎬 [FlowAI] 开始处理 AI 视频任务文件: ${filename}`);
 
         const taskData = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
@@ -1343,22 +1416,14 @@ export function startAiVideoAutomationWatcher() {
           } catch (e) {}
         }
 
-        let finalStatus = 'completed';
         const resultFiles: string[] = [];
-        if (updatedTaskData) {
-          const list = Array.isArray(updatedTaskData) ? updatedTaskData : (updatedTaskData.tasks || []);
-          if (list.some((t: any) => t.status === 'failed')) {
-            finalStatus = resultFiles.length > 0 ? 'completed' : 'failed';
-          }
-          list.forEach((t: any) => {
-            if (t.downloadedFiles && Array.isArray(t.downloadedFiles)) {
-              resultFiles.push(...t.downloadedFiles);
-            }
-          });
-          if (resultFiles.length === 0 && list.some((t: any) => t.status === 'failed')) {
-            finalStatus = 'failed';
-          }
+        const finishedTasks = Array.isArray(updatedTaskData) ? updatedTaskData : (updatedTaskData?.tasks || []);
+        for (const task of finishedTasks) {
+          if (Array.isArray(task.downloadedFiles)) resultFiles.push(...task.downloadedFiles);
         }
+        const progress = aiVideoJobProgress.get(jobId);
+        const finalStatus = progress?.status === 'failed' || !resultFiles.length || finishedTasks.some((task: any) => task.status === 'failed')
+          ? 'failed' : 'completed';
 
         // 确保所有生成的视频都已登记在 assets 表 (type = 'video')
         if (resultFiles.length > 0) {
@@ -1378,9 +1443,12 @@ export function startAiVideoAutomationWatcher() {
           const currentRow = db.prepare('SELECT status FROM tasks WHERE id = ?').get(jobId) as any;
           const statusToSave = currentRow && currentRow.status === 'paused' ? 'paused' : finalStatus;
 
+          const percent = statusToSave === 'completed' ? 100 : progress?.total
+            ? Math.min(99, Math.round(progress.completed / progress.total * 100)) : 0;
           db.prepare(
-            'UPDATE tasks SET status = ?, progress = 100, data = ?, result_files = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-          ).run(statusToSave, JSON.stringify(updatedTaskData || taskData), JSON.stringify(resultFiles), jobId);
+            'UPDATE tasks SET status = ?, progress = ?, data = ?, result_files = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+          ).run(statusToSave, percent, JSON.stringify(updatedTaskData || taskData), JSON.stringify(resultFiles),
+            progress?.status === 'failed' ? progress.message : null, jobId);
         } catch (e) {
           console.error(`[FlowAI] 更新任务 ${jobId} 数据库状态失败:`, e);
         }

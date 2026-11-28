@@ -128,12 +128,14 @@ function killProcessOnPort(port: number): Promise<void> {
 }
 
 // 自动启动浏览器
-export async function ensureBrowserLaunched() {
+export const FLOW_CHROME_PORT = 9223;
+
+export async function ensureBrowserLaunched({ flow = false } = {}) {
     const config = await getAutomationConfig();
-    const port = 9222;
+    const port = flow ? FLOW_CHROME_PORT : 9222;
     let chromePath = config.chromePath;
-    const userDataDir = config.userDataDir || 'C:\\ChromeDebug';
-    const logPath = path.join(__dirname, 'chrome_debug.log');
+    const userDataDir = flow ? path.join(__dirname, 'data', 'flow-chrome') : config.userDataDir || 'C:\\ChromeDebug';
+    const logPath = path.join(__dirname, flow ? 'flow_chrome_debug.log' : 'chrome_debug.log');
 
     // 自动定位并发现 Chrome 安装路径，适用于不同的操作系统，以及宿主机器上不同权限的 Chrome 安装
     if (!chromePath || !fs.existsSync(chromePath)) {
@@ -198,6 +200,11 @@ export async function ensureBrowserLaunched() {
 
     let isOpen = await isPortOpen(port);
 
+    if (flow && isOpen) {
+        const response = await fetch(`http://localhost:${port}/json/version`).catch(() => null);
+        return response?.ok === true;
+    }
+
     // 1. 如果端口开了，先做健康检查和无头/有头模式兼容性自检
     if (isOpen) {
         try {
@@ -237,7 +244,7 @@ export async function ensureBrowserLaunched() {
 
         // 3. 额外清理 UserData 锁文件 (防止锁死崩溃)
         const lockFile = path.join(userDataDir, 'SingletonLock');
-        if (fs.existsSync(lockFile)) {
+        if (!flow && fs.existsSync(lockFile)) {
             try {
                 fs.unlinkSync(lockFile);
                 console.log(`   👉 已清除 SingletonLock 锁定文件。`);
@@ -252,7 +259,7 @@ export async function ensureBrowserLaunched() {
     }
 
     // 4. 正式启动浏览器
-    const useHeadless = config.headless !== false;
+    const useHeadless = !flow && config.headless !== false;
     if (useHeadless) {
         console.log(`🚀 重新启动 Chrome 后台实例 (无头状态)...`);
     } else {
@@ -271,12 +278,14 @@ export async function ensureBrowserLaunched() {
         '--no-default-browser-check',
         ...(useHeadless ? ['--headless=new', '--disable-gpu'] : []),
         '--window-size=1280,1024',
-        '--disable-dev-shm-usage',
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-extensions',
-        '--remote-allow-origins=*',
-        '--disable-blink-features=AutomationControlled'
+        ...(flow ? ['--remote-debugging-address=127.0.0.1'] : [
+            '--disable-dev-shm-usage',
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-extensions',
+            '--remote-allow-origins=*',
+            '--disable-blink-features=AutomationControlled'
+        ])
     ];
 
     console.log(`📂 日志将同步至: ${logPath}`);
