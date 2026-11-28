@@ -432,6 +432,309 @@ export async function convertFlowGif(gifPath: string, videoPath: string) {
 }
 
 /**
+ * 校验下载到的视频/GIF 文件魔数与大小，防止误把 HTML 登录页或 JSON 错误响应存进视频库
+ */
+function validateDownloadedMediaFile(
+  filePath: string,
+  resolution: FlowDownloadResolution
+): { valid: boolean; ext: '.mp4' | '.webm' | '.gif'; size: number; reason?: string } {
+  if (!fs.existsSync(filePath)) {
+    return { valid: false, ext: '.mp4', size: 0, reason: '文件不存在' };
+  }
+  const stat = fs.statSync(filePath);
+  const minBytes = resolution === '270p' ? 4096 : 16384;
+  if (stat.size < minBytes) {
+    return { valid: false, ext: '.mp4', size: stat.size, reason: `文件过小 (${stat.size} 字节)` };
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  const header = Buffer.alloc(32);
+  let bytesRead = 0;
+  try {
+    bytesRead = fs.readSync(fd, header, 0, 32, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (bytesRead < 12) {
+    return { valid: false, ext: '.mp4', size: stat.size, reason: '文件头不完整' };
+  }
+
+  const textHead = header.toString('utf8', 0, Math.min(bytesRead, 24)).trimStart().toLowerCase();
+  if (textHead.startsWith('<!doctype') || textHead.startsWith('<html') || textHead.startsWith('<?xml') || textHead.startsWith('{')) {
+    return { valid: false, ext: '.mp4', size: stat.size, reason: '返回内容为网页或 JSON 而非视频流' };
+  }
+
+  const ascii04 = header.toString('ascii', 0, 4);
+  const ascii48 = header.toString('ascii', 4, 8);
+  if (ascii04 === 'GIF8') {
+    if (resolution === '270p') {
+      return { valid: true, ext: '.gif', size: stat.size };
+    }
+    return { valid: false, ext: '.gif', size: stat.size, reason: '返回了 GIF 而非目标视频' };
+  }
+  if (ascii48 === 'ftyp' || ascii48 === 'moov' || ascii48 === 'mdat' || ascii48 === 'wide' || ascii48 === 'free') {
+    return { valid: true, ext: '.mp4', size: stat.size };
+  }
+  if (header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
+    return { valid: true, ext: '.webm', size: stat.size };
+  }
+  return { valid: false, ext: '.mp4', size: stat.size, reason: `未知媒体文件头 (${header.subarray(0, 8).toString('hex')})` };
+}
+
+/**
+ * 在浏览器上下文内通过 fetch + 分片流式读取下载直链（自动复用 Chrome Cookie、TLS 与代理，并支持 blob: URL）
+ */
+async function downloadUrlViaBrowserContext(
+  Runtime: any,
+  url: string,
+  destPartPath: string,
+  checkCancel?: () => void
+): Promise<void> {
+  checkCancel?.();
+  const handle = await Runtime.evaluate({
+    expression: `(async () => {
+      try {
+        const res = await fetch(${JSON.stringify(url)}, { credentials: 'include' });
+        if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/html') || contentType.includes('application/json')) {
+          return { ok: false, error: '非视频 Content-Type: ' + contentType };
+        }
+        const blob = await res.blob();
+        if (!blob || blob.size < 4096) {
+          return { ok: false, error: '响应体过小: ' + (blob?.size || 0) };
+        }
+        return { ok: true, size: blob.size, contentType, blob };
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    })()`,
+    awaitPromise: true,
+    returnByValue: false
+  });
+
+  const objectId = handle.result?.objectId;
+  if (!objectId || handle.exceptionDetails) {
+    throw new Error('浏览器上下文直链请求异常');
+  }
+
+  try {
+    const metaRes = await Runtime.callFunctionOn({
+      objectId,
+      functionDeclaration: `function() { return { ok: this.ok, size: this.size || 0, contentType: this.contentType || '', error: this.error || '' }; }`,
+      returnByValue: true
+    });
+    const meta = metaRes.result?.value;
+    if (!meta?.ok || !meta.size) {
+      throw new Error(meta?.error || '浏览器 fetch 未返回有效视频数据');
+    }
+
+    const chunkSize = 2 * 1024 * 1024; // 2MB 分片，避免单次 CDP 传参过大
+    const writeStream = fs.createWriteStream(destPartPath);
+    try {
+      for (let offset = 0; offset < meta.size; offset += chunkSize) {
+        checkCancel?.();
+        const end = Math.min(meta.size, offset + chunkSize);
+        const chunkRes = await Runtime.callFunctionOn({
+          objectId,
+          functionDeclaration: `function(start, finish) {
+            return new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => {
+                const str = String(reader.result || '');
+                const comma = str.indexOf(',');
+                resolve(comma >= 0 ? str.slice(comma + 1) : '');
+              };
+              reader.onerror = () => reject(reader.error || new Error('FileReader error'));
+              reader.readAsDataURL(this.blob.slice(start, finish));
+            });
+          }`,
+          arguments: [{ value: offset }, { value: end }],
+          awaitPromise: true,
+          returnByValue: true
+        });
+        if (chunkRes.exceptionDetails) {
+          throw new Error('分片读取浏览器视频流失败');
+        }
+        const b64: string = chunkRes.result?.value || '';
+        if (b64) {
+          const buf = Buffer.from(b64, 'base64');
+          if (!writeStream.write(buf)) {
+            await new Promise<void>(resolve => writeStream.once('drain', resolve));
+          }
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        writeStream.on('error', reject);
+        writeStream.end(() => resolve());
+      });
+    } catch (writeErr) {
+      writeStream.destroy();
+      throw writeErr;
+    }
+  } finally {
+    await Runtime.releaseObject({ objectId }).catch(() => {});
+  }
+}
+
+/**
+ * 由 Node 侧携带 Chrome Cookie 直接流式拉取视频直链（不受跨域 CORS 限制，内置 3 次重试）
+ */
+async function downloadUrlViaNodeWithCookies(
+  client: any,
+  url: string,
+  destPartPath: string,
+  checkCancel?: () => void
+): Promise<void> {
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('Node 直链下载仅支持 HTTP/HTTPS 协议');
+  }
+
+  let cookieHeader = '';
+  try {
+    const cookieRes = await client.Network.getCookies({ urls: [url, 'https://flow.google.com/'] });
+    const cookies = Array.isArray(cookieRes?.cookies) ? cookieRes.cookies : [];
+    const seen = new Set<string>();
+    const pairs: string[] = [];
+    for (const c of cookies) {
+      if (!c?.name || seen.has(c.name)) continue;
+      seen.add(c.name);
+      pairs.push(`${c.name}=${c.value}`);
+    }
+    cookieHeader = pairs.join('; ');
+  } catch {}
+
+  let userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  try {
+    const uaRes = await client.Runtime.evaluate({ expression: 'navigator.userAgent', returnByValue: true });
+    if (uaRes?.result?.value) userAgent = String(uaRes.result.value);
+  } catch {}
+
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    checkCancel?.();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 90000);
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': userAgent,
+        'Referer': 'https://flow.google.com/',
+        'Accept': '*/*'
+      };
+      if (cookieHeader) headers['Cookie'] = cookieHeader;
+
+      const res = await fetch(url, {
+        method: 'GET',
+        headers,
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('application/json')) {
+        throw new Error(`非视频 Content-Type: ${contentType}`);
+      }
+      if (!res.body) {
+        throw new Error('响应体为空');
+      }
+
+      const writeStream = fs.createWriteStream(destPartPath);
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          checkCancel?.();
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            if (!writeStream.write(Buffer.from(value))) {
+              await new Promise<void>(resolve => writeStream.once('drain', resolve));
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          writeStream.on('error', reject);
+          writeStream.end(() => resolve());
+        });
+      } catch (streamErr) {
+        reader.cancel().catch(() => {});
+        writeStream.destroy();
+        throw streamErr;
+      }
+      return;
+    } catch (err: any) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      await fs.promises.rm(destPartPath, { force: true }).catch(() => {});
+      if (lastError.message === 'CANCELLED') throw lastError;
+      if (attempt < 3) {
+        await new Promise(r => setTimeout(r, attempt * 1500));
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  throw lastError || new Error('Node 直链下载失败');
+}
+
+/**
+ * 方案 A 核心：直接拉取 Flow 视频直链并落盘至视频库（优先浏览器上下文复用代理/Cookie，跨域受限时自动降级 Node 带 Cookie 拉取）
+ */
+async function downloadFlowMediaDirectly(
+  client: any,
+  url: string,
+  userVideoDir: string,
+  resolution: FlowDownloadResolution,
+  checkCancel?: () => void
+): Promise<string> {
+  if (!fs.existsSync(userVideoDir)) {
+    fs.mkdirSync(userVideoDir, { recursive: true });
+  }
+  const tempPartPath = path.join(userVideoDir, `.tmp_direct_${randomUUID().slice(0, 8)}.part`);
+  try {
+    let browserErr: string | null = null;
+    try {
+      await downloadUrlViaBrowserContext(client.Runtime, url, tempPartPath, checkCancel);
+    } catch (err: any) {
+      if (err?.message === 'CANCELLED') throw err;
+      browserErr = err?.message || String(err);
+      await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+      if (!/^https?:\/\//i.test(url)) {
+        throw new Error(`浏览器直链拉取失败: ${browserErr}`);
+      }
+      console.log(`[FlowAI-直链拉取] 浏览器上下文 fetch 受限 (${browserErr})，切换 Node 携带 Cookie 直连拉取...`);
+      await downloadUrlViaNodeWithCookies(client, url, tempPartPath, checkCancel);
+    }
+
+    const check = validateDownloadedMediaFile(tempPartPath, resolution);
+    if (!check.valid) {
+      throw new Error(`直链内容校验失败 (${check.reason || '非有效视频'})`);
+    }
+
+    const targetFilename = `flow_video_${Date.now()}_${randomInt(100, 999)}${check.ext === '.gif' ? '.mp4' : check.ext}`;
+    const targetPath = path.join(userVideoDir, targetFilename);
+
+    if (check.ext === '.gif') {
+      await convertFlowGif(tempPartPath, targetPath);
+      await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+    } else {
+      try {
+        fs.renameSync(tempPartPath, targetPath);
+      } catch {
+        fs.copyFileSync(tempPartPath, targetPath);
+        await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+      }
+    }
+
+    console.log(`[FlowAI-直链拉取] ✅ 视频直链已落盘 (${(check.size / 1024 / 1024).toFixed(2)} MB): ${targetFilename}`);
+    return targetFilename;
+  } catch (err) {
+    await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
  * 关闭页面上可能残存的 CDK 浮层遮罩
  */
 async function closeOverlayIfPresent(Runtime: any, Input: any) {
@@ -465,17 +768,33 @@ export async function activateFlowDownloadOption(Runtime: any, Input: any, resol
   for (let attempt = 0; attempt < 12; attempt++) {
     checkCancel();
     const response = await Runtime.evaluate({
-      expression: `(${flowDownloadMenuItems}).map(({ label }) => label)`,
+      expression: `(${flowDownloadMenuItems}).map(({ item, label }) => {
+        const r = item.getBoundingClientRect();
+        return { label, rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height } };
+      })`,
       returnByValue: true
     });
-    const labels: string[] = response.result?.value || [];
-    const label = labels.find(text => matchesFlowDownloadOption(text, resolution));
-    if (label) {
+    const entries: Array<{ label: string; rect: RectBox }> = response.result?.value || [];
+    const matched = entries.find(entry => matchesFlowDownloadOption(entry.label, resolution));
+    if (matched) {
       checkCancel();
-      // Activate the live menu item without moving the pointer off the submenu trigger.
+      // 优先使用真实坐标鼠标点击（产生原生 isTrusted 用户手势，降低 Chrome 多文件下载拦截率）
+      if (matched.rect && (matched.rect.width || 0) > 0 && (matched.rect.height || 0) > 0) {
+        await click(Input, matched.rect);
+        await new Promise(resolve => setTimeout(resolve, 260));
+        const stillOpenRes = await Runtime.evaluate({
+          expression: `(${flowDownloadMenuItems}).some(entry => entry.label === ${JSON.stringify(matched.label)})`,
+          returnByValue: true
+        });
+        if (!stillOpenRes.result?.value) {
+          return matched.label;
+        }
+      }
+
+      // 兜底：若子菜单未关闭，使用 focus + Enter / JS click 激活
       const selection = await Runtime.evaluate({
         expression: `(() => {
-          const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(label)});
+          const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(matched.label)});
           if (!match) return null;
           const { item } = match;
           if (item.matches('button, a[href]')) {
@@ -493,9 +812,9 @@ export async function activateFlowDownloadOption(Runtime: any, Input: any, resol
         const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
         await Input.dispatchKeyEvent({ type: 'keyDown', text: '\r', unmodifiedText: '\r', ...enter });
         await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
-        return label;
+        return matched.label;
       }
-      if (selection.result?.value === 'clicked') return label;
+      if (selection.result?.value === 'clicked') return matched.label;
     }
     await new Promise(resolve => setTimeout(resolve, 250));
   }
@@ -863,18 +1182,21 @@ export async function uploadReferenceImagesToFlow(
   imageUrls: string[],
   serverUrl: string | undefined,
   checkCancel: () => void,
-  worker?: WorkerFlowOptions
+  worker?: WorkerFlowOptions,
+  manageFocus = true
 ) {
   if (!imageUrls || imageUrls.length === 0) return;
   checkCancel();
 
-  const pageKeptActive = await Emulation.setFocusEmulationEnabled({ enabled: true }).then(
-    () => true,
-    (error: Error) => {
-      console.warn(`[FlowAI] 无法在后台保持 Flow 页面活跃: ${error.message}`);
-      return false;
-    }
-  );
+  const pageKeptActive = manageFocus
+    ? await Emulation.setFocusEmulationEnabled({ enabled: true }).then(
+        () => true,
+        (error: Error) => {
+          console.warn(`[FlowAI] 无法在后台保持 Flow 页面活跃: ${error.message}`);
+          return false;
+        }
+      )
+    : false;
   try {
     await pasteFlowReferenceImages(Runtime, imageUrls, serverUrl, checkCancel, worker);
   } finally {
@@ -1132,7 +1454,11 @@ interface FlowMultiCardRegistryHandle {
   attachApiTokens: (slotId: string, tokens: string[]) => Promise<void>;
   inspectSlot: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; failure?: string }>;
   locateSlot: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; tileRect?: RectBox; failure?: string }>;
+  getSlotMediaInfo: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; videoUrls?: string[]; tileRect?: RectBox; failure?: string }>;
+  getSlotMenuRect: (slotId: string) => Promise<RectBox | null>;
   openSlotMenu: (slotId: string) => Promise<boolean>;
+  listAllVideoUrls: () => Promise<string[]>;
+  readToast: () => Promise<string | null>;
   releaseSlot: (slotId: string) => Promise<void>;
   dispose: () => Promise<void>;
 }
@@ -1197,15 +1523,133 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       };
 
       const baselineCards = new Set();
-      const knownMedia = new Set();
+      const baselineMedia = new Set();
+      const releasedCards = new Set();
+      const releasedMedia = new Set();
       const ownedCards = new Set();
       const slots = new Map();
       const pendingSnapshots = new Map();
+      let nextSeq = 0;
 
-      for (const c of cards()) {
-        baselineCards.add(c);
-        for (const key of mediaKeys(c)) knownMedia.add(key);
-      }
+      const isBaseline = card =>
+        baselineCards.has(card) ||
+        card.dataset?.callgmBaseline === '1' ||
+        mediaKeys(card).some(k => baselineMedia.has(k));
+
+      const isReleased = card =>
+        releasedCards.has(card) ||
+        card.dataset?.callgmReleased === '1' ||
+        mediaKeys(card).some(k => releasedMedia.has(k));
+
+      const snapshotBaselineNow = () => {
+        for (const c of cards()) {
+          baselineCards.add(c);
+          try { c.dataset.callgmBaseline = '1'; } catch {}
+          for (const key of mediaKeys(c)) baselineMedia.add(key);
+        }
+        releasedCards.clear();
+        releasedMedia.clear();
+      };
+
+      snapshotBaselineNow();
+
+      const getActiveCandidates = () => {
+        const entries = cards();
+        const baselineIdx = entries.findIndex(isBaseline);
+        const leading = baselineIdx >= 0 ? entries.slice(0, baselineIdx) : entries;
+        return leading.filter(c => !isBaseline(c) && !isReleased(c) && !isPureImageCard(c));
+      };
+
+      const bindSlotToCard = (slot, card) => {
+        if (slot.card && slot.card !== card) {
+          ownedCards.delete(slot.card);
+        }
+        slot.card = card;
+        slot.detachedAt = 0;
+        try { card.dataset.callgmSlot = slot.id; } catch {}
+        ownedCards.add(card);
+        for (const k of mediaKeys(card)) slot.mediaKeys.add(k);
+      };
+
+      const reconcile = () => {
+        const candidates = getActiveCandidates();
+        const candidateSet = new Set(candidates);
+        const assignedCards = new Set();
+        const assignedSlots = new Set();
+
+        // Pass 1: 保留仍然挂载在 DOM 且位于活跃区的有效绑定（或 data-callgm-slot 精确匹配）
+        for (const slot of slots.values()) {
+          if (slot.card && slot.card.isConnected && candidateSet.has(slot.card) && !assignedCards.has(slot.card)) {
+            slot.detachedAt = 0;
+            for (const k of mediaKeys(slot.card)) slot.mediaKeys.add(k);
+            assignedCards.add(slot.card);
+            assignedSlots.add(slot);
+          }
+        }
+        for (const slot of slots.values()) {
+          if (assignedSlots.has(slot)) continue;
+          const byAttr = candidates.find(c => !assignedCards.has(c) && c.getAttribute('data-callgm-slot') === slot.id);
+          if (byAttr) {
+            bindSlotToCard(slot, byAttr);
+            assignedCards.add(byAttr);
+            assignedSlots.add(slot);
+          }
+        }
+
+        // Pass 2: 通过永久 mediaKey 或唯一 apiToken 重新绑定（排除项目 URL 共用 UUID，避免跨卡片误匹配）
+        const pageUrl = location.href;
+        for (const slot of slots.values()) {
+          if (assignedSlots.has(slot)) continue;
+          const byMedia = candidates.find(c => !assignedCards.has(c) && mediaKeys(c).some(k => slot.mediaKeys.has(k)));
+          if (byMedia) {
+            bindSlotToCard(slot, byMedia);
+            assignedCards.add(byMedia);
+            assignedSlots.add(slot);
+            continue;
+          }
+          if (slot.apiTokens.size > 0) {
+            const unassigned = candidates.filter(c => !assignedCards.has(c));
+            const hays = unassigned.map(c => ({ card: c, hay: mediaKeys(c).join(' ') + ' ' + (c.innerHTML || '').slice(0, 6000) }));
+            let uniqueMatch = null;
+            for (const tok of slot.apiTokens) {
+              if (!tok || pageUrl.includes(tok)) continue;
+              const hits = hays.filter(entry => entry.hay.includes(tok));
+              if (hits.length === 1) {
+                uniqueMatch = hits[0].card;
+                break;
+              }
+            }
+            if (uniqueMatch) {
+              bindSlotToCard(slot, uniqueMatch);
+              assignedCards.add(uniqueMatch);
+              assignedSlots.add(slot);
+            }
+          }
+        }
+
+        // Pass 3: 当没有正在等待认领的新提交时，对因 Angular 网格整体重绘而断连的槽位按“最新在前”顺序 1 对 1 还原绑定
+        if (pendingSnapshots.size === 0) {
+          const unboundSlots = Array.from(slots.values())
+            .filter(s => !assignedSlots.has(s))
+            .sort((a, b) => b.seq - a.seq);
+          const unassignedCards = candidates.filter(c => !assignedCards.has(c));
+          if (unboundSlots.length > 0 && unboundSlots.length === unassignedCards.length) {
+            for (let i = 0; i < unboundSlots.length; i++) {
+              bindSlotToCard(unboundSlots[i], unassignedCards[i]);
+              assignedCards.add(unassignedCards[i]);
+              assignedSlots.add(unboundSlots[i]);
+            }
+          }
+        }
+
+        ownedCards.clear();
+        for (const slot of slots.values()) {
+          if (slot.card && slot.card.isConnected && candidateSet.has(slot.card)) {
+            ownedCards.add(slot.card);
+          }
+        }
+        return { candidates, candidateSet };
+      };
 
       const findCardInNode = node => {
         if (!node || node.nodeType !== 1) return null;
@@ -1222,93 +1666,32 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           if (removedCards.length === 1 && addedCards.length === 1) {
             const removed = removedCards[0];
             const inserted = addedCards[0];
-            if (!baselineCards.has(inserted) && !ownedCards.has(inserted)) {
+            if (!isBaseline(inserted) && !isReleased(inserted) && !ownedCards.has(inserted)) {
               for (const slot of slots.values()) {
                 if (slot.card === removed) {
-                  ownedCards.delete(removed);
-                  slot.card = inserted;
-                  slot.detachedAt = 0;
-                  inserted.dataset.callgmSlot = slot.id;
-                  ownedCards.add(inserted);
-                  for (const key of mediaKeys(inserted)) slot.mediaKeys.add(key);
+                  bindSlotToCard(slot, inserted);
                   break;
                 }
               }
             }
           }
         }
-        for (const slot of slots.values()) {
-          if (slot.card && slot.card.isConnected) {
-            for (const key of mediaKeys(slot.card)) slot.mediaKeys.add(key);
-          }
-        }
+        reconcile();
       });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'aria-busy', 'src'] });
-
-      const tryRebindSlot = slot => {
-        if (slot.card && slot.card.isConnected) return true;
-        const byAttr = Array.from(document.querySelectorAll('[data-callgm-slot]')).find(
-          el => el.getAttribute('data-callgm-slot') === slot.id && !baselineCards.has(el)
-        );
-        if (byAttr && (!ownedCards.has(byAttr) || slot.card === byAttr)) {
-          if (slot.card) ownedCards.delete(slot.card);
-          slot.card = byAttr;
-          slot.detachedAt = 0;
-          ownedCards.add(byAttr);
-          return true;
-        }
-        const entries = cards();
-        const unownedNew = entries.filter(c => !ownedCards.has(c) && !baselineCards.has(c) && !isPureImageCard(c));
-        for (const candidate of unownedNew) {
-          const keys = mediaKeys(candidate);
-          if (keys.some(k => slot.mediaKeys.has(k))) {
-            if (slot.card) ownedCards.delete(slot.card);
-            slot.card = candidate;
-            slot.detachedAt = 0;
-            candidate.dataset.callgmSlot = slot.id;
-            ownedCards.add(candidate);
-            for (const k of keys) slot.mediaKeys.add(k);
-            return true;
-          }
-          if (slot.apiTokens.size > 0) {
-            const hay = keys.join(' ') + ' ' + (candidate.innerHTML || '').slice(0, 6000);
-            for (const tok of slot.apiTokens) {
-              if (tok && hay.includes(tok)) {
-                if (slot.card) ownedCards.delete(slot.card);
-                slot.card = candidate;
-                slot.detachedAt = 0;
-                candidate.dataset.callgmSlot = slot.id;
-                ownedCards.add(candidate);
-                for (const k of keys) slot.mediaKeys.add(k);
-                return true;
-              }
-            }
-          }
-        }
-        const detachedSlots = Array.from(slots.values()).filter(s => !s.card || !s.card.isConnected);
-        if (detachedSlots.length === 1 && detachedSlots[0] === slot && unownedNew.length === 1) {
-          const candidate = unownedNew[0];
-          if (slot.card) ownedCards.delete(slot.card);
-          slot.card = candidate;
-          slot.detachedAt = 0;
-          candidate.dataset.callgmSlot = slot.id;
-          ownedCards.add(candidate);
-          for (const k of mediaKeys(candidate)) slot.mediaKeys.add(k);
-          return true;
-        }
-        return false;
-      };
 
       const inspectInternal = slotId => {
         const slot = slots.get(slotId);
         if (!slot) return { status: 'failed', failure: '未找到该任务的 Flow 卡片绑定记录' };
-        if (!tryRebindSlot(slot)) {
+        const { candidateSet } = reconcile();
+        if (!slot.card || !slot.card.isConnected || !candidateSet.has(slot.card)) {
           if (!slot.detachedAt) slot.detachedAt = Date.now();
           if (Date.now() - slot.detachedAt > 25000) {
             return { status: 'failed', failure: 'Flow 生成卡片已从页面消失（可能被审核拦截或限流）' };
           }
           return { status: 'waiting' };
         }
+        slot.detachedAt = 0;
         for (const key of mediaKeys(slot.card)) slot.mediaKeys.add(key);
         const failure = failureOf(slot.card);
         if (failure) return { status: 'failed', failure };
@@ -1319,45 +1702,52 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       return {
         ping() { return true; },
         beginSubmission(slotId) {
-          const current = cards();
-          for (const c of current) {
-            if (!ownedCards.has(c)) {
-              baselineCards.add(c);
-              for (const k of mediaKeys(c)) knownMedia.add(k);
-            }
+          // 仅在当前没有任何并发槽位运行时刷新基线；并发波次进行中绝不把未认领/重绘中的活跃卡片误标为旧基线
+          if (slots.size === 0) {
+            snapshotBaselineNow();
+          } else {
+            reconcile();
           }
-          pendingSnapshots.set(slotId, new Set(current));
-          return { beforeCount: current.length };
+          const activeBefore = getActiveCandidates();
+          pendingSnapshots.set(slotId, {
+            beforeCount: activeBefore.length,
+            beforeCards: new Set(activeBefore)
+          });
+          return { beforeCount: activeBefore.length };
         },
         claimNewCard(slotId, apiTokens) {
-          const snapshot = pendingSnapshots.get(slotId) || new Set();
-          const current = cards();
-          const unclaimed = current.filter(c => {
-            if (ownedCards.has(c) || baselineCards.has(c) || snapshot.has(c)) return false;
-            if (isPureImageCard(c)) return false;
-            const keys = mediaKeys(c);
-            if (keys.length > 0 && keys.every(k => knownMedia.has(k))) return false;
-            return isGenerating(c) || isEmptyVideoPlaceholder(c) || !!failureOf(c) || !!videoTile(c);
-          });
-          if (unclaimed.length >= 1) {
-            const card = unclaimed[0];
+          const snap = pendingSnapshots.get(slotId) || { beforeCount: slots.size, beforeCards: new Set() };
+          const { candidates } = reconcile();
+          const eligible = candidates.filter(c =>
+            isGenerating(c) || isEmptyVideoPlaceholder(c) || !!failureOf(c) || !!videoTile(c)
+          );
+          const expectedCount = Math.max(snap.beforeCount + 1, slots.size + 1);
+          const unassigned = eligible.filter(c => !ownedCards.has(c));
+
+          if (eligible.length >= expectedCount && unassigned.length >= 1) {
+            // 优先选不在点击前快照中的全新最靠前卡片；若 Angular 整体重绘导致所有节点换新，则取最顶部(index 0)卡片
+            const freshFirst = unassigned.find(c => !snap.beforeCards.has(c)) || unassigned[0];
             const slot = {
               id: slotId,
-              card,
-              mediaKeys: new Set(mediaKeys(card)),
+              seq: ++nextSeq,
+              card: freshFirst,
+              mediaKeys: new Set(mediaKeys(freshFirst)),
               apiTokens: new Set(Array.isArray(apiTokens) ? apiTokens : []),
               detachedAt: 0
             };
-            card.dataset.callgmSlot = slotId;
-            ownedCards.add(card);
+            try { freshFirst.dataset.callgmSlot = slotId; } catch {}
+            ownedCards.add(freshFirst);
             slots.set(slotId, slot);
             pendingSnapshots.delete(slotId);
-            return { claimed: true, immediateFailure: failureOf(card) || null, toastError: null };
+            // 认领完新卡后立刻触发一次全量对账，把因新卡插入而被 Angular 一起重绘的旧槽位瞬间还原绑定
+            reconcile();
+            return { claimed: true, immediateFailure: failureOf(freshFirst) || null, toastError: null };
           }
           return { claimed: false, immediateFailure: null, toastError: readErrorToast() };
         },
         cancelSubmission(slotId) {
           pendingSnapshots.delete(slotId);
+          reconcile();
         },
         attachApiTokens(slotId, tokens) {
           const slot = slots.get(slotId);
@@ -1373,7 +1763,7 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           if (res.status !== 'ready' || !res.card) {
             return { status: res.status, failure: res.failure };
           }
-          res.card.scrollIntoView({ block: 'center' });
+          res.card.scrollIntoView({ block: 'center', behavior: 'instant' });
           const tile = videoTile(res.card);
           const box = tile?.getBoundingClientRect();
           if (!box || box.width <= 0 || box.height <= 0) return { status: 'waiting' };
@@ -1382,16 +1772,87 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
             tileRect: { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height }
           };
         },
+        getSlotMediaInfo(slotId) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !res.card) {
+            return { status: res.status, failure: res.failure, videoUrls: [] };
+          }
+          res.card.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const tile = videoTile(res.card);
+          const urls = [];
+          const seen = new Set();
+          const pushUrl = raw => {
+            if (!raw || typeof raw !== 'string') return;
+            const trimmed = raw.trim();
+            if (!trimmed) return;
+            try {
+              const resolved = trimmed.startsWith('blob:') ? trimmed : new URL(trimmed, location.href).href;
+              if (!/^(?:https?:|blob:)/i.test(resolved)) return;
+              if (seen.has(resolved)) return;
+              seen.add(resolved);
+              urls.push(resolved);
+            } catch {}
+          };
+          if (tile) {
+            for (const video of Array.from(tile.querySelectorAll('video'))) {
+              pushUrl(video.currentSrc);
+              pushUrl(video.getAttribute('src'));
+              for (const source of Array.from(video.querySelectorAll('source[src]'))) {
+                pushUrl(source.getAttribute('src'));
+              }
+            }
+          }
+          const box = tile?.getBoundingClientRect();
+          const tileRect = box && box.width > 0 && box.height > 0
+            ? { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height }
+            : undefined;
+          return { status: 'ready', videoUrls: urls, tileRect };
+        },
+        getSlotMenuRect(slotId) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !res.card) return null;
+          const button = menuOf(res.card);
+          if (!button) return null;
+          const box = button.getBoundingClientRect();
+          if (button.disabled || button.getAttribute('aria-disabled') === 'true' || box.width <= 0 || box.height <= 0 ||
+              button.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return null;
+          return { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height };
+        },
         openSlotMenu(slotId) {
-          const slot = slots.get(slotId);
-          if (!slot || !tryRebindSlot(slot)) return false;
-          const button = menuOf(slot.card);
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !res.card) return false;
+          const button = menuOf(res.card);
           if (!button) return false;
           const box = button.getBoundingClientRect();
           if (button.disabled || button.getAttribute('aria-disabled') === 'true' || box.width <= 0 || box.height <= 0 ||
               button.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return false;
           button.click();
           return true;
+        },
+        listAllVideoUrls() {
+          const urls = [];
+          const seen = new Set();
+          for (const el of Array.from(document.querySelectorAll('video, video source[src]'))) {
+            const raw = el.currentSrc || el.getAttribute('src') || '';
+            if (!raw) continue;
+            try {
+              const resolved = raw.startsWith('blob:') ? raw : new URL(raw, location.href).href;
+              if (!seen.has(resolved)) {
+                seen.add(resolved);
+                urls.push(resolved);
+              }
+            } catch {}
+          }
+          return urls;
+        },
+        readToast() {
+          const nodes = Array.from(document.querySelectorAll('mat-snack-bar-container, .mdc-snackbar__label, [role="alert"], .mat-mdc-snack-bar-label'));
+          for (const el of nodes) {
+            if (el.checkVisibility?.({ visibilityProperty: true }) === false) continue;
+            const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (txt) return txt.slice(0, 200);
+          }
+          return null;
         },
         releaseSlot(slotId) {
           pendingSnapshots.delete(slotId);
@@ -1400,11 +1861,24 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           slots.delete(slotId);
           if (slot.card) {
             ownedCards.delete(slot.card);
-            baselineCards.add(slot.card);
-            for (const k of mediaKeys(slot.card)) knownMedia.add(k);
-            try { delete slot.card.dataset.callgmSlot; } catch {}
+            releasedCards.add(slot.card);
+            for (const k of mediaKeys(slot.card)) releasedMedia.add(k);
+            try {
+              delete slot.card.dataset.callgmSlot;
+              slot.card.dataset.callgmReleased = '1';
+            } catch {}
           }
-          for (const k of slot.mediaKeys) knownMedia.add(k);
+          for (const k of slot.mediaKeys) releasedMedia.add(k);
+          // 只有整波并发全部结束且没有等待认领的新提交时，才把已释放卡片并入基线，绝不截断同波次较早的活跃卡片
+          if (slots.size === 0 && pendingSnapshots.size === 0) {
+            for (const c of releasedCards) {
+              baselineCards.add(c);
+              try { c.dataset.callgmBaseline = '1'; } catch {}
+            }
+            for (const k of releasedMedia) baselineMedia.add(k);
+            releasedCards.clear();
+            releasedMedia.clear();
+          }
         },
         dispose() {
           observer.disconnect();
@@ -1453,13 +1927,83 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
     attachApiTokens: async (slotId: string, tokens: string[]) => { await call('attachApiTokens', [slotId, tokens]).catch(() => {}); },
     inspectSlot: (slotId: string) => call('inspectSlot', [slotId]),
     locateSlot: (slotId: string) => call('locateSlot', [slotId]),
+    getSlotMediaInfo: (slotId: string) => call('getSlotMediaInfo', [slotId]),
+    getSlotMenuRect: (slotId: string) => call('getSlotMenuRect', [slotId]),
     openSlotMenu: (slotId: string) => call('openSlotMenu', [slotId], true),
+    listAllVideoUrls: async () => (await call('listAllVideoUrls').catch(() => [])) || [],
+    readToast: async () => (await call('readToast').catch(() => null)) || null,
     releaseSlot: async (slotId: string) => { await call('releaseSlot', [slotId]).catch(() => {}); },
     dispose: async () => {
       await call('dispose').catch(() => {});
       await Runtime.releaseObject({ objectId }).catch(() => {});
     }
   };
+}
+
+interface BrowserDownloadRecord {
+  guid: string;
+  url: string;
+  suggestedFilename: string;
+  state: 'inProgress' | 'completed' | 'canceled';
+  receivedBytes: number;
+  totalBytes: number;
+  startedAt: number;
+  updatedAt: number;
+}
+
+interface CapturedDirectDownloadUrl {
+  url: string;
+  source: 'browser' | 'network-media' | 'network-json';
+  suggestedFilename?: string;
+  capturedAt: number;
+}
+
+interface ActiveDownloadCaptureSession {
+  resolution: FlowDownloadResolution;
+  startedAt: number;
+  preClickUrls: Set<string>;
+  browserDownloads: Map<string, BrowserDownloadRecord>;
+  capturedUrls: CapturedDirectDownloadUrl[];
+  seenCapturedUrls: Set<string>;
+  pendingJsonRequestIds: Set<string>;
+}
+
+function normalizeUrlForCompare(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if (u.hostname === 'flow.google.com' && u.pathname.startsWith('/api/')) {
+      return u.origin + u.pathname.split('=')[0];
+    }
+    return u.origin + u.pathname;
+  } catch {
+    return raw;
+  }
+}
+
+function extractVideoDownloadUrlsFromJson(text: string, resolution: FlowDownloadResolution): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const urlRegex = /https:\/\/[^\s"'\\<>]+/gi;
+  const matches = text.match(urlRegex) || [];
+  for (const rawMatch of matches) {
+    const cleaned = rawMatch.replace(/\\u0026/g, '&').replace(/\\u003d/g, '=').replace(/[),.;]+$/, '');
+    if (seen.has(cleaned)) continue;
+    const lower = cleaned.toLowerCase();
+    // 排除明显的图片缩略图、字体、脚本、静态资源与普通前端 API
+    if (/\.(?:jpg|jpeg|png|webp|svg|ico|css|js|woff2?)(?:$|[?#])/i.test(lower)) continue;
+    if (/thumbnail|avatar|poster|=w\d+-h\d+|lh3\.googleusercontent\.com\/a\//i.test(lower)) continue;
+    const isMediaHost =
+      lower.includes('storage.googleapis.com/') ||
+      lower.includes('storage.cloud.google.com/') ||
+      lower.includes('.googleusercontent.com/') ||
+      lower.includes('flow.google.com/api/') ||
+      /\.(?:mp4|webm|mov)(?:$|[?#])/i.test(lower) ||
+      (resolution === '270p' && /\.gif(?:$|[?#])/i.test(lower));
+    if (!isMediaHost) continue;
+    seen.add(cleaned);
+    results.push(cleaned);
+  }
+  return results;
 }
 
 class FlowSessionCoordinator {
@@ -1469,12 +2013,14 @@ class FlowSessionCoordinator {
   readonly downloadDirLock = new AsyncMutex();
   private readonly sessionLock = new AsyncMutex();
   private refCount = 0;
+  private focusEmulationRefCount = 0;
   private client: any = null;
   private registry: FlowMultiCardRegistryHandle | null = null;
   private activeSlotIds = new Set<string>();
   private currentCaptureSlotId: string | null = null;
   private captureRequestToSlot = new Map<string, string>();
   private capturedTokens = new Map<string, Set<string>>();
+  private activeDownloadSession: ActiveDownloadCaptureSession | null = null;
 
   constructor(port: number) {
     this.port = port;
@@ -1506,6 +2052,83 @@ class FlowSessionCoordinator {
     return Array.from(this.capturedTokens.get(slotId) || []);
   }
 
+  async acquireFocusEmulation(): Promise<void> {
+    this.focusEmulationRefCount++;
+    if (this.focusEmulationRefCount === 1 && this.client?.Emulation) {
+      await this.client.Emulation.setFocusEmulationEnabled({ enabled: true }).catch(() => {});
+    }
+  }
+
+  async releaseFocusEmulation(): Promise<void> {
+    this.focusEmulationRefCount = Math.max(0, this.focusEmulationRefCount - 1);
+    if (this.focusEmulationRefCount === 0 && this.client?.Emulation) {
+      await this.client.Emulation.setFocusEmulationEnabled({ enabled: false }).catch(() => {});
+    }
+  }
+
+  async setDownloadBehavior(downloadPath: string): Promise<void> {
+    if (!this.client) return;
+    try {
+      await this.client.send('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath,
+        eventsEnabled: true
+      });
+    } catch {
+      await this.client.send('Page.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath
+      });
+    }
+  }
+
+  startDownloadCapture(resolution: FlowDownloadResolution, preClickUrls: string[]): ActiveDownloadCaptureSession {
+    const normalizedPre = new Set<string>();
+    for (const u of preClickUrls) {
+      normalizedPre.add(u);
+      normalizedPre.add(normalizeUrlForCompare(u));
+    }
+    const session: ActiveDownloadCaptureSession = {
+      resolution,
+      startedAt: Date.now(),
+      preClickUrls: normalizedPre,
+      browserDownloads: new Map(),
+      capturedUrls: [],
+      seenCapturedUrls: new Set(),
+      pendingJsonRequestIds: new Set()
+    };
+    this.activeDownloadSession = session;
+    return session;
+  }
+
+  stopDownloadCapture(session?: ActiveDownloadCaptureSession) {
+    if (!session || this.activeDownloadSession === session) {
+      this.activeDownloadSession = null;
+    }
+  }
+
+  private recordCapturedDownloadUrl(
+    session: ActiveDownloadCaptureSession,
+    url: string,
+    source: CapturedDirectDownloadUrl['source'],
+    suggestedFilename?: string
+  ) {
+    if (!url || !/^(?:https?:|blob:)/i.test(url)) return;
+    if (session.seenCapturedUrls.has(url)) return;
+    if (source !== 'browser') {
+      const norm = normalizeUrlForCompare(url);
+      if (session.preClickUrls.has(url) || session.preClickUrls.has(norm)) return;
+    }
+    session.seenCapturedUrls.add(url);
+    session.capturedUrls.push({
+      url,
+      source,
+      suggestedFilename,
+      capturedAt: Date.now()
+    });
+    console.log(`[FlowAI-直链捕获] 📡 捕获下载直链 (${source}): ${url.slice(0, 110)}${url.length > 110 ? '...' : ''}`);
+  }
+
   async acquireSession(worker?: WorkerFlowOptions): Promise<any> {
     return this.sessionLock.runExclusive(async () => {
       if (this.client) {
@@ -1516,6 +2139,7 @@ class FlowSessionCoordinator {
           try { await this.client.close(); } catch {}
           this.client = null;
           this.registry = null;
+          this.focusEmulationRefCount = 0;
         }
       }
 
@@ -1538,47 +2162,130 @@ class FlowSessionCoordinator {
         await client.Runtime.enable();
         await client.DOM.enable();
 
-        // 监听点击生成期间的 Flow 接口返回，提取唯一 UUID/任务标识作为辅助卡片绑定指纹
+        // 监听浏览器原生下载事件（Browser.setDownloadBehavior eventsEnabled: true）
+        client.on('Browser.downloadWillBegin', (params: any) => {
+          const dlSession = this.activeDownloadSession;
+          if (!dlSession || !params?.guid) return;
+          const now = Date.now();
+          const url = String(params.url || '');
+          const suggestedFilename = String(params.suggestedFilename || '');
+          dlSession.browserDownloads.set(params.guid, {
+            guid: params.guid,
+            url,
+            suggestedFilename,
+            state: 'inProgress',
+            receivedBytes: 0,
+            totalBytes: 0,
+            startedAt: now,
+            updatedAt: now
+          });
+          console.log(`[FlowAI-下载事件] ⬇️ 浏览器开始下载: ${suggestedFilename || params.guid}`);
+          if (url) {
+            this.recordCapturedDownloadUrl(dlSession, url, 'browser', suggestedFilename);
+          }
+        });
+
+        client.on('Browser.downloadProgress', (params: any) => {
+          const dlSession = this.activeDownloadSession;
+          if (!dlSession || !params?.guid) return;
+          const rec = dlSession.browserDownloads.get(params.guid);
+          if (!rec) return;
+          rec.receivedBytes = Number(params.receivedBytes || rec.receivedBytes || 0);
+          rec.totalBytes = Number(params.totalBytes || rec.totalBytes || 0);
+          rec.updatedAt = Date.now();
+          if (params.state === 'completed' || params.state === 'canceled' || params.state === 'inProgress') {
+            rec.state = params.state;
+          }
+          if (params.state === 'completed') {
+            console.log(`[FlowAI-下载事件] ✅ 浏览器报告下载完成: ${rec.suggestedFilename || rec.guid} (${(rec.receivedBytes / 1024 / 1024).toFixed(2)} MB)`);
+          } else if (params.state === 'canceled') {
+            console.warn(`[FlowAI-下载事件] ⚠️ 浏览器下载被取消/中断: ${rec.suggestedFilename || rec.guid}，准备切换直链直接拉取`);
+          }
+        });
+
+        // 监听点击生成期间的 Flow 接口返回（卡片指纹）以及下载期间的超分/导出直链
         client.Network.responseReceived((params: any) => {
-          const slotId = this.currentCaptureSlotId;
-          if (!slotId) return;
           const url: string = params?.response?.url || '';
+          const status: number = Number(params?.response?.status || 0);
           const mime: string = (params?.response?.mimeType || '').toLowerCase();
+          const headersObj: Record<string, string> = params?.response?.headers || {};
+          const disposition = String(
+            headersObj['content-disposition'] || headersObj['Content-Disposition'] || ''
+          ).toLowerCase();
+
+          const slotId = this.currentCaptureSlotId;
           if (
-            params?.response?.status >= 200 &&
-            params?.response?.status < 300 &&
+            slotId &&
+            status >= 200 &&
+            status < 300 &&
             (mime.includes('json') || mime.includes('text')) &&
             /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
             /(?:generate|video|batch|media|workflow|project|operations)/i.test(url)
           ) {
             this.captureRequestToSlot.set(params.requestId, slotId);
           }
+
+          const dlSession = this.activeDownloadSession;
+          if (dlSession && status >= 200 && status < 300) {
+            const isExplicitAttachment = disposition.includes('attachment') && !mime.includes('html') && !mime.includes('json');
+            const isUpsampleMedia =
+              (mime.startsWith('video/') || (dlSession.resolution === '270p' && mime === 'image/gif')) &&
+              /(?:upsampl|upscal|download|export|1080|2160|4k|gif|alt=media)/i.test(url);
+
+            if (isExplicitAttachment || isUpsampleMedia) {
+              this.recordCapturedDownloadUrl(dlSession, url, 'network-media');
+            } else if (
+              (mime.includes('json') || mime.includes('text')) &&
+              /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
+              /(?:upsampl|upscal|download|export|gif)/i.test(url)
+            ) {
+              dlSession.pendingJsonRequestIds.add(params.requestId);
+            }
+          }
         });
 
         client.Network.loadingFinished(async (params: any) => {
-          const slotId = this.captureRequestToSlot.get(params?.requestId);
-          if (!slotId) return;
-          this.captureRequestToSlot.delete(params.requestId);
+          const requestId = params?.requestId;
+          if (!requestId) return;
+
+          const slotId = this.captureRequestToSlot.get(requestId);
+          const dlSession = this.activeDownloadSession;
+          const isDownloadJson = !!(dlSession && dlSession.pendingJsonRequestIds.has(requestId));
+
+          if (!slotId && !isDownloadJson) return;
+          if (slotId) this.captureRequestToSlot.delete(requestId);
+          if (isDownloadJson && dlSession) dlSession.pendingJsonRequestIds.delete(requestId);
+
           try {
-            const bodyRes = await client.Network.getResponseBody({ requestId: params.requestId });
+            const bodyRes = await client.Network.getResponseBody({ requestId });
             const text: string = bodyRes?.body || '';
             if (!text) return;
-            const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [];
-            if (matches.length > 0) {
-              let bucket = this.capturedTokens.get(slotId);
-              if (!bucket) {
-                bucket = new Set();
-                this.capturedTokens.set(slotId, bucket);
-              }
-              const uniqueNew: string[] = [];
-              for (const tok of matches.slice(0, 12)) {
-                if (!bucket.has(tok)) {
-                  bucket.add(tok);
-                  uniqueNew.push(tok);
+
+            if (slotId) {
+              const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [];
+              if (matches.length > 0) {
+                let bucket = this.capturedTokens.get(slotId);
+                if (!bucket) {
+                  bucket = new Set();
+                  this.capturedTokens.set(slotId, bucket);
+                }
+                const uniqueNew: string[] = [];
+                for (const tok of matches.slice(0, 12)) {
+                  if (!bucket.has(tok)) {
+                    bucket.add(tok);
+                    uniqueNew.push(tok);
+                  }
+                }
+                if (uniqueNew.length > 0 && this.registry) {
+                  await this.registry.attachApiTokens(slotId, uniqueNew).catch(() => {});
                 }
               }
-              if (uniqueNew.length > 0 && this.registry) {
-                await this.registry.attachApiTokens(slotId, uniqueNew).catch(() => {});
+            }
+
+            if (isDownloadJson && dlSession && this.activeDownloadSession === dlSession) {
+              const foundUrls = extractVideoDownloadUrlsFromJson(text, dlSession.resolution);
+              for (const foundUrl of foundUrls) {
+                this.recordCapturedDownloadUrl(dlSession, foundUrl, 'network-json');
               }
             }
           } catch {}
@@ -1608,6 +2315,8 @@ class FlowSessionCoordinator {
         this.currentCaptureSlotId = null;
         this.captureRequestToSlot.clear();
         this.capturedTokens.clear();
+        this.activeDownloadSession = null;
+        this.focusEmulationRefCount = 0;
         if (this.registry) {
           await this.registry.dispose().catch(() => {});
           this.registry = null;
@@ -1632,6 +2341,216 @@ function getFlowCoordinator(port: number): FlowSessionCoordinator {
     flowCoordinators.set(port, coordinator);
   }
   return coordinator;
+}
+
+/**
+ * 将浏览器下载目录中已落盘的单个视频/GIF 移入目标视频库
+ */
+async function moveCompletedDownloadFileToLibrary(
+  sourceFile: string,
+  systemDownloadsDir: string,
+  userVideoDir: string,
+  resolution: FlowDownloadResolution
+): Promise<string | null> {
+  if (!fs.existsSync(userVideoDir)) {
+    fs.mkdirSync(userVideoDir, { recursive: true });
+  }
+  const oldPath = path.join(systemDownloadsDir, sourceFile);
+  if (!fs.existsSync(oldPath)) return null;
+
+  await new Promise(r => setTimeout(r, 800));
+  if (!fs.existsSync(oldPath)) return null;
+
+  const check = validateDownloadedMediaFile(oldPath, resolution);
+  if (!check.valid) {
+    console.warn(`[FlowAI-下载监控] ⚠️ 忽略无效落盘文件 ${sourceFile}: ${check.reason}`);
+    return null;
+  }
+
+  const ext = path.extname(sourceFile).toLowerCase() || check.ext;
+  const targetFilename = `flow_video_${Date.now()}_${randomInt(100, 999)}${ext === '.gif' || check.ext === '.gif' ? '.mp4' : check.ext}`;
+  const newPath = path.join(userVideoDir, targetFilename);
+
+  if (ext === '.gif' || check.ext === '.gif') {
+    await convertFlowGif(oldPath, newPath);
+    await fs.promises.rm(oldPath, { force: true }).catch(() => {});
+  } else {
+    try {
+      fs.renameSync(oldPath, newPath);
+    } catch {
+      fs.copyFileSync(oldPath, newPath);
+      await fs.promises.rm(oldPath, { force: true }).catch(() => {});
+    }
+  }
+  console.log(`[FlowAI-下载监控] 📦 视频已移入视频库目录: ${newPath}`);
+  return targetFilename;
+}
+
+/**
+ * 方案 A 综合等待器：同时监听 Browser.downloadProgress、捕获直链直接拉取、下载目录落盘、以及 Flow 页面错误 Toast
+ */
+async function waitForFlowDownloadOrDirectPull(
+  client: any,
+  registry: FlowMultiCardRegistryHandle,
+  dlSession: ActiveDownloadCaptureSession,
+  clickTime: number,
+  systemDownloadsDir: string,
+  userVideoDir: string,
+  existingFiles: Set<string>,
+  resolution: FlowDownloadResolution,
+  stepPrefix: string,
+  checkCancel?: () => void
+): Promise<{ files: string[]; retryableError?: string }> {
+  const maxWaitSeconds = resolution === '4K' ? 600 : resolution === '1080p' ? 300 : 120;
+  const attemptedDirectUrls = new Set<string>();
+  const lastDirectPullError: string[] = [];
+
+  for (let attempt = 1; attempt <= maxWaitSeconds; attempt++) {
+    checkCancel?.();
+    await new Promise(r => setTimeout(r, 1000));
+    checkCancel?.();
+
+    const browserRecords = Array.from(dlSession.browserDownloads.values());
+    const anyBrowserInProgress = browserRecords.some(r => r.state === 'inProgress');
+
+    // 1. 优先响应 Browser.downloadProgress === 'completed'
+    const completedRec = browserRecords.find(r => r.state === 'completed');
+    if (completedRec) {
+      // 优先匹配 suggestedFilename，再扫描新增文件
+      let candidateName: string | null = null;
+      if (completedRec.suggestedFilename && fs.existsSync(path.join(systemDownloadsDir, completedRec.suggestedFilename))) {
+        candidateName = completedRec.suggestedFilename;
+      }
+      if (!candidateName && fs.existsSync(systemDownloadsDir)) {
+        const nowFiles = fs.readdirSync(systemDownloadsDir);
+        let newestName: string | null = null;
+        let newestMtime = 0;
+        for (const f of nowFiles) {
+          if (existingFiles.has(f) || f.startsWith('.') || /\.(crdownload|part|tmp)$/i.test(f)) continue;
+          const isGif = /\.gif$/i.test(f);
+          if (!/\.(mp4|webm|mov)$/i.test(f) && !(resolution === '270p' && isGif)) continue;
+          try {
+            const st = fs.statSync(path.join(systemDownloadsDir, f));
+            const mt = Math.max(st.ctimeMs, st.mtimeMs, st.birthtimeMs || 0);
+            if (st.size > 0 && mt > newestMtime) {
+              newestMtime = mt;
+              newestName = f;
+            }
+          } catch {}
+        }
+        candidateName = newestName;
+      }
+      if (candidateName) {
+        const moved = await moveCompletedDownloadFileToLibrary(candidateName, systemDownloadsDir, userVideoDir, resolution);
+        if (moved) return { files: [moved] };
+      }
+    }
+
+    // 2. 浏览器取消/拦截了下载 -> 立即用捕获到的直链绕过浏览器直接拉取
+    const canceledWithUrl = browserRecords.find(r => r.state === 'canceled' && r.url && !attemptedDirectUrls.has(r.url));
+    if (canceledWithUrl) {
+      attemptedDirectUrls.add(canceledWithUrl.url);
+      console.log(`${stepPrefix} 🚀 检测到浏览器下载被取消/拦截，改用直链直接拉取...`);
+      try {
+        const file = await downloadFlowMediaDirectly(client, canceledWithUrl.url, userVideoDir, resolution, checkCancel);
+        return { files: [file] };
+      } catch (err: any) {
+        if (err?.message === 'CANCELLED') throw err;
+        lastDirectPullError.push(err?.message || String(err));
+        console.warn(`${stepPrefix} ⚠️ 取消事件直链拉取失败: ${err?.message || err}`);
+      }
+    }
+
+    // 3. 捕获到了超分/导出直链，且浏览器没有正在进行的原生下载（或等待 4 秒仍未拉起）-> 立即直接拉取
+    const now = Date.now();
+    const readyCaptured = dlSession.capturedUrls.find(entry => {
+      if (attemptedDirectUrls.has(entry.url)) return false;
+      if (!anyBrowserInProgress) {
+        // 若浏览器还没触发原生下载，给 4 秒窗口；若已取消或超 4 秒未启动，直接直链拉取
+        return now - entry.capturedAt >= 4000 || browserRecords.some(r => r.state === 'canceled');
+      }
+      return false;
+    });
+    if (readyCaptured) {
+      attemptedDirectUrls.add(readyCaptured.url);
+      console.log(`${stepPrefix} 🚀 [方案A直链拉取] 已捕获 ${resolution} 直链 (${readyCaptured.source})，跳过浏览器下载器直接拉取...`);
+      try {
+        const file = await downloadFlowMediaDirectly(client, readyCaptured.url, userVideoDir, resolution, checkCancel);
+        return { files: [file] };
+      } catch (err: any) {
+        if (err?.message === 'CANCELLED') throw err;
+        lastDirectPullError.push(err?.message || String(err));
+        console.warn(`${stepPrefix} ⚠️ 捕获直链拉取失败 (${readyCaptured.source}): ${err?.message || err}`);
+      }
+    }
+
+    // 4. 文件系统兜底扫描（兼容 Browser 事件未触发的场景）
+    if (fs.existsSync(systemDownloadsDir)) {
+      try {
+        const currentFiles = fs.readdirSync(systemDownloadsDir);
+        let newestFile: string | null = null;
+        let newestTime = 0;
+        let hasTempDownload = false;
+
+        for (const file of currentFiles) {
+          if (existingFiles.has(file) || file.startsWith('.')) continue;
+          if (
+            file.endsWith('.crdownload') ||
+            file.endsWith('.part') ||
+            file.endsWith('.tmp') ||
+            file.includes('.com.google.Chrome')
+          ) {
+            try {
+              const st = fs.statSync(path.join(systemDownloadsDir, file));
+              const ft = Math.max(st.ctimeMs, st.mtimeMs, st.birthtimeMs || 0);
+              if (ft > clickTime - 60000) hasTempDownload = true;
+            } catch {
+              hasTempDownload = true;
+            }
+            continue;
+          }
+          const isGif = /\.gif$/i.test(file);
+          if (!/\.(mp4|webm|mov)$/i.test(file) && !(resolution === '270p' && isGif)) continue;
+          try {
+            const st = fs.statSync(path.join(systemDownloadsDir, file));
+            if (st.size <= 0) continue;
+            const ft = Math.max(st.ctimeMs, st.mtimeMs, st.birthtimeMs || 0);
+            if (ft > newestTime) {
+              newestTime = ft;
+              newestFile = file;
+            }
+          } catch {}
+        }
+
+        if (!hasTempDownload && newestFile && newestTime >= clickTime - 1000) {
+          const moved = await moveCompletedDownloadFileToLibrary(newestFile, systemDownloadsDir, userVideoDir, resolution);
+          if (moved) return { files: [moved] };
+        }
+      } catch {}
+    }
+
+    // 5. 每 3 秒检查一次 Flow 页面是否弹出“下载/超分失败”提示，早发现早重试
+    if (!anyBrowserInProgress && attempt >= 4 && attempt % 3 === 0) {
+      const toast = await registry.readToast();
+      if (toast && /(?:download.*fail|fail.*download|unable to (?:download|upscal|export)|something went wrong|try again|下载失败|无法下载|超分失败|导出失败|出了点问题)/i.test(toast)) {
+        return { files: [], retryableError: `Flow 页面提示下载失败: ${toast}` };
+      }
+      // 如果浏览器曾发起下载但全部 canceled 且直链拉取也失败，不必死等 5 分钟，直接进入下一次重试
+      if (browserRecords.length > 0 && browserRecords.every(r => r.state === 'canceled') && dlSession.capturedUrls.every(c => attemptedDirectUrls.has(c.url))) {
+        return {
+          files: [],
+          retryableError: `浏览器取消下载且直链拉取失败 (${lastDirectPullError.at(-1) || '未知错误'})`
+        };
+      }
+    }
+  }
+
+  return {
+    files: [],
+    retryableError: lastDirectPullError.length > 0
+      ? `等待 ${resolution} 下载超时，直链拉取错误: ${lastDirectPullError.at(-1)}`
+      : `等待 ${resolution} 视频下载超时`
+  };
 }
 
 /**
@@ -1795,7 +2714,12 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           if (task.images && task.images.length > 0) {
             slotProgressMap.set(slotId, { fraction: 0.22, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
             publishJobProgress();
-            await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker);
+            await coordinator.acquireFocusEmulation();
+            try {
+              await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker, false);
+            } finally {
+              await coordinator.releaseFocusEmulation();
+            }
           }
 
           slotProgressMap.set(slotId, { fraction: 0.30, label: `📋 粘贴提示词并提交...` });
@@ -1910,7 +2834,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           throw new Error('等待 Flow 视频渲染超时（8 分钟内未完成）');
         }
 
-        // ===== 阶段 3：串行下载（先锁下载目录 downloadDirLock，短时间获取 uiInteractionLock 触发下载后立刻释放 UI 锁） =====
+        // ===== 阶段 3：方案 A 串行直链下载（720p 优先跳过菜单直接拉取；1080p/4K 升级 Browser 下载事件 + 超分直链拦截 + 自动重试） =====
         const targetUserId = userId || task.userId || 1;
         const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
         const userThumbDir = path.join(videoThumbDir, String(targetUserId));
@@ -1920,92 +2844,180 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
         await coordinator.downloadDirLock.runExclusive(async () => {
           checkCancel();
           if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
-          await client.send('Page.setDownloadBehavior', {
-            behavior: 'allow',
-            downloadPath: sysDir
-          });
+          await coordinator.acquireFocusEmulation();
 
-          let clickTime = Date.now();
-          let existingDownloads = new Set<string>();
+          try {
+            // --- 方案 A 快速通道：720p 原片直接提取页面 <video src> 拉取，完全绕开浏览器下载菜单与拦截 ---
+            if (downloadResolution === '720p') {
+              try {
+                let mediaInfo = await registry!.getSlotMediaInfo(slotId);
+                if (mediaInfo.status === 'ready' && (!mediaInfo.videoUrls || mediaInfo.videoUrls.length === 0) && mediaInfo.tileRect) {
+                  // 若 <video> 尚未懒加载 src，短暂悬停卡片触发加载后再取直链
+                  await coordinator.uiInteractionLock.runExclusive(async () => {
+                    checkCancel();
+                    const fresh = await registry!.getSlotMediaInfo(slotId);
+                    if (fresh.tileRect) {
+                      await moveTo(Input, fresh.tileRect);
+                      await new Promise(r => setTimeout(r, 700));
+                    }
+                  }, checkCancel);
+                  mediaInfo = await registry!.getSlotMediaInfo(slotId);
+                }
 
-          // 在 UI 锁内定位并点击下载菜单（支持因并发卡片刷新导致菜单被关闭时的自动重试）
-          await coordinator.uiInteractionLock.runExclusive(async () => {
-            checkCancel();
-            if (worker) await checkFlowVerification(Runtime);
-
-            let downloadTriggered = false;
-            for (let menuAttempt = 1; menuAttempt <= 3 && !downloadTriggered; menuAttempt++) {
-              checkCancel();
-              await closeOverlayIfPresent(Runtime, Input);
-
-              const located = await registry!.locateSlot(slotId);
-              if (located.status === 'failed') {
-                throw new Error(`Flow 生成失败：${located.failure}`);
+                if (mediaInfo.status === 'ready' && mediaInfo.videoUrls && mediaInfo.videoUrls.length > 0) {
+                  slotProgressMap.set(slotId, { fraction: 0.90, label: `⚡ 直链拉取 720p 原片...` });
+                  publishJobProgress();
+                  for (const directUrl of mediaInfo.videoUrls) {
+                    try {
+                      console.log(`${stepPrefix} ⚡ [方案A] 720p 跳过下载菜单，直接拉取视频直链...`);
+                      const directFile = await downloadFlowMediaDirectly(client, directUrl, userVideoDir, '720p', checkCancel);
+                      movedVideos = [directFile];
+                      break;
+                    } catch (directErr: any) {
+                      if (directErr?.message === 'CANCELLED') throw directErr;
+                      console.warn(`${stepPrefix} ⚠️ 720p 直链拉取失败，将自动降级菜单下载: ${directErr?.message || directErr}`);
+                    }
+                  }
+                }
+              } catch (fastPathErr: any) {
+                if (fastPathErr?.message === 'CANCELLED') throw fastPathErr;
+                console.warn(`${stepPrefix} ⚠️ 720p 快速直链通道异常，降级菜单下载: ${fastPathErr?.message || fastPathErr}`);
               }
-              if (located.status !== 'ready' || !located.tileRect) {
-                await new Promise(r => setTimeout(r, 1000));
-                continue;
-              }
+            }
 
-              await moveTo(Input, located.tileRect);
-              await new Promise(r => setTimeout(r, 500));
-              checkCancel();
-              if (!(await registry!.openSlotMenu(slotId))) {
-                await new Promise(r => setTimeout(r, 700));
-                continue;
-              }
+            // --- 1080p / 4K / 270p（及 720p 降级）：菜单真实点击 + Browser.downloadWillBegin + 网络直链拦截 + 自动重试 ---
+            if (movedVideos.length === 0) {
+              await coordinator.setDownloadBehavior(sysDir);
+              await new Promise(r => setTimeout(r, 200));
 
-              slotProgressMap.set(slotId, { fraction: 0.89, label: `⬇️ 打开下载菜单...` });
-              publishJobProgress();
-              await new Promise(r => setTimeout(r, 700));
+              let lastDownloadError = '';
+              for (let dlRetry = 1; dlRetry <= 2 && movedVideos.length === 0; dlRetry++) {
+                checkCancel();
+                if (dlRetry > 1) {
+                  console.log(`${stepPrefix} 🔄 第 ${dlRetry} 次重试 ${downloadResolution} 下载...`);
+                  await new Promise(r => setTimeout(r, 2000));
+                }
 
-              const dlMenuItemRes = await Runtime.evaluate({
-                expression: `(() => {
-                  const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
-                  const dlItem = items.find(el => {
-                    const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
-                    return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
-                      el.checkVisibility?.({ visibilityProperty: true }) !== false &&
-                      !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
+                let clickTime = Date.now();
+                let existingDownloads = new Set<string>();
+                const preClickUrls = await registry!.listAllVideoUrls();
+                const dlSession = coordinator.startDownloadCapture(downloadResolution, preClickUrls);
+
+                try {
+                  // 在 UI 锁内定位并以真实鼠标事件触发下载菜单
+                  await coordinator.uiInteractionLock.runExclusive(async () => {
+                    checkCancel();
+                    try {
+                      await Page.bringToFront();
+                    } catch {}
+                    if (worker) await checkFlowVerification(Runtime);
+
+                    let downloadTriggered = false;
+                    for (let menuAttempt = 1; menuAttempt <= 3 && !downloadTriggered; menuAttempt++) {
+                      checkCancel();
+                      await closeOverlayIfPresent(Runtime, Input);
+
+                      const located = await registry!.locateSlot(slotId);
+                      if (located.status === 'failed') {
+                        throw new Error(`Flow 生成失败：${located.failure}`);
+                      }
+                      if (located.status !== 'ready' || !located.tileRect) {
+                        await new Promise(r => setTimeout(r, 1000));
+                        continue;
+                      }
+
+                      await moveTo(Input, located.tileRect);
+                      await new Promise(r => setTimeout(r, 500));
+                      checkCancel();
+
+                      const menuRect = await registry!.getSlotMenuRect(slotId);
+                      let menuOpened = false;
+                      if (menuRect) {
+                        await click(Input, menuRect);
+                        menuOpened = true;
+                      } else {
+                        menuOpened = await registry!.openSlotMenu(slotId);
+                      }
+                      if (!menuOpened) {
+                        await new Promise(r => setTimeout(r, 700));
+                        continue;
+                      }
+
+                      slotProgressMap.set(slotId, { fraction: 0.89, label: `⬇️ 打开下载菜单...` });
+                      publishJobProgress();
+                      await new Promise(r => setTimeout(r, 650));
+
+                      const dlMenuItemRes = await Runtime.evaluate({
+                        expression: `(() => {
+                          const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+                          const dlItem = items.find(el => {
+                            const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+                            return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
+                              el.checkVisibility?.({ visibilityProperty: true }) !== false &&
+                              !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
+                          });
+                          if (!dlItem) return null;
+                          const r = dlItem.getBoundingClientRect();
+                          return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+                        })()`,
+                        returnByValue: true
+                      });
+
+                      if (dlMenuItemRes.result?.value) {
+                        existingDownloads = new Set(await fs.promises.readdir(sysDir));
+                        await click(Input, dlMenuItemRes.result.value);
+                        clickTime = Date.now();
+                        const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
+                        console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
+                        downloadTriggered = true;
+                      } else {
+                        await closeOverlayIfPresent(Runtime, Input);
+                      }
+                    }
+
+                    if (!downloadTriggered) {
+                      throw new Error('未能打开本轮视频的下载菜单');
+                    }
+                  }, checkCancel);
+
+                  // UI 锁已释放，其他并发任务可继续提交；此时监听原生下载事件 + 捕获直链拉取 + 目录兜底
+                  slotProgressMap.set(slotId, {
+                    fraction: 0.94,
+                    label: dlRetry > 1 ? `⬇️ 重试拉取 ${downloadResolution} 视频...` : `⬇️ 等待 ${downloadResolution} 下载/直链拉取...`
                   });
-                  if (!dlItem) return null;
-                  const r = dlItem.getBoundingClientRect();
-                  return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
-                })()`,
-                returnByValue: true
-              });
+                  publishJobProgress();
 
-              if (dlMenuItemRes.result?.value) {
-                existingDownloads = new Set(await fs.promises.readdir(sysDir));
-                await click(Input, dlMenuItemRes.result.value);
-                clickTime = Date.now();
-                const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
-                console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
-                downloadTriggered = true;
-              } else {
-                await closeOverlayIfPresent(Runtime, Input);
+                  const outcome = await waitForFlowDownloadOrDirectPull(
+                    client,
+                    registry!,
+                    dlSession,
+                    clickTime,
+                    sysDir,
+                    userVideoDir,
+                    existingDownloads,
+                    downloadResolution,
+                    stepPrefix,
+                    checkCancel
+                  );
+                  if (outcome.files.length > 0) {
+                    movedVideos = outcome.files;
+                  } else if (outcome.retryableError) {
+                    lastDownloadError = outcome.retryableError;
+                    console.warn(`${stepPrefix} ⚠️ 第 ${dlRetry} 次下载未完成: ${lastDownloadError}`);
+                  }
+                } finally {
+                  coordinator.stopDownloadCapture(dlSession);
+                }
+              }
+
+              if (movedVideos.length === 0) {
+                throw new Error(
+                  lastDownloadError || `等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`
+                );
               }
             }
-
-            if (!downloadTriggered) {
-              throw new Error('未能打开本轮视频的下载菜单');
-            }
-          }, checkCancel);
-
-          // UI 锁已释放，其他并发任务可以继续提交，此时仅独占下载目录监控文件落盘
-          slotProgressMap.set(slotId, { fraction: 0.94, label: `⬇️ 等待 ${downloadResolution} 下载落盘...` });
-          publishJobProgress();
-
-          movedVideos = await waitForAndMoveVideoDownload(
-            clickTime,
-            sysDir,
-            userVideoDir,
-            existingDownloads,
-            downloadResolution,
-            checkCancel
-          );
-          if (movedVideos.length === 0) {
-            throw new Error(`等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`);
+          } finally {
+            await coordinator.releaseFocusEmulation();
           }
         }, checkCancel);
 
@@ -2104,6 +3116,16 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
   return Array.isArray(input) ? tasks : { ...input, tasks };
 }
 
+let triggerScanNow: (() => void) | null = null;
+
+export function getRunningServerAiVideoCount(): number {
+  return runningServerAiVideoJobs.size;
+}
+
+export function triggerAiVideoWatcherScan(): void {
+  triggerScanNow?.();
+}
+
 /**
  * 启动 AI 视频任务目录监听器 (task_ai_video)，支持同项目多任务 2～3 并发执行
  */
@@ -2185,10 +3207,11 @@ export function startAiVideoAutomationWatcher() {
       console.error(`❌ [FlowAI] 处理任务 ${jobId} 异常:`, err);
     } finally {
       runningServerAiVideoJobs.delete(jobId);
+      triggerScanNow?.();
     }
   };
 
-  setInterval(async () => {
+  const scanOnce = async () => {
     try {
       let allDirs = [aiVideoTaskDir];
       try {
@@ -2246,5 +3269,13 @@ export function startAiVideoAutomationWatcher() {
     } catch (err) {
       console.error('❌ [FlowAI] 监听器异常:', err);
     }
+  };
+
+  triggerScanNow = () => {
+    void scanOnce();
+  };
+
+  setInterval(() => {
+    void scanOnce();
   }, 3000);
 }

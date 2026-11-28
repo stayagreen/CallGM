@@ -35,7 +35,7 @@ declare module 'express-session' {
 import { startAutomationWatcher, jobProgress, handleBrowserDebug, processingImages, cancelledJobs, ensureBrowserLaunched } from "./automation.js";
 import { videoJobProgress, cancelledVideoJobs, startVideoAutomationWatcher, generateXhsCopyBackground } from "./video_automation.js";
 import { executeXhsPublish, startXhsAutomationWatcher, xhsProgressMap } from "./xhs_automation.js";
-import { startAiVideoAutomationWatcher, aiVideoJobProgress, cancelledAiVideoJobs, aiVideoTaskDir, aiVideoHistoryDir } from "./ai_video_automation.js";
+import { startAiVideoAutomationWatcher, aiVideoJobProgress, cancelledAiVideoJobs, aiVideoTaskDir, aiVideoHistoryDir, normalizeFlowConcurrency } from "./ai_video_automation.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const localFfmpegDir = path.join(__dirname, "node_modules", "@ffmpeg-installer", "win32-x64");
@@ -396,6 +396,29 @@ async function startServer() {
         res.send(content);
     } else {
         res.status(404).send('Script not found');
+    }
+  });
+
+  // Lightweight worker package version fingerprint (used by worker_install.ps1 to update only when changed)
+  app.get('/api/worker/version', (req, res) => {
+    try {
+      const workerDist = path.join(__dirname, 'worker_dist');
+      const keyFiles = ['worker.ts', 'ai_video_automation.ts', 'automation.ts'];
+      const hash = crypto.createHash('sha256');
+      let found = 0;
+      for (const rel of keyFiles) {
+        const full = path.join(workerDist, rel);
+        if (fs.existsSync(full)) {
+          hash.update(rel);
+          hash.update(fs.readFileSync(full));
+          found++;
+        }
+      }
+      if (!found) return res.status(404).type('text/plain').send('missing');
+      res.set('Cache-Control', 'no-store');
+      res.type('text/plain').send(hash.digest('hex').slice(0, 16));
+    } catch (e: any) {
+      res.status(500).type('text/plain').send('error');
     }
   });
 
@@ -1608,10 +1631,7 @@ async function startServer() {
     const jobId = `task_aivideo_${user.id}_${Date.now()}`;
     const filename = `${jobId}.json`;
 
-    const rawConcurrency = Number(req.body.flowConcurrency);
-    const flowConcurrency = Number.isFinite(rawConcurrency)
-      ? Math.max(1, Math.min(3, Math.floor(rawConcurrency)))
-      : 2;
+    const flowConcurrency = normalizeFlowConcurrency(req.body.flowConcurrency);
 
     const userAiVideoTaskDir = path.join(getUserStoragePath(req, aiVideoTaskDir));
     if (!fs.existsSync(userAiVideoTaskDir)) fs.mkdirSync(userAiVideoTaskDir, { recursive: true });
@@ -1662,9 +1682,17 @@ async function startServer() {
         let currentStatus = row.status;
         if (row.status === 'pending') {
           if (data.executionTarget === 'server') {
-            statusMessage = '等待服务器队列空闲执行...';
-          } else if (data.targetWorkerId || (row.bound_worker_id && row.bound_worker_id !== 'local-server-id')) {
-            statusMessage = '等待本机客户端上线并空闲执行...';
+            statusMessage = '等待服务器并发槽位空闲执行...';
+          } else {
+            const targetWId = data.targetWorkerId || (row.bound_worker_id && row.bound_worker_id !== 'local-server-id' ? row.bound_worker_id : '');
+            if (targetWId) {
+              const supported = dispatcherService.getWorkerSupportedFlowConcurrency(targetWId);
+              if (supported === 1 && normalizeFlowConcurrency(data.flowConcurrency) > 1) {
+                statusMessage = '本机客户端为旧版（仅串行），请重启客户端脚本自动升级以开启 2～3 并发...';
+              } else {
+                statusMessage = '等待本机客户端并发槽位空闲执行...';
+              }
+            }
           }
         }
 

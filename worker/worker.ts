@@ -6,7 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "url";
 import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched } from "../automation.js";
-import { aiVideoJobProgress, cancelledAiVideoJobs, DEFAULT_FLOW_CONCURRENCY, executeAiVideoBatch, normalizeFlowConcurrency, videoDownloadDir } from "../ai_video_automation.js";
+import { aiVideoJobProgress, cancelledAiVideoJobs, DEFAULT_FLOW_CONCURRENCY, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, videoDownloadDir } from "../ai_video_automation.js";
 
 // ========= 本地配置与设备标识 =========
 const configPath = path.join(process.cwd(), "config.json");
@@ -176,7 +176,7 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         nextSocket.emit("register", {
             token: currentWorkerToken,
             flowVideo: true,
-            flowConcurrency: maxFlowConcurrency,
+            flowConcurrency: MAX_FLOW_CONCURRENCY,
             activeFlowJobId: currentActiveIds[0] || null,
             activeFlowJobIds: currentActiveIds
         });
@@ -323,9 +323,15 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
     nextSocket.on("run_ai_video_task", async ({ id: jobId, data, userId, concurrency }: { id: string; data: any; userId: number; concurrency?: number }) => {
         const effectiveConcurrency = normalizeFlowConcurrency(concurrency ?? data?.flowConcurrency ?? maxFlowConcurrency);
         maxFlowConcurrency = effectiveConcurrency;
-        if (activeFlowJobIds.has(jobId) || activeFlowJobIds.size >= effectiveConcurrency) return;
+        if (activeFlowJobIds.has(jobId)) return;
+        if (activeFlowJobIds.size >= effectiveConcurrency) {
+            console.warn(`[FlowAI] 当前并发已满 (${activeFlowJobIds.size}/${effectiveConcurrency})，退回任务 ${jobId} 重新排队`);
+            if (nextSocket.connected) nextSocket.emit("ai_video_rejected", { jobId, reason: "concurrency_limit" });
+            return;
+        }
         activeFlowJobIds.add(jobId);
         cancelledFlowJobIds.delete(jobId);
+        console.log(`[FlowAI] 收到并发任务 ${jobId} (本机并发 ${activeFlowJobIds.size}/${effectiveConcurrency})`);
         const headers = { Authorization: `Bearer ${currentWorkerToken}` };
         const reports: { downloadedFiles: string[]; status: string }[] = [];
         let message = "";
@@ -335,6 +341,15 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             downloadDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "callgm-flow-"));
             const tasks = (Array.isArray(data) ? data : data.tasks).map((task: object) => ({ ...task, downloadedFiles: [] }));
             const uploadedFiles = new Map<string, string>();
+            const totalLoops = Math.max(1, tasks.reduce((sum: number, t: any) => sum + Math.max(1, parseInt(String(t?.count)) || 1), 0));
+            const initialProgress = {
+                completed: 0,
+                total: totalLoops,
+                status: "running",
+                message: `🚀 本机已接收任务 (并发槽位 ${activeFlowJobIds.size}/${effectiveConcurrency})，正在进入队列...`
+            };
+            aiVideoJobProgress.set(jobId, initialProgress);
+            if (nextSocket.connected) nextSocket.emit("ai_video_progress", { ...initialProgress, jobId });
             const result = await executeAiVideoBatch({ tasks, flowConcurrency: effectiveConcurrency }, jobId, userId, {
                 serverUrl: currentServerUrl,
                 downloadDirectory,

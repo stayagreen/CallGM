@@ -39,19 +39,34 @@ Write-Host "==========================================" -ForegroundColor Cyan
 Write-Host "   CallGM 本地客户端 (登录即自动连接)     " -ForegroundColor Cyan
 Write-Host "==========================================" -ForegroundColor Cyan
 
-# 仅在首次安装（缺少 worker.ts 或 node_modules）时下载安装包并安装依赖，不再每次启动重复同步
-$needsDownload = !(Test-Path (Join-Path $INSTALL_DIR "worker.ts"))
+# 首次安装或检测到服务端客户端程序包版本升级时，自动下载更新（版本一致时零下载秒启，保留 config.json 与 node_modules）
+$VERSION_FILE = Join-Path $INSTALL_DIR ".worker_version"
+$localVersion = if (Test-Path $VERSION_FILE) { (Get-Content -LiteralPath $VERSION_FILE -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+$remoteVersion = ""
+try {
+    $remoteVersion = (Invoke-RestMethod -Uri "$SERVER_BASE_URL/api/worker/version" -TimeoutSec 3 -ErrorAction Stop).ToString().Trim()
+} catch {}
+
+$needsDownload = !(Test-Path (Join-Path $INSTALL_DIR "worker.ts")) -or ($remoteVersion -ne "" -and $remoteVersion -ne "missing" -and $remoteVersion -ne "error" -and $remoteVersion -ne $localVersion)
 if ($needsDownload) {
-    Write-Host "[安装] 首次运行，正在下载本地客户端程序包: $SERVER_BASE_URL/api/worker/download" -ForegroundColor Cyan
+    $reason = if (Test-Path (Join-Path $INSTALL_DIR "worker.ts")) { "检测到新版本客户端 ($remoteVersion)" } else { "首次运行" }
+    Write-Host "[安装] $reason，正在拉取本地客户端程序包: $SERVER_BASE_URL/api/worker/download" -ForegroundColor Cyan
     try {
         Invoke-WebRequest -Uri "$SERVER_BASE_URL/api/worker/download" -OutFile "$ZIP_PATH" -ErrorAction Stop
         Expand-Archive -Path "$ZIP_PATH" -DestinationPath "$INSTALL_DIR" -Force
         Remove-Item "$ZIP_PATH" -ErrorAction SilentlyContinue
-        Write-Host "[安装] 客户端程序包已解压完成！" -ForegroundColor Green
+        if ($remoteVersion -ne "" -and $remoteVersion -ne "missing" -and $remoteVersion -ne "error") {
+            Set-Content -LiteralPath $VERSION_FILE -Value $remoteVersion -Encoding ASCII -NoNewline
+        }
+        Write-Host "[安装] 客户端程序包已就绪！" -ForegroundColor Green
     } catch {
-        Write-Host "[错误] 下载客户端失败: $($_.Exception.Message)" -ForegroundColor Red
-        Read-Host "按回车键退出..."
-        exit
+        if (!(Test-Path (Join-Path $INSTALL_DIR "worker.ts"))) {
+            Write-Host "[错误] 下载客户端失败: $($_.Exception.Message)" -ForegroundColor Red
+            Read-Host "按回车键退出..."
+            exit
+        } else {
+            Write-Host "[提示] 检查更新失败，继续使用当前本地版本启动..." -ForegroundColor Yellow
+        }
     }
 }
 
