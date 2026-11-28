@@ -1002,6 +1002,13 @@ function MainApp() {
   const [localClientName, setLocalClientName] = useState<string>('');
   const [imageExecutionTarget, setImageExecutionTarget] = useState<'local' | 'server'>('local');
   const [aiVideoExecutionTarget, setAiVideoExecutionTarget] = useState<'local' | 'server'>('local');
+  const [aiVideoConcurrency, setAiVideoConcurrency] = useState<number>(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('callgm_ai_video_concurrency') || '2', 10);
+      if (saved >= 1 && saved <= 3) return saved;
+    } catch {}
+    return 2;
+  });
   const [videoExecutionTarget, setVideoExecutionTarget] = useState<'local' | 'server'>('local');
   const [systemConfig, setSystemConfig] = useState<any>({ 
     systemDownloadsDir: '', 
@@ -3102,6 +3109,30 @@ function MainApp() {
               {labels.local}（默认）
             </span>
           )}
+          {kind === 'ai_video' && (
+            <div className="flex items-center gap-2 pl-2 border-l border-gray-200">
+              <span className="text-xs font-bold text-gray-600">同项目并发：</span>
+              <div className="inline-flex rounded-lg bg-white p-1 border border-gray-200 shadow-xs">
+                {[1, 2, 3].map((num) => (
+                  <button
+                    key={num}
+                    type="button"
+                    onClick={() => {
+                      setAiVideoConcurrency(num);
+                      try { localStorage.setItem('callgm_ai_video_concurrency', String(num)); } catch {}
+                    }}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                      aiVideoConcurrency === num
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'text-gray-600 hover:text-gray-900 hover:bg-gray-50'
+                    }`}
+                  >
+                    {num === 1 ? '1（串行）' : `${num} 并发`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 text-xs">
@@ -3278,7 +3309,8 @@ function MainApp() {
         body: JSON.stringify({
           tasks: validTasks,
           executionTarget: effectiveTarget,
-          targetWorkerId: resolvedWorkerId || undefined
+          targetWorkerId: resolvedWorkerId || undefined,
+          flowConcurrency: aiVideoConcurrency
         }),
       });
 

@@ -3,7 +3,7 @@ import db from "../db/db.js";
 import path from "path";
 import os from "os";
 import fs from "fs";
-import { aiVideoJobProgress } from "../../ai_video_automation.js";
+import { aiVideoJobProgress, normalizeFlowConcurrency } from "../../ai_video_automation.js";
 
 export class DispatcherService {
   private io: Server | null = null;
@@ -32,7 +32,7 @@ export class DispatcherService {
     this.io.on("connection", (socket) => {
       console.log(`[Dispatcher] New connection: ${socket.id}`);
 
-      socket.on("register", (data: { token: string; flowVideo?: boolean; activeFlowJobId?: string }) => {
+      socket.on("register", (data: { token: string; flowVideo?: boolean; activeFlowJobId?: string; activeFlowJobIds?: string[]; flowConcurrency?: number }) => {
         const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(data.token) as any;
         if (!workerRow) {
           socket.emit("auth_error", "Invalid token");
@@ -41,15 +41,25 @@ export class DispatcherService {
         }
 
         socket.data.flowVideo = data.flowVideo === true;
-        socket.data.flowJobId = socket.data.flowVideo && typeof data.activeFlowJobId === 'string' ? data.activeFlowJobId : null;
+        const reportedFlowIds = Array.isArray(data.activeFlowJobIds)
+          ? data.activeFlowJobIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+          : (typeof data.activeFlowJobId === 'string' && data.activeFlowJobId ? [data.activeFlowJobId] : []);
+        const flowJobIds = new Set<string>(socket.data.flowVideo ? reportedFlowIds : []);
+        socket.data.flowJobIds = flowJobIds;
+
         if (socket.data.flowVideo) {
-          db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE type = 'ai_video' AND worker_id = ? AND status = 'running' AND id != ?`)
-            .run('电脑客户端已重启，请重新提交任务。', workerRow.id, socket.data.flowJobId || '');
+          const runningFlowRows = db.prepare(`SELECT id FROM tasks WHERE type = 'ai_video' AND worker_id = ? AND status = 'running'`).all(workerRow.id) as { id: string }[];
+          for (const row of runningFlowRows) {
+            if (!flowJobIds.has(row.id)) {
+              db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+                .run('电脑客户端已重启，请重新提交任务。', row.id);
+            }
+          }
         }
+        const otherRunning = db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND type != 'ai_video'").get(workerRow.id) as { count: number } | undefined;
         const ip = socket.handshake.address;
         db.prepare('UPDATE workers SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(socket.data.flowJobId ? 'running' : 'idle', ip, workerRow.id);
+          .run(flowJobIds.size > 0 || (otherRunning && otherRunning.count > 0) ? 'running' : 'idle', ip, workerRow.id);
         
         this.connectedWorkers.set(socket.id, data.token);
         socket.emit("registered", { 
@@ -113,7 +123,8 @@ export class DispatcherService {
       });
 
       socket.on('ai_video_progress', (data: { jobId: string; completed: number; total: number; message?: string }) => {
-        if (!this.connectedWorkers.has(socket.id) || !data || socket.data.flowJobId !== data.jobId ||
+        const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+        if (!this.connectedWorkers.has(socket.id) || !data || !flowJobIds?.has(data.jobId) ||
             !Number.isFinite(data.completed) || !Number.isFinite(data.total)) return;
         if (!db.prepare("SELECT 1 FROM tasks WHERE id = ? AND status = 'running'").get(data.jobId)) return;
         aiVideoJobProgress.set(data.jobId, {
@@ -124,13 +135,20 @@ export class DispatcherService {
 
       socket.on('ai_video_ready', (data: { jobId: string }) => {
         const token = this.connectedWorkers.get(socket.id);
-        if (!token || !data || typeof data.jobId !== 'string' || socket.data.flowJobId !== data.jobId) return;
+        const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+        if (!token || !data || typeof data.jobId !== 'string' || !flowJobIds?.has(data.jobId)) return;
         aiVideoJobProgress.delete(data.jobId);
-        socket.data.flowJobId = null;
+        flowJobIds.delete(data.jobId);
         db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ? AND status = 'running' AND worker_id = (SELECT id FROM workers WHERE token = ?)`)
           .run('服务器未收到客户端的任务完成回执。', data.jobId, token);
-        db.prepare("UPDATE workers SET status = 'idle' WHERE token = ?").run(token);
+        const workerRow = db.prepare('SELECT id FROM workers WHERE token = ?').get(token) as { id: string } | undefined;
+        const otherRunning = workerRow
+          ? (db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND id != ?").get(workerRow.id, data.jobId) as { count: number } | undefined)
+          : undefined;
+        if (flowJobIds.size === 0 && (!otherRunning || otherRunning.count === 0)) {
+          db.prepare("UPDATE workers SET status = 'idle' WHERE token = ?").run(token);
+        }
         this.poke();
       });
 
@@ -156,7 +174,10 @@ export class DispatcherService {
       socket.on("disconnect", () => {
         const token = this.connectedWorkers.get(socket.id);
         if (token) {
-          if (socket.data.flowJobId) aiVideoJobProgress.delete(socket.data.flowJobId);
+          const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+          if (flowJobIds) {
+            for (const jobId of flowJobIds) aiVideoJobProgress.delete(jobId);
+          }
           db.prepare('UPDATE workers SET status = ? WHERE token = ?').run('offline', token);
           this.connectedWorkers.delete(socket.id);
           console.log(`[Dispatcher] Worker disconnected: ${token}`);
@@ -201,19 +222,25 @@ export class DispatcherService {
       return false;
   }
 
-  private dispatchAiVideoToWorker(workerId: string, task: { id: string; user_id: number }, data: any) {
-      const worker = db.prepare("SELECT token FROM workers WHERE id = ? AND status = 'idle'").get(workerId) as { token: string } | undefined;
+  private dispatchAiVideoToWorker(workerId: string, task: { id: string; user_id: number }, data: any, maxFlowConcurrency: number) {
+      const worker = db.prepare("SELECT token, status FROM workers WHERE id = ? AND status != 'offline'").get(workerId) as { token: string; status: string } | undefined;
       if (!worker) return;
       const socketId = [...this.connectedWorkers].find(([, token]) => token === worker.token)?.[0];
       const socket = socketId && this.io?.sockets.sockets.get(socketId);
-      if (!socket || !socket.data.flowVideo || socket.data.flowJobId) return;
+      if (!socket || !socket.data.flowVideo) return;
+
+      const flowJobIds: Set<string> = socket.data.flowJobIds instanceof Set
+        ? socket.data.flowJobIds
+        : (socket.data.flowJobIds = new Set<string>());
+      if (flowJobIds.has(task.id) || flowJobIds.size >= maxFlowConcurrency) return;
 
       db.transaction(() => {
         db.prepare("UPDATE tasks SET status = 'running', worker_id = ?, error = NULL WHERE id = ?").run(workerId, task.id);
         db.prepare("UPDATE workers SET status = 'running' WHERE id = ?").run(workerId);
       })();
-      socket.data.flowJobId = task.id;
-      socket.emit('run_ai_video_task', { id: task.id, userId: task.user_id, data });
+      flowJobIds.add(task.id);
+      console.log(`[Dispatcher] -> Dispatched AI VIDEO ${task.id} to worker ${workerId} (并发槽位 ${flowJobIds.size}/${maxFlowConcurrency})`);
+      socket.emit('run_ai_video_task', { id: task.id, userId: task.user_id, data, concurrency: maxFlowConcurrency });
   }
 
   private isDispatching = false;
@@ -288,7 +315,8 @@ export class DispatcherService {
                      ? taskData.targetWorkerId
                      : (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : null);
                  if (targetWorkerId) {
-                     this.dispatchAiVideoToWorker(targetWorkerId, task, taskData);
+                     const flowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
+                     this.dispatchAiVideoToWorker(targetWorkerId, task, taskData, flowConcurrency);
                      continue;
                  }
                  if (executionTarget === 'local' || user?.role !== 'admin') continue;

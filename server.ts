@@ -1608,6 +1608,11 @@ async function startServer() {
     const jobId = `task_aivideo_${user.id}_${Date.now()}`;
     const filename = `${jobId}.json`;
 
+    const rawConcurrency = Number(req.body.flowConcurrency);
+    const flowConcurrency = Number.isFinite(rawConcurrency)
+      ? Math.max(1, Math.min(3, Math.floor(rawConcurrency)))
+      : 2;
+
     const userAiVideoTaskDir = path.join(getUserStoragePath(req, aiVideoTaskDir));
     if (!fs.existsSync(userAiVideoTaskDir)) fs.mkdirSync(userAiVideoTaskDir, { recursive: true });
     const taskData = {
@@ -1615,7 +1620,8 @@ async function startServer() {
       userId: user.id,
       id: jobId,
       executionTarget: effectiveTarget,
-      targetWorkerId: resolvedWorkerId
+      targetWorkerId: resolvedWorkerId,
+      flowConcurrency
     };
 
     db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)').run(

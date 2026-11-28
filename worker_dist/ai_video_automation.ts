@@ -25,10 +25,19 @@ const debugDir = path.join(__dirname, 'debug_screenshots');
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
+export const DEFAULT_FLOW_CONCURRENCY = 2;
+export const MAX_FLOW_CONCURRENCY = 3;
+
+export function normalizeFlowConcurrency(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return DEFAULT_FLOW_CONCURRENCY;
+  return Math.max(1, Math.min(MAX_FLOW_CONCURRENCY, Math.floor(parsed)));
+}
+
 export const aiVideoJobProgress = new Map<string, { completed: number; total: number; status: string; message?: string }>();
 export const cancelledAiVideoJobs = new Set<string>();
 
-let isAiVideoWatcherRunning = false;
+const runningServerAiVideoJobs = new Set<string>();
 let lastHeartbeat = Date.now();
 
 function randomInt(min: number, max: number): number {
@@ -998,12 +1007,646 @@ async function pasteFlowReferenceImages(
 /**
  * 批量执行 Flow AI 视频生成任务
  */
+class AsyncMutex {
+  private queue: Array<() => void> = [];
+  private locked = false;
+
+  async runExclusive<T>(fn: () => Promise<T>, checkCancel?: () => void): Promise<T> {
+    checkCancel?.();
+    if (this.locked) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const wake = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearInterval(timer);
+          resolve();
+        };
+        const timer = checkCancel
+          ? setInterval(() => {
+              try {
+                checkCancel();
+              } catch (err) {
+                if (!settled) {
+                  settled = true;
+                  clearInterval(timer);
+                  const idx = this.queue.indexOf(wake);
+                  if (idx >= 0) this.queue.splice(idx, 1);
+                  reject(err);
+                }
+              }
+            }, 300)
+          : null;
+        this.queue.push(wake);
+      });
+    } else {
+      this.locked = true;
+    }
+
+    try {
+      checkCancel?.();
+      return await fn();
+    } finally {
+      const next = this.queue.shift();
+      if (next) next();
+      else this.locked = false;
+    }
+  }
+}
+
+class DynamicSemaphore {
+  private active = 0;
+  private waiters: Array<{ getLimit: () => number; wake: () => void }> = [];
+
+  get activeCount() {
+    return this.active;
+  }
+
+  async acquire(getLimit: () => number, checkCancel?: () => void): Promise<() => void> {
+    checkCancel?.();
+    if (this.active >= getLimit()) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const wake = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearInterval(timer);
+          resolve();
+        };
+        const timer = checkCancel
+          ? setInterval(() => {
+              try {
+                checkCancel();
+              } catch (err) {
+                if (!settled) {
+                  settled = true;
+                  clearInterval(timer);
+                  const idx = this.waiters.findIndex(w => w.wake === wake);
+                  if (idx >= 0) this.waiters.splice(idx, 1);
+                  reject(err);
+                }
+              }
+            }, 300)
+          : null;
+        this.waiters.push({ getLimit, wake });
+      });
+    } else {
+      this.active++;
+    }
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.active = Math.max(0, this.active - 1);
+      this.pump();
+    };
+
+    try {
+      checkCancel?.();
+      return release;
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
+
+  private pump() {
+    for (let i = 0; i < this.waiters.length; ) {
+      if (this.active < this.waiters[i].getLimit()) {
+        const [waiter] = this.waiters.splice(i, 1);
+        this.active++;
+        waiter.wake();
+      } else {
+        i++;
+      }
+    }
+  }
+}
+
+interface FlowMultiCardRegistryHandle {
+  ping: () => Promise<boolean>;
+  beginSubmission: (slotId: string) => Promise<{ beforeCount: number }>;
+  claimNewCard: (slotId: string, apiTokens?: string[]) => Promise<{ claimed: boolean; immediateFailure?: string | null; toastError?: string | null }>;
+  cancelSubmission: (slotId: string) => Promise<void>;
+  attachApiTokens: (slotId: string, tokens: string[]) => Promise<void>;
+  inspectSlot: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; failure?: string }>;
+  locateSlot: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; tileRect?: RectBox; failure?: string }>;
+  openSlotMenu: (slotId: string) => Promise<boolean>;
+  releaseSlot: (slotId: string) => Promise<void>;
+  dispose: () => Promise<void>;
+}
+
+/**
+ * 同项目多任务卡片追踪注册表（挂在 CDP 远程对象上，不污染页面全局变量）
+ * 每次点击生成前锁定快照，点击后立刻将新冒出的占位卡片与 slotId 一对一绑定，
+ * 并通过 MutationObserver + mediaKey + API Token 在 DOM 替换/虚拟滚动/失败消失时维持精准归属。
+ */
+async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardRegistryHandle> {
+  const handle = await Runtime.evaluate({
+    expression: `(() => {
+      const gridEntries = 'flow-grid-tile-container';
+      const cardSelector = () => (document.querySelector(gridEntries) || !document.querySelector('flow-tile-container'))
+        ? gridEntries : 'flow-tile-container';
+      const cards = () => Array.from(document.querySelectorAll(cardSelector()));
+      const videoTile = card => card.querySelector('flow-video-tile');
+      const mediaKeys = card => Array.from(card.querySelectorAll('video[src], video source[src], img.thumbnail[src], flow-image-tile img[src]'))
+        .flatMap(item => {
+          try {
+            const src = item.getAttribute('src');
+            if (!src) return [];
+            const url = new URL(src, location.href);
+            if (url.protocol !== 'https:' && url.protocol !== 'http:') return [];
+            const p = url.hostname === 'flow.google.com' && url.pathname.startsWith('/api/')
+              ? url.pathname.split('=')[0] : url.pathname;
+            return [url.origin + p];
+          } catch { return []; }
+        });
+      const menuOf = card => videoTile(card)?.querySelector('flow-video-hotbar button.mat-mdc-menu-trigger');
+      const failureOf = card => {
+        const errorTile = card.querySelector('flow-error-tile');
+        const title = errorTile?.querySelector('.error-title');
+        if (!title || title.checkVisibility?.({ visibilityProperty: true }) === false) return undefined;
+        const detail = errorTile.querySelector('.error-message-text') || errorTile.querySelector('.error-subtitle');
+        return (detail?.textContent || title.textContent || '失败').replace(/\\s+/g, ' ').trim() || '失败';
+      };
+      const isGenerating = card => !!card.querySelector(
+        'flow-generating-tile, flow-pending-tile, flow-generation-placeholder, flow-video-placeholder, .generation-progress, [aria-busy="true"], [role="progressbar"][aria-valuenow]'
+      ) || /^(?:正在生成|生成中|排队中|generating(?: video)?|rendering(?: video)?|queued)[\\s.…0-9%]*$/i.test(card.getAttribute('aria-label') || '');
+      const isEmptyVideoPlaceholder = card => !card.querySelector('flow-image-tile, [src]') &&
+        (videoTile(card) && !menuOf(card) || card.firstElementChild?.matches('flow-tile-container') && !videoTile(card));
+      const ready = card => {
+        const tile = videoTile(card);
+        if (!tile || !menuOf(card) || isGenerating(card)) return false;
+        return Array.from(tile.querySelectorAll('video, img.thumbnail')).some(media => (
+          media.matches('video') ? media.readyState >= 2 && media.videoWidth > 0 :
+          media.complete && media.naturalWidth > 0
+        )) && mediaKeys(tile).length > 0;
+      };
+      const isPureImageCard = card => !!card.querySelector('flow-image-tile') && !videoTile(card);
+      const readErrorToast = () => {
+        const nodes = Array.from(document.querySelectorAll('mat-snack-bar-container, .mdc-snackbar__label, [role="alert"], .mat-mdc-snack-bar-label'));
+        for (const el of nodes) {
+          if (el.checkVisibility?.({ visibilityProperty: true }) === false) continue;
+          const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (txt && /(?:error|failed|limit|quota|unable|policy|blocked|too many|try again|失败|错误|上限|限制|稍后|无法|违规|排队已满)/i.test(txt)) {
+            return txt.slice(0, 200);
+          }
+        }
+        return null;
+      };
+
+      const baselineCards = new Set();
+      const knownMedia = new Set();
+      const ownedCards = new Set();
+      const slots = new Map();
+      const pendingSnapshots = new Map();
+
+      for (const c of cards()) {
+        baselineCards.add(c);
+        for (const key of mediaKeys(c)) knownMedia.add(key);
+      }
+
+      const findCardInNode = node => {
+        if (!node || node.nodeType !== 1) return null;
+        const sel = cardSelector();
+        if (node.matches?.(sel)) return node;
+        return node.querySelector?.(sel) || null;
+      };
+
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          if (record.type !== 'childList') continue;
+          const removedCards = Array.from(record.removedNodes).map(findCardInNode).filter(Boolean);
+          const addedCards = Array.from(record.addedNodes).map(findCardInNode).filter(Boolean);
+          if (removedCards.length === 1 && addedCards.length === 1) {
+            const removed = removedCards[0];
+            const inserted = addedCards[0];
+            if (!baselineCards.has(inserted) && !ownedCards.has(inserted)) {
+              for (const slot of slots.values()) {
+                if (slot.card === removed) {
+                  ownedCards.delete(removed);
+                  slot.card = inserted;
+                  slot.detachedAt = 0;
+                  inserted.dataset.callgmSlot = slot.id;
+                  ownedCards.add(inserted);
+                  for (const key of mediaKeys(inserted)) slot.mediaKeys.add(key);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        for (const slot of slots.values()) {
+          if (slot.card && slot.card.isConnected) {
+            for (const key of mediaKeys(slot.card)) slot.mediaKeys.add(key);
+          }
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'aria-busy', 'src'] });
+
+      const tryRebindSlot = slot => {
+        if (slot.card && slot.card.isConnected) return true;
+        const byAttr = Array.from(document.querySelectorAll('[data-callgm-slot]')).find(
+          el => el.getAttribute('data-callgm-slot') === slot.id && !baselineCards.has(el)
+        );
+        if (byAttr && (!ownedCards.has(byAttr) || slot.card === byAttr)) {
+          if (slot.card) ownedCards.delete(slot.card);
+          slot.card = byAttr;
+          slot.detachedAt = 0;
+          ownedCards.add(byAttr);
+          return true;
+        }
+        const entries = cards();
+        const unownedNew = entries.filter(c => !ownedCards.has(c) && !baselineCards.has(c) && !isPureImageCard(c));
+        for (const candidate of unownedNew) {
+          const keys = mediaKeys(candidate);
+          if (keys.some(k => slot.mediaKeys.has(k))) {
+            if (slot.card) ownedCards.delete(slot.card);
+            slot.card = candidate;
+            slot.detachedAt = 0;
+            candidate.dataset.callgmSlot = slot.id;
+            ownedCards.add(candidate);
+            for (const k of keys) slot.mediaKeys.add(k);
+            return true;
+          }
+          if (slot.apiTokens.size > 0) {
+            const hay = keys.join(' ') + ' ' + (candidate.innerHTML || '').slice(0, 6000);
+            for (const tok of slot.apiTokens) {
+              if (tok && hay.includes(tok)) {
+                if (slot.card) ownedCards.delete(slot.card);
+                slot.card = candidate;
+                slot.detachedAt = 0;
+                candidate.dataset.callgmSlot = slot.id;
+                ownedCards.add(candidate);
+                for (const k of keys) slot.mediaKeys.add(k);
+                return true;
+              }
+            }
+          }
+        }
+        const detachedSlots = Array.from(slots.values()).filter(s => !s.card || !s.card.isConnected);
+        if (detachedSlots.length === 1 && detachedSlots[0] === slot && unownedNew.length === 1) {
+          const candidate = unownedNew[0];
+          if (slot.card) ownedCards.delete(slot.card);
+          slot.card = candidate;
+          slot.detachedAt = 0;
+          candidate.dataset.callgmSlot = slot.id;
+          ownedCards.add(candidate);
+          for (const k of mediaKeys(candidate)) slot.mediaKeys.add(k);
+          return true;
+        }
+        return false;
+      };
+
+      const inspectInternal = slotId => {
+        const slot = slots.get(slotId);
+        if (!slot) return { status: 'failed', failure: '未找到该任务的 Flow 卡片绑定记录' };
+        if (!tryRebindSlot(slot)) {
+          if (!slot.detachedAt) slot.detachedAt = Date.now();
+          if (Date.now() - slot.detachedAt > 25000) {
+            return { status: 'failed', failure: 'Flow 生成卡片已从页面消失（可能被审核拦截或限流）' };
+          }
+          return { status: 'waiting' };
+        }
+        for (const key of mediaKeys(slot.card)) slot.mediaKeys.add(key);
+        const failure = failureOf(slot.card);
+        if (failure) return { status: 'failed', failure };
+        if (ready(slot.card)) return { status: 'ready', card: slot.card };
+        return { status: 'waiting' };
+      };
+
+      return {
+        ping() { return true; },
+        beginSubmission(slotId) {
+          const current = cards();
+          for (const c of current) {
+            if (!ownedCards.has(c)) {
+              baselineCards.add(c);
+              for (const k of mediaKeys(c)) knownMedia.add(k);
+            }
+          }
+          pendingSnapshots.set(slotId, new Set(current));
+          return { beforeCount: current.length };
+        },
+        claimNewCard(slotId, apiTokens) {
+          const snapshot = pendingSnapshots.get(slotId) || new Set();
+          const current = cards();
+          const unclaimed = current.filter(c => {
+            if (ownedCards.has(c) || baselineCards.has(c) || snapshot.has(c)) return false;
+            if (isPureImageCard(c)) return false;
+            const keys = mediaKeys(c);
+            if (keys.length > 0 && keys.every(k => knownMedia.has(k))) return false;
+            return isGenerating(c) || isEmptyVideoPlaceholder(c) || !!failureOf(c) || !!videoTile(c);
+          });
+          if (unclaimed.length >= 1) {
+            const card = unclaimed[0];
+            const slot = {
+              id: slotId,
+              card,
+              mediaKeys: new Set(mediaKeys(card)),
+              apiTokens: new Set(Array.isArray(apiTokens) ? apiTokens : []),
+              detachedAt: 0
+            };
+            card.dataset.callgmSlot = slotId;
+            ownedCards.add(card);
+            slots.set(slotId, slot);
+            pendingSnapshots.delete(slotId);
+            return { claimed: true, immediateFailure: failureOf(card) || null, toastError: null };
+          }
+          return { claimed: false, immediateFailure: null, toastError: readErrorToast() };
+        },
+        cancelSubmission(slotId) {
+          pendingSnapshots.delete(slotId);
+        },
+        attachApiTokens(slotId, tokens) {
+          const slot = slots.get(slotId);
+          if (!slot || !Array.isArray(tokens)) return;
+          for (const t of tokens) if (t) slot.apiTokens.add(t);
+        },
+        inspectSlot(slotId) {
+          const res = inspectInternal(slotId);
+          return { status: res.status, failure: res.failure };
+        },
+        locateSlot(slotId) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !res.card) {
+            return { status: res.status, failure: res.failure };
+          }
+          res.card.scrollIntoView({ block: 'center' });
+          const tile = videoTile(res.card);
+          const box = tile?.getBoundingClientRect();
+          if (!box || box.width <= 0 || box.height <= 0) return { status: 'waiting' };
+          return {
+            status: 'ready',
+            tileRect: { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height }
+          };
+        },
+        openSlotMenu(slotId) {
+          const slot = slots.get(slotId);
+          if (!slot || !tryRebindSlot(slot)) return false;
+          const button = menuOf(slot.card);
+          if (!button) return false;
+          const box = button.getBoundingClientRect();
+          if (button.disabled || button.getAttribute('aria-disabled') === 'true' || box.width <= 0 || box.height <= 0 ||
+              button.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return false;
+          button.click();
+          return true;
+        },
+        releaseSlot(slotId) {
+          pendingSnapshots.delete(slotId);
+          const slot = slots.get(slotId);
+          if (!slot) return;
+          slots.delete(slotId);
+          if (slot.card) {
+            ownedCards.delete(slot.card);
+            baselineCards.add(slot.card);
+            for (const k of mediaKeys(slot.card)) knownMedia.add(k);
+            try { delete slot.card.dataset.callgmSlot; } catch {}
+          }
+          for (const k of slot.mediaKeys) knownMedia.add(k);
+        },
+        dispose() {
+          observer.disconnect();
+          for (const slot of slots.values()) {
+            try { if (slot.card) delete slot.card.dataset.callgmSlot; } catch {}
+          }
+          slots.clear();
+          ownedCards.clear();
+          pendingSnapshots.clear();
+        }
+      };
+    })()`,
+    returnByValue: false
+  });
+
+  const objectId = handle.result?.objectId;
+  if (!objectId || handle.exceptionDetails) {
+    throw new Error('无法初始化 Flow 多任务卡片追踪注册表');
+  }
+
+  async function call(method: string, args: unknown[] = [], userGesture = false) {
+    const response = await Runtime.callFunctionOn({
+      objectId,
+      functionDeclaration: `function(...a) { return this.${method}(...a); }`,
+      arguments: args.map(value => ({ value })),
+      returnByValue: true,
+      userGesture
+    });
+    if (response.exceptionDetails) {
+      throw new Error(`Flow 卡片注册表调用失败 (${method})`);
+    }
+    return response.result?.value;
+  }
+
+  return {
+    ping: async () => {
+      try {
+        return (await call('ping')) === true;
+      } catch {
+        return false;
+      }
+    },
+    beginSubmission: (slotId: string) => call('beginSubmission', [slotId]),
+    claimNewCard: (slotId: string, apiTokens?: string[]) => call('claimNewCard', [slotId, apiTokens || []]),
+    cancelSubmission: async (slotId: string) => { await call('cancelSubmission', [slotId]).catch(() => {}); },
+    attachApiTokens: async (slotId: string, tokens: string[]) => { await call('attachApiTokens', [slotId, tokens]).catch(() => {}); },
+    inspectSlot: (slotId: string) => call('inspectSlot', [slotId]),
+    locateSlot: (slotId: string) => call('locateSlot', [slotId]),
+    openSlotMenu: (slotId: string) => call('openSlotMenu', [slotId], true),
+    releaseSlot: async (slotId: string) => { await call('releaseSlot', [slotId]).catch(() => {}); },
+    dispose: async () => {
+      await call('dispose').catch(() => {});
+      await Runtime.releaseObject({ objectId }).catch(() => {});
+    }
+  };
+}
+
+class FlowSessionCoordinator {
+  readonly port: number;
+  readonly slotSemaphore = new DynamicSemaphore();
+  readonly uiInteractionLock = new AsyncMutex();
+  readonly downloadDirLock = new AsyncMutex();
+  private readonly sessionLock = new AsyncMutex();
+  private refCount = 0;
+  private client: any = null;
+  private registry: FlowMultiCardRegistryHandle | null = null;
+  private activeSlotIds = new Set<string>();
+  private currentCaptureSlotId: string | null = null;
+  private captureRequestToSlot = new Map<string, string>();
+  private capturedTokens = new Map<string, Set<string>>();
+
+  constructor(port: number) {
+    this.port = port;
+  }
+
+  get activeSlotsCount() {
+    return this.activeSlotIds.size;
+  }
+
+  registerActiveSlot(slotId: string) {
+    this.activeSlotIds.add(slotId);
+  }
+
+  unregisterActiveSlot(slotId: string) {
+    this.activeSlotIds.delete(slotId);
+    this.capturedTokens.delete(slotId);
+  }
+
+  startApiCapture(slotId: string) {
+    this.currentCaptureSlotId = slotId;
+    if (!this.capturedTokens.has(slotId)) this.capturedTokens.set(slotId, new Set());
+  }
+
+  stopApiCapture(slotId: string) {
+    if (this.currentCaptureSlotId === slotId) this.currentCaptureSlotId = null;
+  }
+
+  getCapturedTokens(slotId: string): string[] {
+    return Array.from(this.capturedTokens.get(slotId) || []);
+  }
+
+  async acquireSession(worker?: WorkerFlowOptions): Promise<any> {
+    return this.sessionLock.runExclusive(async () => {
+      if (this.client) {
+        try {
+          await this.client.Runtime.evaluate({ expression: '1', returnByValue: true });
+        } catch {
+          try { await this.registry?.dispose(); } catch {}
+          try { await this.client.close(); } catch {}
+          this.client = null;
+          this.registry = null;
+        }
+      }
+
+      if (!this.client) {
+        const launched = await ensureBrowserLaunched({ flow: Boolean(worker) });
+        if (!launched) {
+          throw new Error('无法启动受控 Chrome 浏览器');
+        }
+
+        const targets = await CDP.List({ port: this.port });
+        let flowTarget = targets.find((target: any) => target.type === 'page' && isFlowPage(target.url));
+        if (!flowTarget) {
+          flowTarget = await CDP.New({ url: FLOW_HOME_URL, port: this.port });
+          await new Promise(r => setTimeout(r, randomInt(3500, 5500)));
+        }
+
+        const client = await CDP({ target: flowTarget.id, port: this.port });
+        await client.Network.enable();
+        await client.Page.enable();
+        await client.Runtime.enable();
+        await client.DOM.enable();
+
+        // 监听点击生成期间的 Flow 接口返回，提取唯一 UUID/任务标识作为辅助卡片绑定指纹
+        client.Network.responseReceived((params: any) => {
+          const slotId = this.currentCaptureSlotId;
+          if (!slotId) return;
+          const url: string = params?.response?.url || '';
+          const mime: string = (params?.response?.mimeType || '').toLowerCase();
+          if (
+            params?.response?.status >= 200 &&
+            params?.response?.status < 300 &&
+            (mime.includes('json') || mime.includes('text')) &&
+            /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
+            /(?:generate|video|batch|media|workflow|project|operations)/i.test(url)
+          ) {
+            this.captureRequestToSlot.set(params.requestId, slotId);
+          }
+        });
+
+        client.Network.loadingFinished(async (params: any) => {
+          const slotId = this.captureRequestToSlot.get(params?.requestId);
+          if (!slotId) return;
+          this.captureRequestToSlot.delete(params.requestId);
+          try {
+            const bodyRes = await client.Network.getResponseBody({ requestId: params.requestId });
+            const text: string = bodyRes?.body || '';
+            if (!text) return;
+            const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [];
+            if (matches.length > 0) {
+              let bucket = this.capturedTokens.get(slotId);
+              if (!bucket) {
+                bucket = new Set();
+                this.capturedTokens.set(slotId, bucket);
+              }
+              const uniqueNew: string[] = [];
+              for (const tok of matches.slice(0, 12)) {
+                if (!bucket.has(tok)) {
+                  bucket.add(tok);
+                  uniqueNew.push(tok);
+                }
+              }
+              if (uniqueNew.length > 0 && this.registry) {
+                await this.registry.attachApiTokens(slotId, uniqueNew).catch(() => {});
+              }
+            }
+          } catch {}
+        });
+
+        this.client = client;
+        this.registry = null;
+      }
+
+      this.refCount++;
+      return this.client;
+    });
+  }
+
+  async ensureRegistry(): Promise<FlowMultiCardRegistryHandle> {
+    if (this.registry && (await this.registry.ping())) {
+      return this.registry;
+    }
+    this.registry = await createFlowMultiCardRegistry(this.client.Runtime);
+    return this.registry;
+  }
+
+  async releaseSession(): Promise<void> {
+    await this.sessionLock.runExclusive(async () => {
+      this.refCount = Math.max(0, this.refCount - 1);
+      if (this.refCount === 0) {
+        this.currentCaptureSlotId = null;
+        this.captureRequestToSlot.clear();
+        this.capturedTokens.clear();
+        if (this.registry) {
+          await this.registry.dispose().catch(() => {});
+          this.registry = null;
+        }
+        if (this.client) {
+          try {
+            await this.client.close();
+          } catch {}
+          this.client = null;
+        }
+      }
+    });
+  }
+}
+
+const flowCoordinators = new Map<number, FlowSessionCoordinator>();
+
+function getFlowCoordinator(port: number): FlowSessionCoordinator {
+  let coordinator = flowCoordinators.get(port);
+  if (!coordinator) {
+    coordinator = new FlowSessionCoordinator(port);
+    flowCoordinators.set(port, coordinator);
+  }
+  return coordinator;
+}
+
+/**
+ * 批量执行 Flow AI 视频生成任务（支持单账号同项目 2～3 并发流水线：提交串行确认出卡 -> 渲染并发等待 -> 下载串行落盘）
+ */
 export async function executeAiVideoBatch(input: any, filename: string, userId?: string | number, worker?: WorkerFlowOptions) {
   const jobId = filename.replace('.json', '');
   const tasks = Array.isArray(input) ? input : (input?.tasks || []);
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return input;
   }
+
+  const requestedConcurrency = normalizeFlowConcurrency(
+    input?.flowConcurrency ?? input?.concurrency ?? input?.systemConfig?.flowVideoConcurrency
+  );
 
   if (input.systemConfig) {
     tasks.forEach((t: any) => {
@@ -1016,14 +1659,59 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     });
   }
 
-  const totalLoops = tasks.reduce((acc: number, t: any) => acc + (parseInt(t.count) || 1), 0);
+  tasks.forEach((t: any) => {
+    t.downloadedFiles = [];
+    delete t.status;
+  });
+
+  const workItems: Array<{ tIdx: number; loopIdx: number; loopCount: number; task: any }> = [];
+  for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+    const task = tasks[tIdx];
+    const loopCount = Math.max(1, parseInt(task.count) || 1);
+    for (let loopIdx = 0; loopIdx < loopCount; loopIdx++) {
+      workItems.push({ tIdx, loopIdx, loopCount, task });
+    }
+  }
+
+  const totalLoops = workItems.length;
   let completedLoops = 0;
+  let failedLoops = 0;
+  let firstErrorMessage = '';
+  const taskFailedFlags = new Array<boolean>(tasks.length).fill(false);
+  const slotProgressMap = new Map<string, { fraction: number; label: string }>();
+
+  const publishJobProgress = (fallbackMessage?: string) => {
+    let inFlightFraction = 0;
+    const labels: string[] = [];
+    for (const info of slotProgressMap.values()) {
+      inFlightFraction += info.fraction;
+      labels.push(info.label);
+    }
+    const effectiveCompleted = Math.min(totalLoops - 0.01, completedLoops + inFlightFraction);
+    const activeCount = slotProgressMap.size;
+    let message = fallbackMessage;
+    if (!message) {
+      if (activeCount > 1) {
+        message = `🎬 并发执行中 (${activeCount}/${requestedConcurrency} 槽位 · 已完成 ${completedLoops}/${totalLoops}) ${labels[0] || ''}`.trim();
+      } else if (activeCount === 1) {
+        message = labels[0];
+      } else {
+        message = `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`;
+      }
+    }
+    aiVideoJobProgress.set(jobId, {
+      completed: completedLoops >= totalLoops ? totalLoops : Math.max(0, effectiveCompleted),
+      total: totalLoops,
+      status: 'running',
+      message
+    });
+  };
 
   aiVideoJobProgress.set(jobId, {
     completed: 0,
     total: totalLoops,
     status: 'running',
-    message: '🚀 正在初始化 Google Flow 视频引擎...'
+    message: `🚀 正在初始化 Google Flow 视频引擎 (并发数: ${requestedConcurrency})...`
   });
 
   const checkCancel = () => {
@@ -1033,43 +1721,15 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
   };
 
   const port = worker ? FLOW_CHROME_PORT : 9222;
-  const launched = await ensureBrowserLaunched({ flow: Boolean(worker) });
-  if (!launched) {
-    tasks.forEach((t: any) => (t.status = 'failed'));
-    aiVideoJobProgress.set(jobId, {
-      completed: 0,
-      total: totalLoops,
-      status: 'failed',
-      message: '❌ 无法启动受控 Chrome 浏览器'
-    });
-    return input;
-  }
-
+  const coordinator = getFlowCoordinator(port);
+  let sessionAcquired = false;
   let client: any = null;
-  let videoTracker: Awaited<ReturnType<typeof trackFlowVideoGeneration>> | undefined;
 
   try {
-    // 优先复用已打开的 Flow 标签页
-    const targets = await CDP.List({ port });
-    let flowTarget = targets.find((target: any) => target.type === 'page' && isFlowPage(target.url));
-    if (!flowTarget) {
-      flowTarget = await CDP.New({ url: FLOW_HOME_URL, port });
-      await new Promise(r => setTimeout(r, randomInt(3500, 5500)));
-    }
+    client = await coordinator.acquireSession(worker);
+    sessionAcquired = true;
 
-    client = await CDP({ target: flowTarget.id, port });
-    const { Page, Runtime, Input, Network, DOM, Emulation } = client;
-
-    await Network.enable();
-    await Page.enable();
-    await Runtime.enable();
-    await DOM.enable();
-
-    try {
-      await Page.bringToFront();
-    } catch (e) {}
-
-    // 配置下载目录
+    const { Page, Runtime, Input, Emulation } = client;
     const config = await getAutomationConfig();
     const sysDir = worker?.downloadDirectory ||
       config.systemDownloadsDir ||
@@ -1077,293 +1737,458 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       path.join(os.homedir(), 'Downloads');
     if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
 
-    await client.send('Page.setDownloadBehavior', {
-      behavior: 'allow',
-      downloadPath: sysDir
-    });
+    const runWorkItem = async (item: { tIdx: number; loopIdx: number; loopCount: number; task: any }) => {
+      const { tIdx, loopIdx, loopCount, task } = item;
+      const slotId = `${jobId}_t${tIdx + 1}_l${loopIdx + 1}_${randomUUID().slice(0, 6)}`;
+      const stepPrefix = `[AI-VIDEO-${jobId}][Task-${tIdx + 1}][Loop-${loopIdx + 1}/${loopCount}]`;
 
-    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
-      const task = tasks[tIdx];
-      checkCancel();
-      task.downloadedFiles = [];
-      delete task.status;
-
-      const loopCount = Math.max(1, parseInt(task.count) || 1);
       const aspectRatio: '16:9' | '9:16' = task.aspectRatio === '9:16' ? '9:16' : '16:9';
       const resolution: '360p' | '720p' = task.resolution === '360p' ? '360p' : '720p';
       const downloadResolution = getFlowDownloadResolution(task.downloadResolution);
       task.downloadResolution = downloadResolution;
       const duration = Math.max(3, Math.min(15, parseInt(task.duration) || 5));
 
-      for (let i = 0; i < loopCount; i++) {
-        checkCancel();
-        const stepPrefix = `[AI-VIDEO-${jobId}][Task-${tIdx + 1}][Loop-${i + 1}/${loopCount}]`;
-        console.log(`\n${stepPrefix} 🎬 开始生成 AI 视频: "${task.prompt}" (${aspectRatio}, ${resolution}, ${duration}s)`);
+      let releaseSlotSemaphore: (() => void) | null = null;
+      let registry: FlowMultiCardRegistryHandle | null = null;
+      let claimedInRegistry = false;
 
-        aiVideoJobProgress.set(jobId, {
-          completed: completedLoops + 0.05,
-          total: totalLoops,
-          status: 'running',
-          message: `🌐 正在进入 Flow Archive 项目 [${completedLoops + 1}/${totalLoops}]...`
-        });
+      try {
+        releaseSlotSemaphore = await coordinator.slotSemaphore.acquire(() => requestedConcurrency, checkCancel);
+        coordinator.registerActiveSlot(slotId);
+        slotProgressMap.set(slotId, { fraction: 0.03, label: `排队进入提交区...` });
+        publishJobProgress();
 
-        // 1. 确保进入 Archive 项目工作区
-        if (worker) await checkFlowVerification(Runtime);
-        await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
+        // ===== 阶段 1：串行提交（加 uiInteractionLock，确认新占位卡片出现并绑定后立即释放锁） =====
+        let immediateFailure: string | null = null;
+        await coordinator.uiInteractionLock.runExclusive(async () => {
+          checkCancel();
+          console.log(`\n${stepPrefix} 🎬 开始提交 AI 视频 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}): "${task.prompt}" (${aspectRatio}, ${resolution}, ${duration}s)`);
 
-        // 2. 配置视频比例、分辨率、时长等参数
-        aiVideoJobProgress.set(jobId, {
-          completed: completedLoops + 0.12,
-          total: totalLoops,
-          status: 'running',
-          message: `⚙️ 正在配置视频参数 (${aspectRatio} · ${resolution} · ${duration}秒)...`
-        });
-        await configureFlowVideoSettings(Runtime, Input, { aspectRatio, resolution, duration }, checkCancel);
+          try {
+            await Page.bringToFront();
+          } catch {}
 
-        // 3. 清理提示框残留内容并上传参考图
-        await clearPromptBox(Runtime, Input);
+          slotProgressMap.set(slotId, { fraction: 0.06, label: `🌐 正在进入 Flow Archive 项目...` });
+          publishJobProgress();
 
-        if (task.images && task.images.length > 0) {
-          aiVideoJobProgress.set(jobId, {
-            completed: completedLoops + 0.2,
-            total: totalLoops,
-            status: 'running',
-            message: `🖼️ 正在上传 ${task.images.length} 张参考图...`
+          if (worker) await checkFlowVerification(Runtime);
+
+          // 已有其他槽位在渲染时，避免离开当前 Archive 工作区
+          if (coordinator.activeSlotsCount > 1) {
+            const wsState = await readFlowProjects(Runtime);
+            if (wsState?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
+            if (!wsState?.workspaceReady) {
+              await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
+            }
+          } else {
+            await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
+          }
+
+          registry = await coordinator.ensureRegistry();
+
+          slotProgressMap.set(slotId, { fraction: 0.14, label: `⚙️ 配置参数 (${aspectRatio} · ${resolution} · ${duration}秒)...` });
+          publishJobProgress();
+          await configureFlowVideoSettings(Runtime, Input, { aspectRatio, resolution, duration }, checkCancel);
+
+          await clearPromptBox(Runtime, Input);
+
+          if (task.images && task.images.length > 0) {
+            slotProgressMap.set(slotId, { fraction: 0.22, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
+            publishJobProgress();
+            await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker);
+          }
+
+          slotProgressMap.set(slotId, { fraction: 0.30, label: `📋 粘贴提示词并提交...` });
+          publishJobProgress();
+
+          const editorRectRes = await Runtime.evaluate({
+            expression: `(() => {
+              const el = document.querySelector('.ProseMirror[role="textbox"]');
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
+            })()`,
+            returnByValue: true
           });
-          await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker);
+
+          if (!editorRectRes.result?.value) {
+            throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
+          }
+
+          await click(Input, editorRectRes.result.value);
+          if (task.prompt) await Input.insertText({ text: task.prompt });
+          await new Promise(r => setTimeout(r, randomInt(600, 1000)));
+
+          const genBtnRes = await Runtime.evaluate({
+            expression: `(() => {
+              const btn = document.querySelector('button.generate-icon-button');
+              if (!btn) return null;
+              const isDisabled = btn.disabled || btn.classList.contains('mat-mdc-button-disabled');
+              const r = btn.getBoundingClientRect();
+              return {
+                disabled: isDisabled,
+                rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
+              };
+            })()`,
+            returnByValue: true
+          });
+
+          if (!genBtnRes.result?.value || genBtnRes.result.value.disabled) {
+            throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
+          }
+
+          // 提交前锁定快照 + 开启 API ID 捕获
+          await registry.beginSubmission(slotId);
+          coordinator.startApiCapture(slotId);
+          try {
+            await click(Input, genBtnRes.result.value.rect);
+            console.log(`${stepPrefix} 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
+
+            // 必须等待 Flow 明确生成 1 张新的占位卡片并绑定成功，才释放提交锁给下一条并发任务
+            let lastToastError: string | null = null;
+            for (let waitSpawn = 0; waitSpawn < 36; waitSpawn++) {
+              checkCancel();
+              await new Promise(r => setTimeout(r, 500));
+              const tokens = coordinator.getCapturedTokens(slotId);
+              const claim = await registry.claimNewCard(slotId, tokens);
+              if (claim.toastError) lastToastError = claim.toastError;
+              if (claim.claimed) {
+                claimedInRegistry = true;
+                immediateFailure = claim.immediateFailure || null;
+                console.log(`${stepPrefix} 📌 已锁定专属视频卡片 (${slotId})，释放提交锁供并发任务继续提交`);
+                break;
+              }
+            }
+            if (!claimedInRegistry) {
+              await registry.cancelSubmission(slotId);
+              throw new Error(
+                lastToastError
+                  ? `Flow 拒绝或未能创建生成卡片：${lastToastError}`
+                  : '点击生成后未检测到新的 Flow 任务卡片（可能触发并发上限或限流）'
+              );
+            }
+          } finally {
+            coordinator.stopApiCapture(slotId);
+          }
+
+          // 适度间隔，降低连续点击触发风控的概率
+          await new Promise(r => setTimeout(r, randomInt(1000, 1800)));
+        }, checkCancel);
+
+        if (immediateFailure) {
+          throw new Error(`Flow 生成失败：${immediateFailure}`);
         }
 
-        // 4. 聚焦提示框并直接一次性粘贴提示词
-        aiVideoJobProgress.set(jobId, {
-          completed: completedLoops + 0.3,
-          total: totalLoops,
-          status: 'running',
-          message: `📋 正在粘贴提示词...`
-        });
+        // ===== 阶段 2：无锁并发轮询各自绑定的专属视频卡片 =====
+        slotProgressMap.set(slotId, { fraction: 0.38, label: `🎬 云端渲染中...` });
+        publishJobProgress();
 
-        const editorRectRes = await Runtime.evaluate({
-          expression: `(() => {
-            const el = document.querySelector('.ProseMirror[role="textbox"]');
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
-          })()`,
-          returnByValue: true
-        });
-
-        if (!editorRectRes.result?.value) {
-          throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
-        }
-
-        await click(Input, editorRectRes.result.value);
-        if (task.prompt) await Input.insertText({ text: task.prompt });
-        await new Promise(r => setTimeout(r, randomInt(600, 1100)));
-
-        // 6. 点击「开始生成」按钮 (.generate-icon-button)
-        const genBtnRes = await Runtime.evaluate({
-          expression: `(() => {
-            const btn = document.querySelector('button.generate-icon-button');
-            if (!btn) return null;
-            const isDisabled = btn.disabled || btn.classList.contains('mat-mdc-button-disabled');
-            const r = btn.getBoundingClientRect();
-            return {
-              disabled: isDisabled,
-              rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
-            };
-          })()`,
-          returnByValue: true
-        });
-
-        if (!genBtnRes.result?.value || genBtnRes.result.value.disabled) {
-          throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
-        }
-
-        videoTracker = await trackFlowVideoGeneration(Runtime);
-        await click(Input, genBtnRes.result.value.rect);
-        console.log(`${stepPrefix} 🚀 已触发视频生成，正在等待 Flow 渲染完成...`);
-
-        aiVideoJobProgress.set(jobId, {
-          completed: completedLoops + 0.38,
-          total: totalLoops,
-          status: 'running',
-          message: `🎬 视频生成中，请稍候...`
-        });
-
-        let newVideoDownloaded = false;
         const maxPollAttempts = 120; // 120 * 4s = 最多等待 8 分钟
+        let cardReady = false;
 
         for (let attempt = 1; attempt <= maxPollAttempts; attempt++) {
           checkCancel();
           await new Promise(r => setTimeout(r, 4000));
           checkCancel();
-          if (worker) await checkFlowVerification(Runtime);
 
           const miniProgress = Math.min(0.85, 0.38 + (attempt / maxPollAttempts) * 0.47);
-          aiVideoJobProgress.set(jobId, {
-            completed: completedLoops + miniProgress,
-            total: totalLoops,
-            status: 'running',
-            message: `🎬 AI 视频渲染中 [${attempt * 4}s]...`
-          });
+          slotProgressMap.set(slotId, { fraction: miniProgress, label: `🎬 渲染中 [${attempt * 4}s]` });
+          publishJobProgress();
 
-          const detected = await videoTracker.locate();
+          const detected = await registry!.inspectSlot(slotId);
           if (detected.status === 'failed') {
             throw new Error(`Flow 生成失败：${detected.failure}`);
           }
-          if (detected.status === 'ambiguous') {
-            throw new Error(`Flow 显示 ${detected.readyCount} 条不同的新增视频，无法确认下载目标`);
+          if (detected.status === 'ready') {
+            cardReady = true;
+            console.log(`${stepPrefix} ✅ 专属卡片渲染就绪 (${slotId})，准备进入串行下载通道...`);
+            break;
           }
-          if (detected.status === 'ready' && detected.tileRect) {
-            await moveTo(Input, detected.tileRect);
-            await new Promise(r => setTimeout(r, 500));
+        }
+
+        if (!cardReady) {
+          throw new Error('等待 Flow 视频渲染超时（8 分钟内未完成）');
+        }
+
+        // ===== 阶段 3：串行下载（先锁下载目录 downloadDirLock，短时间获取 uiInteractionLock 触发下载后立刻释放 UI 锁） =====
+        const targetUserId = userId || task.userId || 1;
+        const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
+        const userThumbDir = path.join(videoThumbDir, String(targetUserId));
+
+        let movedVideos: string[] = [];
+
+        await coordinator.downloadDirLock.runExclusive(async () => {
+          checkCancel();
+          if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
+          await client.send('Page.setDownloadBehavior', {
+            behavior: 'allow',
+            downloadPath: sysDir
+          });
+
+          let clickTime = Date.now();
+          let existingDownloads = new Set<string>();
+
+          // 在 UI 锁内定位并点击下载菜单（支持因并发卡片刷新导致菜单被关闭时的自动重试）
+          await coordinator.uiInteractionLock.runExclusive(async () => {
             checkCancel();
-            if (!(await videoTracker.openMenu())) continue;
+            if (worker) await checkFlowVerification(Runtime);
 
-            console.log(`${stepPrefix} ✅ 已定位本轮生成的视频，正在打开下载菜单...`);
-            aiVideoJobProgress.set(jobId, {
-              completed: completedLoops + 0.88,
-              total: totalLoops,
-              status: 'running',
-              message: '⬇️ 正在打开本轮视频的下载菜单...'
-            });
-            await new Promise(r => setTimeout(r, 700));
+            let downloadTriggered = false;
+            for (let menuAttempt = 1; menuAttempt <= 3 && !downloadTriggered; menuAttempt++) {
+              checkCancel();
+              await closeOverlayIfPresent(Runtime, Input);
 
-            // 7.2 在弹出的菜单中定位 download (下载 / Download) 菜单项并悬停/点击展开分辨率子菜单
-            const dlMenuItemRes = await Runtime.evaluate({
-              expression: `(() => {
-                const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
-                const dlItem = items.find(el => {
-                  const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
-                  return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
-                    el.checkVisibility?.({ visibilityProperty: true }) !== false &&
-                    !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
-                });
-                if (!dlItem) return null;
-                const r = dlItem.getBoundingClientRect();
-                return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
-              })()`,
-              returnByValue: true
-            });
+              const located = await registry!.locateSlot(slotId);
+              if (located.status === 'failed') {
+                throw new Error(`Flow 生成失败：${located.failure}`);
+              }
+              if (located.status !== 'ready' || !located.tileRect) {
+                await new Promise(r => setTimeout(r, 1000));
+                continue;
+              }
 
-            if (dlMenuItemRes.result?.value) {
-              const existingDownloads = new Set(await fs.promises.readdir(sysDir));
-              await click(Input, dlMenuItemRes.result.value);
-              const clickTime = Date.now();
-              const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
-              console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
+              await moveTo(Input, located.tileRect);
+              await new Promise(r => setTimeout(r, 500));
+              checkCancel();
+              if (!(await registry!.openSlotMenu(slotId))) {
+                await new Promise(r => setTimeout(r, 700));
+                continue;
+              }
 
-              aiVideoJobProgress.set(jobId, {
-                completed: completedLoops + 0.93,
-                total: totalLoops,
-                status: 'running',
-                message: `⬇️ 正在等待 Flow 下载 ${downloadResolution}，完成后将写入视频库...`
+              slotProgressMap.set(slotId, { fraction: 0.89, label: `⬇️ 打开下载菜单...` });
+              publishJobProgress();
+              await new Promise(r => setTimeout(r, 700));
+
+              const dlMenuItemRes = await Runtime.evaluate({
+                expression: `(() => {
+                  const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+                  const dlItem = items.find(el => {
+                    const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+                    return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
+                      el.checkVisibility?.({ visibilityProperty: true }) !== false &&
+                      !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
+                  });
+                  if (!dlItem) return null;
+                  const r = dlItem.getBoundingClientRect();
+                  return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+                })()`,
+                returnByValue: true
               });
 
-              // 7.4 等待视频文件下载落盘并移入 download/videos/{userId}/
-              const targetUserId = userId || task.userId || 1;
-              const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
-              const userThumbDir = path.join(videoThumbDir, String(targetUserId));
-
-              const movedVideos = await waitForAndMoveVideoDownload(clickTime, sysDir, userVideoDir, existingDownloads, downloadResolution, checkCancel);
-              if (movedVideos.length > 0) {
-                for (const vidFile of movedVideos) {
-                  const fullVideoPath = path.join(userVideoDir, vidFile);
-                  const thumbFile = vidFile.replace(/\.[^/.]+$/, '.jpg');
-                  const fullThumbPath = path.join(userThumbDir, thumbFile);
-
-                  if (!worker) await generateVideoThumbnail(fullVideoPath, fullThumbPath);
-
-                  const relativePath = `${targetUserId}/${vidFile}`.replace(/\\/g, '/');
-                  task.downloadedFiles.push(relativePath);
-
-                  // 实时登记到 assets 表 (type = 'video')，使其立即进入本地视频库
-                  if (worker) {
-                    await worker.onVideo(relativePath);
-                  } else {
-                    try {
-                      db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
-                        targetUserId, jobId, 'video', relativePath
-                      );
-                    } catch (dbErr: any) {
-                      console.warn(`${stepPrefix} 写入 assets 表警告: ${dbErr.message}`);
-                    }
-                  }
-                }
-
-                task.status = 'completed';
-                newVideoDownloaded = true;
-                break;
+              if (dlMenuItemRes.result?.value) {
+                existingDownloads = new Set(await fs.promises.readdir(sysDir));
+                await click(Input, dlMenuItemRes.result.value);
+                clickTime = Date.now();
+                const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
+                console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
+                downloadTriggered = true;
               } else {
-                throw new Error(`等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`);
+                await closeOverlayIfPresent(Runtime, Input);
               }
-            } else {
-              await closeOverlayIfPresent(Runtime, Input);
+            }
+
+            if (!downloadTriggered) {
+              throw new Error('未能打开本轮视频的下载菜单');
+            }
+          }, checkCancel);
+
+          // UI 锁已释放，其他并发任务可以继续提交，此时仅独占下载目录监控文件落盘
+          slotProgressMap.set(slotId, { fraction: 0.94, label: `⬇️ 等待 ${downloadResolution} 下载落盘...` });
+          publishJobProgress();
+
+          movedVideos = await waitForAndMoveVideoDownload(
+            clickTime,
+            sysDir,
+            userVideoDir,
+            existingDownloads,
+            downloadResolution,
+            checkCancel
+          );
+          if (movedVideos.length === 0) {
+            throw new Error(`等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`);
+          }
+        }, checkCancel);
+
+        // ===== 阶段 4：无锁生成缩略图 & 写入视频库 / 回传服务器 =====
+        for (const vidFile of movedVideos) {
+          const fullVideoPath = path.join(userVideoDir, vidFile);
+          const thumbFile = vidFile.replace(/\.[^/.]+$/, '.jpg');
+          const fullThumbPath = path.join(userThumbDir, thumbFile);
+
+          if (!worker) await generateVideoThumbnail(fullVideoPath, fullThumbPath);
+
+          const relativePath = `${targetUserId}/${vidFile}`.replace(/\\/g, '/');
+          task.downloadedFiles.push(relativePath);
+
+          if (worker) {
+            await worker.onVideo(relativePath);
+          } else {
+            try {
+              db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
+                targetUserId, jobId, 'video', relativePath
+              );
+            } catch (dbErr: any) {
+              console.warn(`${stepPrefix} 写入 assets 表警告: ${dbErr.message}`);
             }
           }
         }
 
-        await videoTracker.dispose();
-        videoTracker = undefined;
-        if (!newVideoDownloaded) {
-          throw new Error('未能确认本轮 Flow 视频已生成并可下载');
-        }
-
         completedLoops++;
-        aiVideoJobProgress.set(jobId, {
-          completed: completedLoops,
-          total: totalLoops,
-          status: completedLoops >= totalLoops ? 'completed' : 'running',
-          message: `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`
-        });
+        slotProgressMap.delete(slotId);
+        publishJobProgress();
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        failedLoops++;
+        taskFailedFlags[tIdx] = true;
+        if (!firstErrorMessage) firstErrorMessage = msg;
+        if (msg === 'CANCELLED') {
+          console.log(`🛑 ${stepPrefix} 任务已手动取消`);
+        } else {
+          console.error(`❌ ${stepPrefix} 执行异常:`, msg);
+        }
+        slotProgressMap.delete(slotId);
+      } finally {
+        if (registry && claimedInRegistry) {
+          await registry.releaseSlot(slotId).catch(() => {});
+        }
+        coordinator.unregisterActiveSlot(slotId);
+        if (releaseSlotSemaphore) releaseSlotSemaphore();
       }
-    }
+    };
+
+    await Promise.all(workItems.map(item => runWorkItem(item)));
   } catch (err: any) {
-    const msg = err.message || String(err);
+    const msg = err?.message || String(err);
+    failedLoops = Math.max(failedLoops, 1);
+    if (!firstErrorMessage) firstErrorMessage = msg;
     if (msg === 'CANCELLED') {
       console.log(`🛑 [AI-VIDEO-${jobId}] 任务已被手动暂停或取消`);
-      aiVideoJobProgress.set(jobId, {
-        completed: completedLoops,
-        total: totalLoops,
-        status: 'failed',
-        message: '🛑 任务已手动取消'
-      });
     } else {
-      console.error(`❌ [AI-VIDEO-${jobId}] 执行异常:`, msg);
-      aiVideoJobProgress.set(jobId, {
-        completed: completedLoops,
-        total: totalLoops,
-        status: 'failed',
-        message: msg.slice(0, 480)
-      });
+      console.error(`❌ [AI-VIDEO-${jobId}] 初始化或执行异常:`, msg);
     }
-    tasks.forEach((t: any) => {
-      const requested = Math.max(1, parseInt(t.count) || 1);
-      if (t.status !== 'completed' || (t.downloadedFiles?.length || 0) < requested) t.status = 'failed';
-    });
   } finally {
-    await videoTracker?.dispose();
     cancelledAiVideoJobs.delete(jobId);
-    // 断开调试连接，保留 Flow 标签页
-    if (client) {
-      try {
-        await client.close();
-      } catch (e) {}
+    if (sessionAcquired) {
+      await coordinator.releaseSession();
     }
+  }
+
+  // 汇总每个子任务的最终状态
+  tasks.forEach((t: any, idx: number) => {
+    const requested = Math.max(1, parseInt(t.count) || 1);
+    const ok = !taskFailedFlags[idx] && (t.downloadedFiles?.length || 0) >= requested;
+    t.status = ok ? 'completed' : 'failed';
+  });
+
+  const allCompleted = failedLoops === 0 && completedLoops >= totalLoops && tasks.every((t: any) => t.status === 'completed');
+  if (allCompleted) {
+    aiVideoJobProgress.set(jobId, {
+      completed: totalLoops,
+      total: totalLoops,
+      status: 'completed',
+      message: `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`
+    });
+  } else {
+    const finalMsg =
+      firstErrorMessage === 'CANCELLED'
+        ? '🛑 任务已手动取消'
+        : (firstErrorMessage || '部分或全部 AI 视频生成失败').slice(0, 480);
+    aiVideoJobProgress.set(jobId, {
+      completed: completedLoops,
+      total: totalLoops,
+      status: 'failed',
+      message: finalMsg
+    });
   }
 
   return Array.isArray(input) ? tasks : { ...input, tasks };
 }
 
 /**
- * 启动 AI 视频任务目录监听器 (task_ai_video)
+ * 启动 AI 视频任务目录监听器 (task_ai_video)，支持同项目多任务 2～3 并发执行
  */
 export function startAiVideoAutomationWatcher() {
-  console.log('🎬 Google Flow AI 视频自动化引擎已启动，监听目录:', aiVideoTaskDir);
+  console.log('🎬 Google Flow AI 视频自动化引擎已启动（支持同项目 2～3 并发），监听目录:', aiVideoTaskDir);
+
+  const processServerTaskFile = async (filePath: string, filename: string, jobId: string, taskData: any) => {
+    try {
+      console.log(`\n🎬 [FlowAI] 开始处理 AI 视频任务文件: ${filename}`);
+
+      try {
+        db.prepare('UPDATE tasks SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('running', jobId);
+      } catch (e) {}
+
+      const updatedTaskData = await executeAiVideoBatch(taskData, jobId, taskData.userId);
+
+      if (updatedTaskData && fs.existsSync(filePath)) {
+        try {
+          fs.writeFileSync(filePath, JSON.stringify(updatedTaskData, null, 2));
+        } catch (e) {}
+      }
+
+      const resultFiles: string[] = [];
+      const finishedTasks = Array.isArray(updatedTaskData) ? updatedTaskData : (updatedTaskData?.tasks || []);
+      for (const task of finishedTasks) {
+        if (Array.isArray(task.downloadedFiles)) resultFiles.push(...task.downloadedFiles);
+      }
+      const progress = aiVideoJobProgress.get(jobId);
+      const finalStatus = progress?.status === 'failed' || !resultFiles.length || finishedTasks.some((task: any) => task.status === 'failed')
+        ? 'failed' : 'completed';
+
+      // 确保所有生成的视频都已登记在 assets 表 (type = 'video')
+      if (resultFiles.length > 0) {
+        for (const file of resultFiles) {
+          try {
+            db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
+              taskData.userId || 1,
+              jobId,
+              'video',
+              file.replace(/\\/g, '/')
+            );
+          } catch (e) {}
+        }
+      }
+
+      try {
+        const currentRow = db.prepare('SELECT status FROM tasks WHERE id = ?').get(jobId) as any;
+        const statusToSave = currentRow && currentRow.status === 'paused' ? 'paused' : finalStatus;
+
+        const percent = statusToSave === 'completed' ? 100 : progress?.total
+          ? Math.min(99, Math.round(progress.completed / progress.total * 100)) : 0;
+        db.prepare(
+          'UPDATE tasks SET status = ?, progress = ?, data = ?, result_files = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+        ).run(statusToSave, percent, JSON.stringify(updatedTaskData || taskData), JSON.stringify(resultFiles),
+          progress?.status === 'failed' ? progress.message : null, jobId);
+      } catch (e) {
+        console.error(`[FlowAI] 更新任务 ${jobId} 数据库状态失败:`, e);
+      }
+
+      if (fs.existsSync(filePath)) {
+        const fileDir = path.dirname(filePath);
+        const relativeSubDir = path.relative(aiVideoTaskDir, fileDir);
+        const targetHistoryDir = path.join(aiVideoHistoryDir, relativeSubDir);
+        if (!fs.existsSync(targetHistoryDir)) fs.mkdirSync(targetHistoryDir, { recursive: true });
+
+        const historyPath = path.join(targetHistoryDir, filename);
+        try {
+          fs.renameSync(filePath, historyPath);
+          console.log(`✅ [FlowAI] 任务文件 ${filename} 已执行完毕并归档至 ${targetHistoryDir}`);
+        } catch (e: any) {
+          console.error(`[FlowAI] 归档任务文件失败: ${e.message}`);
+        }
+      }
+
+      setTimeout(() => {
+        aiVideoJobProgress.delete(jobId);
+      }, 3000);
+    } catch (err) {
+      console.error(`❌ [FlowAI] 处理任务 ${jobId} 异常:`, err);
+    } finally {
+      runningServerAiVideoJobs.delete(jobId);
+    }
+  };
 
   setInterval(async () => {
-    if (isAiVideoWatcherRunning) return;
-    isAiVideoWatcherRunning = true;
-
     try {
       let allDirs = [aiVideoTaskDir];
       try {
@@ -1394,7 +2219,18 @@ export function startAiVideoAutomationWatcher() {
 
       for (const { path: filePath, filename } of taskFiles) {
         const jobId = filename.replace('.json', '');
-        const taskData = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        if (runningServerAiVideoJobs.has(jobId)) continue;
+
+        let taskData: any;
+        try {
+          taskData = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        } catch {
+          continue;
+        }
+
+        const maxConcurrency = normalizeFlowConcurrency(taskData?.flowConcurrency);
+        if (runningServerAiVideoJobs.size >= maxConcurrency) break;
+
         const isExplicitServerTask = taskData?.executionTarget === 'server';
         const assignment = db.prepare(`SELECT tasks.status, tasks.worker_id, users.role, users.bound_worker_id
           FROM tasks JOIN users ON users.id = tasks.user_id WHERE tasks.id = ?`).get(jobId) as
@@ -1403,80 +2239,12 @@ export function startAiVideoAutomationWatcher() {
             (assignment.worker_id && assignment.worker_id !== 'local-server-id') ||
             (!isExplicitServerTask && assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id') ||
             !['pending', 'running'].includes(assignment.status))) continue;
-        console.log(`\n🎬 [FlowAI] 开始处理 AI 视频任务文件: ${filename}`);
 
-        try {
-          db.prepare('UPDATE tasks SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('running', jobId);
-        } catch (e) {}
-
-        const updatedTaskData = await executeAiVideoBatch(taskData, jobId, taskData.userId);
-
-        if (updatedTaskData && fs.existsSync(filePath)) {
-          try {
-            fs.writeFileSync(filePath, JSON.stringify(updatedTaskData, null, 2));
-          } catch (e) {}
-        }
-
-        const resultFiles: string[] = [];
-        const finishedTasks = Array.isArray(updatedTaskData) ? updatedTaskData : (updatedTaskData?.tasks || []);
-        for (const task of finishedTasks) {
-          if (Array.isArray(task.downloadedFiles)) resultFiles.push(...task.downloadedFiles);
-        }
-        const progress = aiVideoJobProgress.get(jobId);
-        const finalStatus = progress?.status === 'failed' || !resultFiles.length || finishedTasks.some((task: any) => task.status === 'failed')
-          ? 'failed' : 'completed';
-
-        // 确保所有生成的视频都已登记在 assets 表 (type = 'video')
-        if (resultFiles.length > 0) {
-          for (const file of resultFiles) {
-            try {
-              db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
-                taskData.userId || 1,
-                jobId,
-                'video',
-                file.replace(/\\/g, '/')
-              );
-            } catch (e) {}
-          }
-        }
-
-        try {
-          const currentRow = db.prepare('SELECT status FROM tasks WHERE id = ?').get(jobId) as any;
-          const statusToSave = currentRow && currentRow.status === 'paused' ? 'paused' : finalStatus;
-
-          const percent = statusToSave === 'completed' ? 100 : progress?.total
-            ? Math.min(99, Math.round(progress.completed / progress.total * 100)) : 0;
-          db.prepare(
-            'UPDATE tasks SET status = ?, progress = ?, data = ?, result_files = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-          ).run(statusToSave, percent, JSON.stringify(updatedTaskData || taskData), JSON.stringify(resultFiles),
-            progress?.status === 'failed' ? progress.message : null, jobId);
-        } catch (e) {
-          console.error(`[FlowAI] 更新任务 ${jobId} 数据库状态失败:`, e);
-        }
-
-        if (fs.existsSync(filePath)) {
-          const fileDir = path.dirname(filePath);
-          const relativeSubDir = path.relative(aiVideoTaskDir, fileDir);
-          const targetHistoryDir = path.join(aiVideoHistoryDir, relativeSubDir);
-          if (!fs.existsSync(targetHistoryDir)) fs.mkdirSync(targetHistoryDir, { recursive: true });
-
-          const historyPath = path.join(targetHistoryDir, filename);
-          try {
-            fs.renameSync(filePath, historyPath);
-            console.log(`✅ [FlowAI] 任务文件 ${filename} 已执行完毕并归档至 ${targetHistoryDir}`);
-          } catch (e: any) {
-            console.error(`[FlowAI] 归档任务文件失败: ${e.message}`);
-          }
-        }
-
-        setTimeout(() => {
-          aiVideoJobProgress.delete(jobId);
-        }, 3000);
+        runningServerAiVideoJobs.add(jobId);
+        void processServerTaskFile(filePath, filename, jobId, taskData);
       }
     } catch (err) {
       console.error('❌ [FlowAI] 监听器异常:', err);
-    } finally {
-      isAiVideoWatcherRunning = false;
     }
   }, 3000);
 }

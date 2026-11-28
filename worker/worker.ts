@@ -6,7 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "url";
 import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched } from "../automation.js";
-import { aiVideoJobProgress, cancelledAiVideoJobs, executeAiVideoBatch, videoDownloadDir } from "../ai_video_automation.js";
+import { aiVideoJobProgress, cancelledAiVideoJobs, DEFAULT_FLOW_CONCURRENCY, executeAiVideoBatch, normalizeFlowConcurrency, videoDownloadDir } from "../ai_video_automation.js";
 
 // ========= 本地配置与设备标识 =========
 const configPath = path.join(process.cwd(), "config.json");
@@ -66,8 +66,9 @@ let currentWorkerToken =
 let socket: ReturnType<typeof io> | null = null;
 let registeredWorkerId: string | null = null;
 let registeredWorkerName: string | null = null;
-let activeFlowJobId: string | null = null;
-let flowCancelled = false;
+const activeFlowJobIds = new Set<string>();
+const cancelledFlowJobIds = new Set<string>();
+let maxFlowConcurrency = DEFAULT_FLOW_CONCURRENCY;
 let pendingConnectWaiters: Array<(connected: boolean) => void> = [];
 
 function resolvePendingWaiters(connected: boolean) {
@@ -82,7 +83,7 @@ function resolvePendingWaiters(connected: boolean) {
 
 console.log(`启动 CallGM 本地客户端 (设备ID: ${MACHINE_ID})...`);
 
-async function postFlowResult(endpoint: string, makeRequest: () => RequestInit & { duplex?: "half" }) {
+async function postFlowResult(endpoint: string, makeRequest: () => RequestInit & { duplex?: "half" }, jobId?: string) {
     for (let attempt = 1; ; attempt++) {
         const request = makeRequest();
         try {
@@ -91,7 +92,7 @@ async function postFlowResult(endpoint: string, makeRequest: () => RequestInit &
             await response.body?.cancel();
             throw new Error(`HTTP ${response.status}`);
         } catch (error) {
-            if (attempt === 3 || flowCancelled) throw error;
+            if (attempt === 3 || (jobId ? cancelledFlowJobIds.has(jobId) : false)) throw error;
             await new Promise(resolve => setTimeout(resolve, attempt * 2000));
         } finally {
             if (request.body instanceof fs.ReadStream) request.body.destroy();
@@ -171,10 +172,13 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
 
     nextSocket.on("connect", () => {
         console.log("成功连接到主服务器! 等待鉴权...");
+        const currentActiveIds = [...activeFlowJobIds];
         nextSocket.emit("register", {
             token: currentWorkerToken,
             flowVideo: true,
-            activeFlowJobId
+            flowConcurrency: maxFlowConcurrency,
+            activeFlowJobId: currentActiveIds[0] || null,
+            activeFlowJobIds: currentActiveIds
         });
     });
 
@@ -306,19 +310,22 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
 
     nextSocket.on("cancel_task", (payload: any) => {
         const jobId = payload.jobId;
-        if (jobId === activeFlowJobId) {
-            flowCancelled = true;
+        if (activeFlowJobIds.has(jobId)) {
+            cancelledFlowJobIds.add(jobId);
             cancelledAiVideoJobs.add(jobId);
+            console.log(`[FlowAI] 已加入取消队列: ${jobId}`);
             return;
         }
         cancelledJobs.add(jobId);
         console.log(`[任务] 已加入取消队列: ${jobId}`);
     });
 
-    nextSocket.on("run_ai_video_task", async ({ id: jobId, data, userId }: { id: string; data: any; userId: number }) => {
-        if (activeFlowJobId) return;
-        activeFlowJobId = jobId;
-        flowCancelled = false;
+    nextSocket.on("run_ai_video_task", async ({ id: jobId, data, userId, concurrency }: { id: string; data: any; userId: number; concurrency?: number }) => {
+        const effectiveConcurrency = normalizeFlowConcurrency(concurrency ?? data?.flowConcurrency ?? maxFlowConcurrency);
+        maxFlowConcurrency = effectiveConcurrency;
+        if (activeFlowJobIds.has(jobId) || activeFlowJobIds.size >= effectiveConcurrency) return;
+        activeFlowJobIds.add(jobId);
+        cancelledFlowJobIds.delete(jobId);
         const headers = { Authorization: `Bearer ${currentWorkerToken}` };
         const reports: { downloadedFiles: string[]; status: string }[] = [];
         let message = "";
@@ -328,11 +335,11 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             downloadDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "callgm-flow-"));
             const tasks = (Array.isArray(data) ? data : data.tasks).map((task: object) => ({ ...task, downloadedFiles: [] }));
             const uploadedFiles = new Map<string, string>();
-            const result = await executeAiVideoBatch({ tasks }, jobId, userId, {
+            const result = await executeAiVideoBatch({ tasks, flowConcurrency: effectiveConcurrency }, jobId, userId, {
                 serverUrl: currentServerUrl,
                 downloadDirectory,
                 onVideo: async (file) => {
-                    if (flowCancelled) return;
+                    if (cancelledFlowJobIds.has(jobId)) return;
                     const progress = aiVideoJobProgress.get(jobId);
                     if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: "正在将电脑上的视频回传服务器…" });
                     const filename = path.basename(file);
@@ -347,7 +354,8 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                                 body: fs.createReadStream(localPath) as unknown as BodyInit,
                                 duplex: "half",
                                 signal: AbortSignal.timeout(240_000)
-                            })
+                            }),
+                            jobId
                         );
                         if (!response.ok) throw new Error(`HTTP ${response.status}`);
                         const { file: remotePath } = (await response.json()) as { file: string };
@@ -375,19 +383,24 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             console.error(`[FlowAI] 任务 ${jobId} 失败:`, error);
         } finally {
             try {
-                const response = await postFlowResult(`/api/worker/ai-video-finish/${encodeURIComponent(jobId)}`, () => ({
-                    method: "POST",
-                    headers: { ...headers, "Content-Type": "application/json" },
-                    body: JSON.stringify({ tasks: reports, message }),
-                    signal: AbortSignal.timeout(20_000)
-                }));
-                if (!response.ok && !flowCancelled) throw new Error(`HTTP ${response.status}`);
+                const response = await postFlowResult(
+                    `/api/worker/ai-video-finish/${encodeURIComponent(jobId)}`,
+                    () => ({
+                        method: "POST",
+                        headers: { ...headers, "Content-Type": "application/json" },
+                        body: JSON.stringify({ tasks: reports, message }),
+                        signal: AbortSignal.timeout(20_000)
+                    }),
+                    jobId
+                );
+                if (!response.ok && !cancelledFlowJobIds.has(jobId)) throw new Error(`HTTP ${response.status}`);
             } catch (error) {
                 console.error(`[FlowAI] 任务 ${jobId} 回执失败:`, error);
             } finally {
                 aiVideoJobProgress.delete(jobId);
                 cancelledAiVideoJobs.delete(jobId);
-                activeFlowJobId = null;
+                cancelledFlowJobIds.delete(jobId);
+                activeFlowJobIds.delete(jobId);
                 if (nextSocket.connected) nextSocket.emit("ai_video_ready", { jobId });
                 if (downloadDirectory) {
                     await fs.promises.rm(downloadDirectory, { recursive: true, force: true }).catch(console.error);
@@ -518,9 +531,9 @@ setInterval(() => {
     for (const [jobId, progress] of jobProgress.entries()) {
         socket.emit("task_status", { jobId, progress, status: (progress as any).status || "running" });
     }
-    if (activeFlowJobId) {
-        const progress = aiVideoJobProgress.get(activeFlowJobId);
-        if (progress) socket.emit("ai_video_progress", { ...progress, jobId: activeFlowJobId });
+    for (const jobId of activeFlowJobIds) {
+        const progress = aiVideoJobProgress.get(jobId);
+        if (progress) socket.emit("ai_video_progress", { ...progress, jobId });
     }
 }, 2000);
 
