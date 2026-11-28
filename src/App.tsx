@@ -979,7 +979,9 @@ function MainApp() {
   const [activeAiVideoTaskId, setActiveAiVideoTaskId] = useState<string>('');
   const [showAddTaskMenu, setShowAddTaskMenu] = useState(false);
   const [templates, setTemplates] = useState<Template[]>([]);
+  const [aiVideoTemplates, setAiVideoTemplates] = useState<Template[]>([]);
   const [showTemplateModal, setShowTemplateModal] = useState(false);
+  const [templateModalScope, setTemplateModalScope] = useState<'image' | 'ai_video'>('image');
   const [activeTab, setActiveTab] = useState<'tasks' | 'video_tasks' | 'ai_video_tasks' | 'records' | 'video_records' | 'ai_video_records' | 'gallery' | 'video_gallery' | 'users' | 'proxy' | 'workers' | 'xhs_notes'>('tasks');
   const [xhsNotesList, setXhsNotesList] = useState<any[]>([]);
   const [xhsSearchText, setXhsSearchText] = useState('');
@@ -1831,12 +1833,22 @@ function MainApp() {
 
   useEffect(() => {
     fetch('/api/config').then(res => res.json()).then(data => setSystemConfig(data));
-    fetch('/api/templates').then(res => res.json()).then(data => setTemplates(data));
+    fetch('/api/templates').then(res => res.json()).then(data => setTemplates(Array.isArray(data) ? data : []));
+    fetch('/api/templates?type=ai_video').then(res => res.json()).then(data => setAiVideoTemplates(Array.isArray(data) ? data : []));
   }, []);
 
   const saveTemplates = async (newTemplates: Template[]) => {
     setTemplates(newTemplates);
     await fetch('/api/templates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newTemplates)
+    });
+  };
+
+  const saveAiVideoTemplates = async (newTemplates: Template[]) => {
+    setAiVideoTemplates(newTemplates);
+    await fetch('/api/templates?type=ai_video', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newTemplates)
@@ -3694,13 +3706,13 @@ function MainApp() {
       ) : (
       <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
         <div className="mb-6">
-          <label className="block mb-2 font-semibold text-gray-700">提示词模板：</label>
+          <label className="block mb-2 font-semibold text-gray-700">生图提示词模板：</label>
           <div className="flex gap-2">
             <select className="flex-grow p-3 border border-gray-200 rounded-xl bg-gray-50" onChange={(e) => updateTask({ prompt: e.target.value })}>
-              <option value="">-- 选择模板 --</option>
+              <option value="">-- 选择生图模板 --</option>
               {templates.map(t => <option key={t.id} value={t.prompt}>{t.name}</option>)}
             </select>
-            <button onClick={() => setShowTemplateModal(true)} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200"><Settings size={20}/></button>
+            <button onClick={() => { setTemplateModalScope('image'); setShowTemplateModal(true); }} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200" title="管理生图提示词模板"><Settings size={20}/></button>
           </div>
         </div>
 
@@ -3880,13 +3892,13 @@ function MainApp() {
           ) : (
             <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
               <div className="mb-6">
-                <label className="block mb-2 font-semibold text-gray-700">提示词模板：</label>
+                <label className="block mb-2 font-semibold text-gray-700">AI 视频提示词模板：</label>
                 <div className="flex gap-2">
                   <select className="flex-grow p-3 border border-gray-200 rounded-xl bg-gray-50" onChange={(e) => updateAiVideoTask({ prompt: e.target.value })}>
-                    <option value="">-- 选择模板 --</option>
-                    {templates.map(t => <option key={t.id} value={t.prompt}>{t.name}</option>)}
+                    <option value="">-- 选择 AI 视频模板 --</option>
+                    {aiVideoTemplates.map(t => <option key={t.id} value={t.prompt}>{t.name}</option>)}
                   </select>
-                  <button onClick={() => setShowTemplateModal(true)} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200"><Settings size={20}/></button>
+                  <button onClick={() => { setTemplateModalScope('ai_video'); setShowTemplateModal(true); }} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200" title="管理 AI 视频提示词模板"><Settings size={20}/></button>
                 </div>
               </div>
 
@@ -7211,69 +7223,104 @@ function MainApp() {
         </div>
       )}
 
-      {showTemplateModal && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white p-6 rounded-2xl shadow-xl w-full max-w-md">
-            <div className="flex justify-between items-center mb-4 pb-2 border-b">
-              <h2 className="text-lg font-bold text-gray-800">模板管理</h2>
-              <button type="button" onClick={() => setShowTemplateModal(false)} className="text-gray-400 hover:text-gray-600 cursor-pointer"><X size={20}/></button>
-            </div>
-            <div className="max-h-[35vh] overflow-y-auto pr-1 space-y-2 mb-4">
-              {templates.map(t => (
-                <div key={t.id} className="flex flex-col p-3 bg-gray-50 rounded-xl border border-gray-100">
-                  <div className="flex justify-between items-center mb-1">
-                    <span className="font-semibold text-sm text-gray-700">{t.name}</span>
-                    <div className="flex gap-2">
-                      <button type="button" onClick={() => {
-                        const nameEl = document.getElementById('new-t-name') as HTMLInputElement;
-                        const promptEl = document.getElementById('new-t-prompt') as HTMLTextAreaElement;
-                        if (nameEl && promptEl) {
-                          nameEl.value = t.name;
-                          promptEl.value = t.prompt;
-                        }
-                        saveTemplates(templates.filter(x => x.id !== t.id));
-                      }} className="text-blue-500 hover:bg-blue-50 p-1 rounded-lg cursor-pointer"><Edit2 size={16}/></button>
-                      <button type="button" onClick={() => saveTemplates(templates.filter(x => x.id !== t.id))} className="text-red-500 hover:bg-red-50 p-1 rounded-lg cursor-pointer"><Trash2 size={16}/></button>
-                    </div>
-                  </div>
-                  <p className="text-xs text-gray-500 line-clamp-2">{t.prompt}</p>
-                </div>
-              ))}
-            </div>
+      {showTemplateModal && (() => {
+        const isAiVideoScope = templateModalScope === 'ai_video';
+        const activeTemplateList = isAiVideoScope ? aiVideoTemplates : templates;
+        const saveActiveTemplates = isAiVideoScope ? saveAiVideoTemplates : saveTemplates;
+        return (
+          <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+            <div className="bg-white p-6 rounded-2xl shadow-xl w-full max-w-md">
+              <div className="flex justify-between items-center mb-3 pb-2 border-b">
+                <h2 className="text-lg font-bold text-gray-800">
+                  {isAiVideoScope ? 'AI 视频提示词模板管理' : '生图提示词模板管理'}
+                </h2>
+                <button type="button" onClick={() => setShowTemplateModal(false)} className="text-gray-400 hover:text-gray-600 cursor-pointer"><X size={20}/></button>
+              </div>
 
-            <div className="space-y-3 border-t pt-3">
-              <h3 className="text-xs font-bold text-gray-700">添加/修改模板</h3>
-              <input
-                id="new-t-name"
-                placeholder="模板名称 (如: 小红书穿搭风)"
-                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-blue-400"
-              />
-              <textarea
-                id="new-t-prompt"
-                placeholder="模板内容提示词"
-                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs h-20 outline-none focus:ring-2 focus:ring-blue-400 resize-none"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  const nameEl = document.getElementById('new-t-name') as HTMLInputElement;
-                  const promptEl = document.getElementById('new-t-prompt') as HTMLTextAreaElement;
-                  if (nameEl && promptEl && nameEl.value.trim() && promptEl.value.trim()) {
-                    saveTemplates([...templates, { id: Date.now().toString(), name: nameEl.value.trim(), prompt: promptEl.value.trim() }]);
-                    nameEl.value = '';
-                    promptEl.value = '';
-                  } else {
-                    alert('请完整填写名称 and 内容');
-                  }
-                }}
-                className="w-full py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-bold transition shadow-sm cursor-pointer"
-              >
-                保存模板
-              </button>
+              <div className="flex gap-2 mb-4 bg-gray-100 p-1 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setTemplateModalScope('image')}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    !isAiVideoScope ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-600 hover:text-gray-800'
+                  }`}
+                >
+                  生图模板 ({templates.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTemplateModalScope('ai_video')}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    isAiVideoScope ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-600 hover:text-gray-800'
+                  }`}
+                >
+                  AI 视频模板 ({aiVideoTemplates.length})
+                </button>
+              </div>
+
+              <div className="max-h-[35vh] overflow-y-auto pr-1 space-y-2 mb-4">
+                {activeTemplateList.length === 0 ? (
+                  <div className="text-center py-6 text-xs text-gray-400 bg-gray-50 rounded-xl border border-dashed border-gray-200">
+                    暂无{isAiVideoScope ? ' AI 视频' : '生图'}模板，请在下方添加
+                  </div>
+                ) : activeTemplateList.map(t => (
+                  <div key={t.id} className="flex flex-col p-3 bg-gray-50 rounded-xl border border-gray-100">
+                    <div className="flex justify-between items-center mb-1">
+                      <span className="font-semibold text-sm text-gray-700">{t.name}</span>
+                      <div className="flex gap-2">
+                        <button type="button" onClick={() => {
+                          const nameEl = document.getElementById('new-t-name') as HTMLInputElement;
+                          const promptEl = document.getElementById('new-t-prompt') as HTMLTextAreaElement;
+                          if (nameEl && promptEl) {
+                            nameEl.value = t.name;
+                            promptEl.value = t.prompt;
+                          }
+                          saveActiveTemplates(activeTemplateList.filter(x => x.id !== t.id));
+                        }} className="text-blue-500 hover:bg-blue-50 p-1 rounded-lg cursor-pointer"><Edit2 size={16}/></button>
+                        <button type="button" onClick={() => saveActiveTemplates(activeTemplateList.filter(x => x.id !== t.id))} className="text-red-500 hover:bg-red-50 p-1 rounded-lg cursor-pointer"><Trash2 size={16}/></button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-gray-500 line-clamp-2">{t.prompt}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-3 border-t pt-3">
+                <h3 className="text-xs font-bold text-gray-700">
+                  添加/修改{isAiVideoScope ? ' AI 视频' : '生图'}模板
+                </h3>
+                <input
+                  id="new-t-name"
+                  placeholder={isAiVideoScope ? '模板名称 (如: 灯具暖光推进镜头)' : '模板名称 (如: 小红书穿搭风)'}
+                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-blue-400"
+                />
+                <textarea
+                  id="new-t-prompt"
+                  placeholder={isAiVideoScope ? 'AI 视频提示词内容' : '生图提示词内容'}
+                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs h-20 outline-none focus:ring-2 focus:ring-blue-400 resize-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nameEl = document.getElementById('new-t-name') as HTMLInputElement;
+                    const promptEl = document.getElementById('new-t-prompt') as HTMLTextAreaElement;
+                    if (nameEl && promptEl && nameEl.value.trim() && promptEl.value.trim()) {
+                      saveActiveTemplates([...activeTemplateList, { id: Date.now().toString(), name: nameEl.value.trim(), prompt: promptEl.value.trim() }]);
+                      nameEl.value = '';
+                      promptEl.value = '';
+                    } else {
+                      alert('请完整填写名称和内容');
+                    }
+                  }}
+                  className="w-full py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-bold transition shadow-sm cursor-pointer"
+                >
+                  保存{isAiVideoScope ? ' AI 视频' : '生图'}模板
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {editingXhsNote && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-[999]">

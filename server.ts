@@ -1948,14 +1948,20 @@ async function startServer() {
 
   const dataDir = path.join(__dirname, "data");
   const templatesPath = path.join(dataDir, "templates.json");
+  const aiVideoTemplatesPath = path.join(dataDir, "ai_video_templates.json");
   const configPath = path.join(dataDir, 'config.json');
   if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 
-  // API route for templates
+  const resolveTemplatesPath = (typeParam: unknown) =>
+    String(typeParam || '').trim() === 'ai_video' ? aiVideoTemplatesPath : templatesPath;
+
+  // API route for templates (supports ?type=image | ai_video)
   app.get('/api/templates', (req, res) => {
-    if (fs.existsSync(templatesPath)) {
+    const targetPath = resolveTemplatesPath(req.query.type);
+    if (fs.existsSync(targetPath)) {
       try {
-        res.json(JSON.parse(fs.readFileSync(templatesPath, 'utf-8')));
+        const parsed = JSON.parse(fs.readFileSync(targetPath, 'utf-8'));
+        res.json(Array.isArray(parsed) ? parsed : []);
       } catch (e) {
         res.json([]);
       }
@@ -1965,7 +1971,9 @@ async function startServer() {
   });
 
   app.post('/api/templates', (req, res) => {
-    fs.writeFileSync(templatesPath, JSON.stringify(req.body, null, 2));
+    const targetPath = resolveTemplatesPath(req.query.type);
+    const list = Array.isArray(req.body) ? req.body : [];
+    fs.writeFileSync(targetPath, JSON.stringify(list, null, 2));
     res.json({ success: true });
   });
 
