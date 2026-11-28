@@ -625,6 +625,10 @@ async function startServer() {
   // Sync function to populate DB from existing files
   const syncFilesToDb = () => {
     console.log('🔄 Starting DB sync with existing files...');
+    const toSqliteTimestamp = (date: Date) => {
+        const d = Number.isFinite(date.getTime()) ? date : new Date();
+        return d.toISOString().replace('T', ' ').slice(0, 19);
+    };
     
     // Sync Tasks
     const syncTasks = (baseDir: string, type: string) => {
@@ -652,17 +656,38 @@ async function startServer() {
                 
                 let userId = data.userId;
                 if (userId === undefined) {
-                    const matches = filename.match(/task_(?:video_)?(\d+)_/);
+                    const matches = filename.match(/task_(?:video_|aivideo_)?(\d+)_/);
                     if (matches) userId = parseInt(matches[1]);
                 }
                 if (!userId) userId = 1; // Default to admin if unknown
 
                 const stat = fs.statSync(filePath);
-                const status = filePath.includes('history') ? 'completed' : 'pending';
+                const isHistory = filePath.split(path.sep).includes('history');
+                const subTasks = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
+                const resultFiles: string[] = [];
+                for (const t of subTasks) {
+                    if (Array.isArray(t?.downloadedFiles)) {
+                        for (const f of t.downloadedFiles) {
+                            if (typeof f === 'string' && f && !resultFiles.includes(f)) resultFiles.push(f);
+                        }
+                    }
+                }
+                if (typeof data?.videoPath === 'string' && data.videoPath && !resultFiles.includes(data.videoPath)) {
+                    resultFiles.push(data.videoPath);
+                }
+
+                let status = isHistory ? 'completed' : 'pending';
+                if (isHistory && subTasks.length > 0) {
+                    const hasFailedSubtask = subTasks.some((t: any) => t?.status === 'failed');
+                    if (hasFailedSubtask || (type === 'ai_video' && resultFiles.length === 0)) {
+                        status = 'failed';
+                    }
+                }
+                const progress = status === 'completed' ? 100 : 0;
                 
-                db.prepare('INSERT OR IGNORE INTO tasks (id, user_id, type, data, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-                    jobId, userId, type, JSON.stringify(data), status, 
-                    stat.birthtime.toISOString(), stat.mtime.toISOString()
+                db.prepare('INSERT OR IGNORE INTO tasks (id, user_id, type, data, status, progress, result_files, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+                    jobId, userId, type, JSON.stringify(data), status, progress, JSON.stringify(resultFiles),
+                    toSqliteTimestamp(stat.birthtime), toSqliteTimestamp(stat.mtime)
                 );
             } catch(e) {}
         }
@@ -704,7 +729,7 @@ async function startServer() {
 
                 const stat = fs.statSync(filePath);
                 db.prepare('INSERT OR IGNORE INTO assets (user_id, type, file_path, created_at) VALUES (?, ?, ?, ?)').run(
-                    userId, type, relativePath, stat.birthtime.toISOString()
+                    userId, type, relativePath, toSqliteTimestamp(stat.birthtime)
                 );
             } catch(e) {}
         }
@@ -720,6 +745,47 @@ async function startServer() {
         
         // Fix stuck running tasks on reboot
         db.prepare("UPDATE tasks SET status = 'error' WHERE status = 'running'").run();
+
+        // Normalize legacy ISO-8601 ('T'...'Z') timestamps so ORDER BY created_at DESC sorts chronologically
+        db.prepare("UPDATE tasks SET created_at = datetime(created_at) WHERE created_at LIKE '%T%'").run();
+        db.prepare("UPDATE tasks SET updated_at = datetime(updated_at) WHERE updated_at LIKE '%T%'").run();
+        db.prepare("UPDATE assets SET created_at = datetime(created_at) WHERE created_at LIKE '%T%'").run();
+
+        // Repair previously synced history tasks whose outer status was blindly marked 'completed' despite failed subtasks
+        try {
+            const completedTasks = db.prepare("SELECT id, type, data, result_files FROM tasks WHERE status = 'completed' AND type IN ('image', 'ai_video')").all() as any[];
+            for (const row of completedTasks) {
+                try {
+                    const parsed = JSON.parse(row.data || '{}');
+                    const subTasks = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tasks) ? parsed.tasks : []);
+                    if (subTasks.length === 0) continue;
+
+                    const collectedFiles: string[] = [];
+                    for (const t of subTasks) {
+                        if (Array.isArray(t?.downloadedFiles)) {
+                            for (const f of t.downloadedFiles) {
+                                if (typeof f === 'string' && f && !collectedFiles.includes(f)) collectedFiles.push(f);
+                            }
+                        }
+                    }
+                    const existingResultFiles = (() => {
+                        try {
+                            const arr = JSON.parse(row.result_files || '[]');
+                            return Array.isArray(arr) ? arr : [];
+                        } catch { return []; }
+                    })();
+
+                    const hasFailedSubtask = subTasks.some((t: any) => t?.status === 'failed');
+                    if (hasFailedSubtask) {
+                        db.prepare("UPDATE tasks SET status = 'failed' WHERE id = ?").run(row.id);
+                    } else if (existingResultFiles.length === 0 && collectedFiles.length > 0) {
+                        db.prepare("UPDATE tasks SET result_files = ?, progress = 100 WHERE id = ?").run(JSON.stringify(collectedFiles), row.id);
+                    }
+                } catch {}
+            }
+        } catch (repairErr: any) {
+            console.warn("Failed to repair synced task statuses:", repairErr.message);
+        }
 
         // Fix legacy incorrect client-render video paths in assets table
         try {
@@ -1208,7 +1274,7 @@ async function startServer() {
       params.push(user.id);
     }
 
-    query += ' ORDER BY tasks.created_at DESC LIMIT 100';
+    query += ' ORDER BY datetime(tasks.created_at) DESC LIMIT 100';
 
     try {
       const rows = db.prepare(query).all(...params) as any[];
@@ -1577,7 +1643,7 @@ async function startServer() {
       params.push(user.id);
     }
 
-    query += ' ORDER BY tasks.created_at DESC LIMIT 100';
+    query += ' ORDER BY datetime(tasks.created_at) DESC LIMIT 100';
 
     try {
       const rows = db.prepare(query).all(...params) as any[];
@@ -1643,7 +1709,7 @@ async function startServer() {
       params.push(user.id);
     }
 
-    query += ' ORDER BY tasks.created_at DESC LIMIT 100';
+    query += ' ORDER BY datetime(tasks.created_at) DESC LIMIT 100';
 
     try {
       const rows = db.prepare(query).all(...params) as any[];

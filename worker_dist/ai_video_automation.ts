@@ -1085,7 +1085,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
       const task = tasks[tIdx];
       checkCancel();
-      if (!task.downloadedFiles) task.downloadedFiles = [];
+      task.downloadedFiles = [];
+      delete task.status;
 
       const loopCount = Math.max(1, parseInt(task.count) || 1);
       const aspectRatio: '16:9' | '9:16' = task.aspectRatio === '9:16' ? '9:16' : '16:9';

@@ -205,59 +205,66 @@ const JobItem = React.memo(({
                     <Plus size={14}/> 导入此任务
                   </button>
                   
-                  {(t.downloadedFiles || (job.status === 'completed' && idx === 0 ? job.resultFiles : [])) && (t.downloadedFiles?.length || (job.status === 'completed' && idx === 0 ? job.resultFiles?.length : 0)) > 0 && (
-                    <div className="mt-4">
-                      {isAiVideo ? (
-                        <>
-                          <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Film size={14}/> 生成的视频 ({(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).length}) · 已自动存入本地视频库:</p>
-                          <div className="flex gap-3 flex-wrap">
-                            {(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).map((vid: string, i: number) => {
-                              const cleanVid = vid.replace(/^downloads\/videos\//, '');
-                              const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
-                              const videoUrl = `/downloads/videos/${cleanVid}`;
-                              return (
-                                <div key={i} className="flex flex-col gap-1.5">
-                                  <div 
-                                    onClick={() => onViewVideo ? onViewVideo(videoUrl) : window.open(videoUrl, '_blank')} 
-                                    className="w-28 h-28 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer bg-black flex items-center justify-center"
-                                  >
-                                    <img 
-                                      src={thumbUrl} 
-                                      className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition" 
-                                      loading="lazy"
-                                      onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                                    />
-                                    <div className="absolute inset-0 bg-black/25 group-hover:bg-black/10 transition flex items-center justify-center">
-                                      <PlayCircle className="text-white drop-shadow-md" size={32} />
+                  {(() => {
+                    const itemFiles: string[] =
+                      Array.isArray(t.downloadedFiles) && t.downloadedFiles.length > 0
+                        ? t.downloadedFiles
+                        : (job.status === 'completed' && idx === 0 && Array.isArray(job.resultFiles) ? job.resultFiles : []);
+                    if (itemFiles.length === 0) return null;
+                    return (
+                      <div className="mt-4">
+                        {isAiVideo ? (
+                          <>
+                            <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Film size={14}/> 生成的视频 ({itemFiles.length}) · 已自动存入本地视频库:</p>
+                            <div className="flex gap-3 flex-wrap">
+                              {itemFiles.map((vid: string, i: number) => {
+                                const cleanVid = vid.replace(/^downloads\/videos\//, '');
+                                const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
+                                const videoUrl = `/downloads/videos/${cleanVid}`;
+                                return (
+                                  <div key={i} className="flex flex-col gap-1.5">
+                                    <div 
+                                      onClick={() => onViewVideo ? onViewVideo(videoUrl) : window.open(videoUrl, '_blank')} 
+                                      className="w-28 h-28 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer bg-black flex items-center justify-center"
+                                    >
+                                      <img 
+                                        src={thumbUrl} 
+                                        className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition" 
+                                        loading="lazy"
+                                        onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                      />
+                                      <div className="absolute inset-0 bg-black/25 group-hover:bg-black/10 transition flex items-center justify-center">
+                                        <PlayCircle className="text-white drop-shadow-md" size={32} />
+                                      </div>
                                     </div>
+                                    <a
+                                      href={videoUrl}
+                                      download
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="text-[11px] font-bold text-center text-blue-600 bg-blue-50 hover:bg-blue-100 py-1 px-2 rounded-md transition flex items-center justify-center gap-1"
+                                    >
+                                      <Download size={12} /> 下载视频
+                                    </a>
                                   </div>
-                                  <a
-                                    href={videoUrl}
-                                    download
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="text-[11px] font-bold text-center text-blue-600 bg-blue-50 hover:bg-blue-100 py-1 px-2 rounded-md transition flex items-center justify-center gap-1"
-                                  >
-                                    <Download size={12} /> 下载视频
-                                  </a>
+                                );
+                              })}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Download size={14}/> 生成的图片 ({itemFiles.length}):</p>
+                            <div className="flex gap-2 flex-wrap">
+                              {itemFiles.map((img: string, i: number) => (
+                                <div key={i} onClick={() => onViewImage(`/downloads/${img}`)} className="block w-20 h-20 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer">
+                                  <img src={`/api/thumbnails/downloads/${img}?t=${galleryUpdateToken}`} className="w-full h-full object-cover" loading="lazy" />
                                 </div>
-                              );
-                            })}
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Download size={14}/> 生成的图片 ({(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).length}):</p>
-                          <div className="flex gap-2 flex-wrap">
-                            {(t.downloadedFiles || (idx === 0 ? job.resultFiles : [])).map((img: string, i: number) => (
-                              <div key={i} onClick={() => onViewImage(`/downloads/${img}`)} className="block w-20 h-20 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer">
-                                <img src={`/api/thumbnails/downloads/${img}?t=${galleryUpdateToken}`} className="w-full h-full object-cover" loading="lazy" />
-                              </div>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )}
+                              ))}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
             </div>

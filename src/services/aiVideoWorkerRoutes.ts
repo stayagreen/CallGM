@@ -111,7 +111,7 @@ export function registerAiVideoWorkerRoutes(app: Express, videoDir: string, thum
         ...original,
         downloadResolution: getFlowDownloadResolution(original.downloadResolution),
         downloadedFiles,
-        status: downloadedFiles.length && report.status === 'completed' ? 'completed' : 'failed'
+        status: downloadedFiles.length && report?.status === 'completed' ? 'completed' : 'failed'
       };
     });
     const status = files.length && tasks.length && tasks.every((item: { status: string }) => item.status === 'completed')
