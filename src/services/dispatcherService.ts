@@ -1,7 +1,7 @@
 import { Server } from "socket.io";
+import crypto from "node:crypto";
 import db from "../db/db.js";
 import path from "path";
-import os from "os";
 import fs from "fs";
 import {
   aiVideoJobProgress,
@@ -11,10 +11,64 @@ import {
   normalizeFlowConcurrency,
   triggerAiVideoWatcherScan
 } from "../../ai_video_automation.js";
+import {
+  classifyFlowError,
+  getTodayDateKey,
+  sanitizePoolGroup,
+  type FailoverLogEntry,
+  type FlowPoolErrorCategory,
+  type FlowPoolState
+} from "../lib/flowPoolErrorClassifier.js";
+
+export interface PoolNodeSnapshot {
+  id: string;
+  name: string;
+  token: string;
+  ip_address: string | null;
+  status: string;
+  worker_mode: 'pool' | 'personal';
+  pool_group: string;
+  pool_state: FlowPoolState;
+  is_disabled: number;
+  flow_concurrency: number;
+  supported_concurrency: number;
+  active_slots: number;
+  active_summary: string;
+  google_email: string | null;
+  credits: number | null;
+  low_credit_threshold: number;
+  cooling_until: string | null;
+  cooling_remaining_sec: number;
+  last_error: string;
+  success_count: number;
+  fail_count: number;
+  last_seen: string | null;
+  last_probe_at: string | null;
+  connected: boolean;
+  capabilities: string[];
+  config: Record<string, any>;
+}
+
+export interface PoolSummarySnapshot {
+  onlineNodes: number;
+  healthyNodes: number;
+  busyNodes: number;
+  alertNodes: number;
+  totalNodes: number;
+  activeSlots: number;
+  totalSlots: number;
+  freeSlots: number;
+  totalCredits: number | null;
+  todaySuccess: number;
+  todayFail: number;
+  poolGroups: string[];
+  userPoolGroup: string;
+}
 
 export class DispatcherService {
   private io: Server | null = null;
   private connectedWorkers = new Map<string, string>(); // socket.id -> worker.token
+  private pendingScreenshots = new Map<string, { resolve: (val: any) => void; timer: NodeJS.Timeout }>();
 
   private getServerUrl(socket: any): string {
     if (process.env.APP_URL && process.env.APP_URL !== "MY_APP_URL" && process.env.APP_URL.trim() !== "") {
@@ -30,6 +84,98 @@ export class DispatcherService {
     return `${protocol}://${host}`;
   }
 
+  private getSocketByToken(token: string) {
+    if (!this.io || !token) return null;
+    for (const [sid, t] of this.connectedWorkers.entries()) {
+      if (t === token) {
+        return this.io.sockets.sockets.get(sid) || null;
+      }
+    }
+    return null;
+  }
+
+  private getSocketByWorkerId(workerId: string) {
+    const row = db.prepare('SELECT token FROM workers WHERE id = ?').get(workerId) as { token: string } | undefined;
+    if (!row) return null;
+    return this.getSocketByToken(row.token);
+  }
+
+  private parseCoolingRemainingSec(coolingUntil: string | null | undefined): number {
+    if (!coolingUntil) return 0;
+    const ts = Date.parse(coolingUntil);
+    if (!Number.isFinite(ts)) return 0;
+    const diff = Math.ceil((ts - Date.now()) / 1000);
+    return diff > 0 ? diff : 0;
+  }
+
+  private computeEffectivePoolState(workerRow: any, isConnected: boolean, activeSlots: number): FlowPoolState {
+    if (!isConnected) return 'offline';
+    if (Number(workerRow.is_disabled) === 1) return 'disabled';
+
+    const coolingSec = this.parseCoolingRemainingSec(workerRow.cooling_until);
+    if (coolingSec > 0) return 'cooling';
+
+    // Auto-clear expired cooling state in DB
+    if (workerRow.pool_state === 'cooling' && coolingSec === 0) {
+      try {
+        db.prepare('UPDATE workers SET pool_state = ?, cooling_until = NULL WHERE id = ?').run('online', workerRow.id);
+        workerRow.pool_state = 'online';
+        workerRow.cooling_until = null;
+      } catch {}
+    }
+
+    if (workerRow.pool_state === 'need_auth') return 'need_auth';
+
+    const threshold = Number.isFinite(Number(workerRow.low_credit_threshold))
+      ? Math.max(0, Number(workerRow.low_credit_threshold))
+      : 20;
+    const credits = workerRow.credits !== null && workerRow.credits !== undefined && Number.isFinite(Number(workerRow.credits))
+      ? Number(workerRow.credits)
+      : null;
+
+    if ((credits !== null && credits < threshold) || workerRow.pool_state === 'low_credits') {
+      return 'low_credits';
+    }
+
+    const limit = normalizeFlowConcurrency(workerRow.flow_concurrency ?? 2);
+    if (activeSlots >= limit) return 'busy';
+
+    return 'online';
+  }
+
+  private ensureTodayStats(workerRow: any): { success: number; fail: number } {
+    const today = getTodayDateKey();
+    if (workerRow.stats_date !== today) {
+      try {
+        db.prepare('UPDATE workers SET success_count = 0, fail_count = 0, stats_date = ? WHERE id = ?').run(today, workerRow.id);
+      } catch {}
+      return { success: 0, fail: 0 };
+    }
+    return {
+      success: Number(workerRow.success_count) || 0,
+      fail: Number(workerRow.fail_count) || 0
+    };
+  }
+
+  private recordWorkerStats(workerId: string, outcome: 'success' | 'fail', lastError?: string) {
+    try {
+      const row = db.prepare('SELECT id, stats_date, success_count, fail_count FROM workers WHERE id = ?').get(workerId) as any;
+      if (!row) return;
+      const today = getTodayDateKey();
+      const baseSuccess = row.stats_date === today ? (Number(row.success_count) || 0) : 0;
+      const baseFail = row.stats_date === today ? (Number(row.fail_count) || 0) : 0;
+      if (outcome === 'success') {
+        db.prepare('UPDATE workers SET success_count = ?, fail_count = ?, stats_date = ?, last_error = NULL WHERE id = ?')
+          .run(baseSuccess + 1, baseFail, today, workerId);
+      } else {
+        db.prepare('UPDATE workers SET success_count = ?, fail_count = ?, stats_date = ?, last_error = ? WHERE id = ?')
+          .run(baseSuccess, baseFail + 1, today, (lastError || '').slice(0, 300), workerId);
+      }
+    } catch (e) {
+      console.error('[Dispatcher] Failed to record worker stats:', e);
+    }
+  }
+
   public attach(httpServer: any) {
     this.io = new Server(httpServer, {
       cors: { origin: "*" },
@@ -39,7 +185,16 @@ export class DispatcherService {
     this.io.on("connection", (socket) => {
       console.log(`[Dispatcher] New connection: ${socket.id}`);
 
-      socket.on("register", (data: { token: string; flowVideo?: boolean; activeFlowJobId?: string; activeFlowJobIds?: string[]; flowConcurrency?: number }) => {
+      socket.on("register", (data: {
+        token: string;
+        flowVideo?: boolean;
+        activeFlowJobId?: string;
+        activeFlowJobIds?: string[];
+        flowConcurrency?: number;
+        workerMode?: 'pool' | 'personal';
+        poolGroup?: string;
+        hostname?: string;
+      }) => {
         const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(data.token) as any;
         if (!workerRow) {
           socket.emit("auth_error", "Invalid token");
@@ -48,6 +203,7 @@ export class DispatcherService {
         }
 
         socket.data.flowVideo = data.flowVideo === true;
+        socket.data.workerId = workerRow.id;
         const supportsMultiFlow = Array.isArray(data.activeFlowJobIds);
         socket.data.supportedFlowConcurrency = supportsMultiFlow
           ? normalizeFlowConcurrency(data.flowConcurrency ?? MAX_FLOW_CONCURRENCY)
@@ -69,27 +225,62 @@ export class DispatcherService {
           }
         }
 
+        this.connectedWorkers.set(socket.id, data.token);
+
+        // Determine worker_mode (preserve admin override; auto_* desktop pairs default to personal)
+        const existingMode = workerRow.worker_mode === 'pool' || workerRow.worker_mode === 'personal'
+          ? workerRow.worker_mode
+          : (String(workerRow.id).startsWith('auto_') ? 'personal' : (data.workerMode === 'personal' ? 'personal' : 'pool'));
+        const existingGroup = workerRow.pool_group
+          ? sanitizePoolGroup(workerRow.pool_group)
+          : sanitizePoolGroup(data.poolGroup);
+        const effectiveConcurrency = normalizeFlowConcurrency(workerRow.flow_concurrency ?? 2);
+
+        const otherRunning = db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND type != 'ai_video'").get(workerRow.id) as { count: number } | undefined;
+        const ip = socket.handshake.address;
+        const nextPoolState = this.computeEffectivePoolState(workerRow, true, flowJobIds.size);
+
+        db.prepare(`
+          UPDATE workers
+          SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP,
+              worker_mode = ?, pool_group = ?, flow_concurrency = ?,
+              pool_state = ?, active_slots = ?
+          WHERE id = ?
+        `).run(
+          flowJobIds.size > 0 || (otherRunning && otherRunning.count > 0) ? 'running' : 'idle',
+          ip,
+          existingMode,
+          existingGroup,
+          effectiveConcurrency,
+          nextPoolState,
+          flowJobIds.size,
+          workerRow.id
+        );
+
+        // Handle orphaned AI video tasks from a worker restart (auto-failover if pool task!)
         if (socket.data.flowVideo) {
           const runningFlowRows = db.prepare(`SELECT id FROM tasks WHERE type = 'ai_video' AND worker_id = ? AND status = 'running'`).all(workerRow.id) as { id: string }[];
           for (const row of runningFlowRows) {
             if (!flowJobIds.has(row.id)) {
-              db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-                .run('电脑客户端已重启，请重新提交任务。', row.id);
+              const outcome = this.handleAiVideoTaskOutcome(row.id, workerRow.id, 'failed', '客户端节点已重启，原任务中断', 'TRANSIENT');
+              if (!outcome.requeuedToPool) {
+                db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+                  .run('电脑客户端已重启，请重新提交任务。', row.id);
+              }
             }
           }
         }
-        const otherRunning = db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND type != 'ai_video'").get(workerRow.id) as { count: number } | undefined;
-        const ip = socket.handshake.address;
-        db.prepare('UPDATE workers SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(flowJobIds.size > 0 || (otherRunning && otherRunning.count > 0) ? 'running' : 'idle', ip, workerRow.id);
-        
-        this.connectedWorkers.set(socket.id, data.token);
-        socket.emit("registered", { 
-          workerId: workerRow.id, 
+
+        socket.emit("registered", {
+          workerId: workerRow.id,
           name: workerRow.name,
-          workerConfig: workerRow.config
+          workerConfig: workerRow.config,
+          flowConcurrency: effectiveConcurrency,
+          workerMode: existingMode,
+          poolGroup: existingGroup
         });
-        console.log(`[Dispatcher] Worker registered: ${workerRow.name} (${workerRow.id}), flowConcurrency=${socket.data.supportedFlowConcurrency}`);
+        console.log(`[Dispatcher] Worker registered: ${workerRow.name} (${workerRow.id}), mode=${existingMode}, group=${existingGroup}, flowConcurrency=${effectiveConcurrency}`);
+        this.poke();
       });
 
       socket.on("heartbeat", () => {
@@ -99,48 +290,143 @@ export class DispatcherService {
         }
       });
 
+      socket.on("worker:health_report", (report: {
+        browserConnected?: boolean;
+        workspaceReady?: boolean;
+        needsAuth?: boolean;
+        authReason?: string;
+        googleEmail?: string | null;
+        credits?: number | null;
+        currentUrl?: string;
+        activeSlots?: number;
+        maxConcurrency?: number;
+        activeSummary?: string;
+        probedAt?: number;
+      }) => {
+        const token = this.connectedWorkers.get(socket.id);
+        if (!token || !report || typeof report !== 'object') return;
+        const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(token) as any;
+        if (!workerRow) return;
+
+        const googleEmail = typeof report.googleEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(report.googleEmail.trim())
+          ? report.googleEmail.trim().slice(0, 120).toLowerCase()
+          : workerRow.google_email;
+
+        const reportedCredits = typeof report.credits === 'number' && Number.isFinite(report.credits) && report.credits >= 0 && report.credits <= 10_000_000
+          ? Math.floor(report.credits)
+          : (workerRow.credits !== null && workerRow.credits !== undefined ? Number(workerRow.credits) : null);
+
+        const threshold = Number.isFinite(Number(workerRow.low_credit_threshold))
+          ? Math.max(0, Number(workerRow.low_credit_threshold))
+          : 20;
+
+        const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+        const liveActiveSlots = flowJobIds ? flowJobIds.size : (Number(report.activeSlots) || 0);
+        const activeSummary = typeof report.activeSummary === 'string' ? report.activeSummary.slice(0, 240) : '';
+
+        let nextState: FlowPoolState = workerRow.pool_state || 'online';
+        let nextError: string | null = workerRow.last_error || null;
+
+        if (Number(workerRow.is_disabled) === 1) {
+          nextState = 'disabled';
+        } else if (report.needsAuth === true) {
+          nextState = 'need_auth';
+          nextError = typeof report.authReason === 'string' && report.authReason.trim()
+            ? report.authReason.trim().slice(0, 240)
+            : 'Google 账号需要重新登录或人机验证';
+        } else if (reportedCredits !== null && reportedCredits < threshold) {
+          nextState = 'low_credits';
+          nextError = `剩余积分不足 (${reportedCredits} < 阈值 ${threshold})`;
+        } else {
+          // Auto-recover from need_auth if workspace is now ready, or from low_credits if credits topped up
+          if (nextState === 'need_auth' && report.workspaceReady === true) {
+            nextState = 'online';
+            nextError = null;
+          }
+          if (nextState === 'low_credits' && reportedCredits !== null && reportedCredits >= threshold) {
+            nextState = 'online';
+            nextError = null;
+          }
+          const coolingSec = this.parseCoolingRemainingSec(workerRow.cooling_until);
+          if (coolingSec > 0) {
+            nextState = 'cooling';
+          } else if (nextState !== 'need_auth') {
+            const limit = normalizeFlowConcurrency(workerRow.flow_concurrency ?? 2);
+            nextState = liveActiveSlots >= limit ? 'busy' : 'online';
+          }
+        }
+
+        db.prepare(`
+          UPDATE workers
+          SET google_email = ?, credits = ?, pool_state = ?, last_error = ?,
+              active_slots = ?, active_summary = ?, last_probe_at = CURRENT_TIMESTAMP, last_seen = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(googleEmail, reportedCredits, nextState, nextError, liveActiveSlots, activeSummary, workerRow.id);
+      });
+
+      socket.on("worker:screenshot_result", (payload: {
+        requestId?: string;
+        ok?: boolean;
+        imageBase64?: string;
+        url?: string;
+        title?: string;
+        capturedAt?: number;
+        error?: string;
+      }) => {
+        if (!this.connectedWorkers.has(socket.id) || !payload || typeof payload.requestId !== 'string') return;
+        const pending = this.pendingScreenshots.get(payload.requestId);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.pendingScreenshots.delete(payload.requestId);
+
+        const safeBase64 = typeof payload.imageBase64 === 'string' && /^[A-Za-z0-9+/=\r\n]+$/.test(payload.imageBase64)
+          ? payload.imageBase64
+          : undefined;
+        pending.resolve({
+          ok: Boolean(payload.ok && safeBase64),
+          imageBase64: safeBase64,
+          url: typeof payload.url === 'string' ? payload.url.slice(0, 500) : '',
+          title: typeof payload.title === 'string' ? payload.title.slice(0, 200) : '',
+          capturedAt: typeof payload.capturedAt === 'number' ? payload.capturedAt : Date.now(),
+          error: typeof payload.error === 'string' ? payload.error.slice(0, 300) : (!safeBase64 ? '未获取到有效截屏数据' : undefined)
+        });
+      });
+
       socket.on("task_status", (data: { jobId: string, progress: any, status: string }) => {
         if (db.prepare("SELECT 1 FROM tasks WHERE id = ? AND type = 'ai_video'").get(data.jobId)) return;
-        // Here we pipe updates to the global jobProgress which the UI reads
-        // Need to import jobProgress dynamically to avoid circular dependencies if any
         import("../../automation.js").then(({ jobProgress }) => {
-              if (data.status === 'completed' || data.status === 'error' || data.status === 'failed') {
-                 // update db and remove from map
-                 try {
-                     const task = db.prepare('SELECT status, worker_id FROM tasks WHERE id = ?').get(data.jobId) as any;
-                     
-                     // If the task was manually paused, keep it paused in the DB
-                     const finalStatus = (task && task.status === 'paused') ? 'paused' : data.status;
+          if (data.status === 'completed' || data.status === 'error' || data.status === 'failed') {
+            try {
+              const task = db.prepare('SELECT status, worker_id FROM tasks WHERE id = ?').get(data.jobId) as any;
+              const finalStatus = (task && task.status === 'paused') ? 'paused' : data.status;
 
-                     if (finalStatus !== 'completed') {
-                         db.prepare('UPDATE tasks SET status = ?, status_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(finalStatus, data.progress.message || '', data.jobId);
-                     } else {
-                         // Update both status and task data if provided, ensuring t.downloadedFiles are preserved
-                         if (data.progress && data.progress.taskData) {
-                             db.prepare('UPDATE tasks SET status = ?, progress = 100, data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
-                                 finalStatus,
-                                 JSON.stringify(data.progress.taskData),
-                                 data.jobId
-                             );
-                         } else {
-                             db.prepare('UPDATE tasks SET status = ?, progress = 100, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(finalStatus, data.jobId);
-                         }
-                     }
+              if (finalStatus !== 'completed') {
+                db.prepare('UPDATE tasks SET status = ?, status_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(finalStatus, data.progress.message || '', data.jobId);
+              } else {
+                if (data.progress && data.progress.taskData) {
+                  db.prepare('UPDATE tasks SET status = ?, progress = 100, data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+                    finalStatus,
+                    JSON.stringify(data.progress.taskData),
+                    data.jobId
+                  );
+                } else {
+                  db.prepare('UPDATE tasks SET status = ?, progress = 100, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(finalStatus, data.jobId);
+                }
+              }
 
-                     // Reset worker status to idle if it has no other running tasks
-                     if (task && task.worker_id) {
-                        const otherRunning = db.prepare('SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = ? AND id != ?').get(task.worker_id, 'running', data.jobId) as any;
-                        if (!otherRunning || otherRunning.count === 0) {
-                            db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('idle', task.worker_id);
-                        }
-                     }
-                 } catch (e) {}
-                 jobProgress.delete(data.jobId);
-             } else {
-                 jobProgress.set(data.jobId, data.progress);
-             }
+              if (task && task.worker_id) {
+                const otherRunning = db.prepare('SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = ? AND id != ?').get(task.worker_id, 'running', data.jobId) as any;
+                if (!otherRunning || otherRunning.count === 0) {
+                  db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('idle', task.worker_id);
+                }
+              }
+            } catch (e) {}
+            jobProgress.delete(data.jobId);
+          } else {
+            jobProgress.set(data.jobId, data.progress);
+          }
         }).catch(err => {
-             console.error("[Dispatcher] Failed to pass jobProgress", err);
+          console.error("[Dispatcher] Failed to pass jobProgress", err);
         });
       });
 
@@ -161,15 +447,25 @@ export class DispatcherService {
         if (!token || !data || typeof data.jobId !== 'string' || !flowJobIds?.has(data.jobId)) return;
         aiVideoJobProgress.delete(data.jobId);
         flowJobIds.delete(data.jobId);
-        db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP
-          WHERE id = ? AND status = 'running' AND worker_id = (SELECT id FROM workers WHERE token = ?)`)
-          .run('服务器未收到客户端的任务完成回执。', data.jobId, token);
-        const workerRow = db.prepare('SELECT id FROM workers WHERE token = ?').get(token) as { id: string } | undefined;
-        const otherRunning = workerRow
-          ? (db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND id != ?").get(workerRow.id, data.jobId) as { count: number } | undefined)
+
+        const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(token) as any;
+        // If the task is still marked running (i.e., /api/worker/ai-video-finish never arrived), treat as failed & allow failover
+        const stillRunning = workerRow
+          ? db.prepare(`SELECT id FROM tasks WHERE id = ? AND status = 'running' AND worker_id = ?`).get(data.jobId, workerRow.id)
           : undefined;
-        if (flowJobIds.size === 0 && (!otherRunning || otherRunning.count === 0)) {
-          db.prepare("UPDATE workers SET status = 'idle' WHERE token = ?").run(token);
+        if (stillRunning && workerRow) {
+          const outcome = this.handleAiVideoTaskOutcome(data.jobId, workerRow.id, 'failed', '服务器未收到客户端的任务完成回执', 'TRANSIENT');
+          if (!outcome.requeuedToPool) {
+            db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running'`)
+              .run('服务器未收到客户端的任务完成回执。', data.jobId);
+          }
+        }
+
+        if (workerRow) {
+          const otherRunning = db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND id != ?").get(workerRow.id, data.jobId) as { count: number } | undefined;
+          const nextPoolState = this.computeEffectivePoolState(workerRow, true, flowJobIds.size);
+          db.prepare("UPDATE workers SET status = ?, pool_state = ?, active_slots = ? WHERE id = ?")
+            .run(flowJobIds.size === 0 && (!otherRunning || otherRunning.count === 0) ? 'idle' : 'running', nextPoolState, flowJobIds.size, workerRow.id);
         }
         this.poke();
       });
@@ -188,119 +484,456 @@ export class DispatcherService {
 
       socket.on("xhs_publish_progress", (data: { noteId: number, status: string, progress: number, message: string, url?: string, errorMessage?: string }) => {
         import("../../xhs_automation.js").then(({ xhsProgressMap }) => {
-            xhsProgressMap.set(data.noteId, {
-                id: data.noteId,
-                status: data.status as any,
-                progress: data.progress,
-                message: data.message
-            });
-            // Update SQLite DB
-            if (data.status === 'success') {
-                db.prepare("UPDATE xhs_notes SET publish_status = 'success', publish_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(data.url || '', data.noteId);
-            } else if (data.status === 'failed') {
-                db.prepare("UPDATE xhs_notes SET publish_status = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(data.errorMessage || '', data.noteId);
-            }
+          xhsProgressMap.set(data.noteId, {
+            id: data.noteId,
+            status: data.status as any,
+            progress: data.progress,
+            message: data.message
+          });
+          if (data.status === 'success') {
+            db.prepare("UPDATE xhs_notes SET publish_status = 'success', publish_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(data.url || '', data.noteId);
+          } else if (data.status === 'failed') {
+            db.prepare("UPDATE xhs_notes SET publish_status = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(data.errorMessage || '', data.noteId);
+          }
         }).catch(err => {
-            console.error("[Dispatcher] Failed to pass xhs_publish_progress", err);
+          console.error("[Dispatcher] Failed to pass xhs_publish_progress", err);
         });
       });
 
       socket.on("disconnect", () => {
         const token = this.connectedWorkers.get(socket.id);
         if (token) {
-          const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
-          if (flowJobIds) {
-            for (const jobId of flowJobIds) aiVideoJobProgress.delete(jobId);
-          }
-          db.prepare('UPDATE workers SET status = ? WHERE token = ?').run('offline', token);
           this.connectedWorkers.delete(socket.id);
-          console.log(`[Dispatcher] Worker disconnected: ${token}`);
+          const workerRow = db.prepare('SELECT id, name FROM workers WHERE token = ?').get(token) as { id: string; name: string } | undefined;
+          const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+          db.prepare('UPDATE workers SET status = ?, pool_state = ?, active_slots = 0, active_summary = "" WHERE token = ?')
+            .run('offline', 'offline', token);
+
+          if (flowJobIds && workerRow) {
+            for (const jobId of flowJobIds) {
+              aiVideoJobProgress.delete(jobId);
+              const stillRunning = db.prepare(`SELECT id FROM tasks WHERE id = ? AND type = 'ai_video' AND status = 'running' AND worker_id = ?`).get(jobId, workerRow.id);
+              if (stillRunning) {
+                const outcome = this.handleAiVideoTaskOutcome(jobId, workerRow.id, 'failed', '虚拟机节点离线断开连接', 'TRANSIENT');
+                if (!outcome.requeuedToPool) {
+                  db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running'`)
+                    .run(`执行节点 ${workerRow.name} 已离线断开连接`, jobId);
+                }
+              }
+            }
+          }
+          console.log(`[Dispatcher] Worker disconnected: ${workerRow?.name || token}`);
         }
       });
     });
 
-    // A background loop trying to match jobs with available workers / servers
+    // Background loop dispatching pending tasks & clearing expired cooldowns
     setInterval(() => this.dispatchLoop(), 2000);
   }
 
   public poke() {
-      // Eager dispatch
-      this.dispatchLoop();
+    this.dispatchLoop();
   }
 
   public sendCommandToWorker(token: string, action: string) {
-      if (!this.io) return;
-      let targetSid: string | null = null;
-      for (const [sid, t] of this.connectedWorkers.entries()) {
-          if (t === token) { targetSid = sid; break; }
+    if (!this.io) return;
+    const socket = this.getSocketByToken(token);
+    if (socket) {
+      console.log(`[Dispatcher] Sending admin command '${action}' to worker ${token}`);
+      socket.emit('admin_command', { action });
+    } else {
+      console.log(`[Dispatcher] Worker ${token} is not connected. Command '${action}' ignored.`);
+    }
+  }
+
+  public triggerWorkerProbe(workerId: string, allowLaunch = false): boolean {
+    const socket = this.getSocketByWorkerId(workerId);
+    if (!socket) return false;
+    socket.emit('worker:probe_now', { allowLaunch });
+    return true;
+  }
+
+  public pushWorkerSettings(workerId: string): boolean {
+    const row = db.prepare('SELECT token, flow_concurrency, pool_group, worker_mode FROM workers WHERE id = ?').get(workerId) as any;
+    if (!row) return false;
+    const socket = this.getSocketByToken(row.token);
+    if (!socket) return false;
+    socket.emit('worker:update_settings', {
+      flowConcurrency: normalizeFlowConcurrency(row.flow_concurrency ?? 2),
+      poolGroup: sanitizePoolGroup(row.pool_group),
+      workerMode: row.worker_mode === 'personal' ? 'personal' : 'pool'
+    });
+    return true;
+  }
+
+  public requestWorkerScreenshot(workerId: string): Promise<{
+    ok: boolean;
+    imageBase64?: string;
+    url?: string;
+    title?: string;
+    capturedAt?: number;
+    error?: string;
+  }> {
+    const socket = this.getSocketByWorkerId(workerId);
+    if (!socket || !socket.connected) {
+      return Promise.resolve({ ok: false, error: '该节点当前不在线，无法获取实时截屏' });
+    }
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingScreenshots.delete(requestId);
+        resolve({ ok: false, error: '截屏请求超时（15 秒），请确认节点已升级至最新版并正常运行' });
+      }, 15_000);
+
+      this.pendingScreenshots.set(requestId, { resolve, timer });
+      socket.emit('worker:capture_screenshot', { requestId });
+    });
+  }
+
+  public getAdminPoolNodes(): PoolNodeSnapshot[] {
+    const rows = db.prepare(`SELECT * FROM workers WHERE id != 'local-server-id' ORDER BY created_at ASC`).all() as any[];
+    return rows.map((row) => {
+      const socket = this.getSocketByToken(row.token);
+      const connected = Boolean(socket && socket.connected);
+      const flowJobIds = socket?.data?.flowJobIds as Set<string> | undefined;
+      const activeSlots = connected && flowJobIds ? flowJobIds.size : 0;
+      const supportedConcurrency = connected && typeof socket?.data?.supportedFlowConcurrency === 'number'
+        ? socket.data.supportedFlowConcurrency
+        : normalizeFlowConcurrency(row.flow_concurrency ?? 2);
+      const poolState = this.computeEffectivePoolState(row, connected, activeSlots);
+      const stats = this.ensureTodayStats(row);
+
+      let capabilities: string[] = [];
+      try { capabilities = JSON.parse(row.capabilities || '[]'); } catch {}
+      let config: Record<string, any> = {};
+      try { config = JSON.parse(row.config || '{}'); } catch {}
+
+      return {
+        id: row.id,
+        name: row.name,
+        token: row.token,
+        ip_address: row.ip_address || null,
+        status: connected ? (activeSlots > 0 ? 'running' : 'idle') : 'offline',
+        worker_mode: row.worker_mode === 'personal' ? 'personal' : 'pool',
+        pool_group: sanitizePoolGroup(row.pool_group),
+        pool_state: poolState,
+        is_disabled: Number(row.is_disabled) === 1 ? 1 : 0,
+        flow_concurrency: normalizeFlowConcurrency(row.flow_concurrency ?? 2),
+        supported_concurrency: supportedConcurrency,
+        active_slots: activeSlots,
+        active_summary: connected ? String(row.active_summary || '') : '',
+        google_email: row.google_email || null,
+        credits: row.credits !== null && row.credits !== undefined && Number.isFinite(Number(row.credits)) ? Number(row.credits) : null,
+        low_credit_threshold: Number.isFinite(Number(row.low_credit_threshold)) ? Number(row.low_credit_threshold) : 20,
+        cooling_until: row.cooling_until || null,
+        cooling_remaining_sec: this.parseCoolingRemainingSec(row.cooling_until),
+        last_error: String(row.last_error || ''),
+        success_count: stats.success,
+        fail_count: stats.fail,
+        last_seen: row.last_seen || null,
+        last_probe_at: row.last_probe_at || null,
+        connected,
+        capabilities,
+        config
+      };
+    });
+  }
+
+  public getPoolSummary(userPoolGroup = 'default', includeCredits = false): PoolSummarySnapshot {
+    const allNodes = this.getAdminPoolNodes().filter(n => n.worker_mode === 'pool');
+    const groupSet = new Set<string>(['default']);
+    for (const n of allNodes) {
+      if (n.pool_group) groupSet.add(n.pool_group);
+    }
+
+    const effectiveGroup = sanitizePoolGroup(userPoolGroup, true);
+    const scopedNodes = effectiveGroup === 'all'
+      ? allNodes
+      : allNodes.filter(n => n.pool_group === effectiveGroup);
+
+    let onlineNodes = 0;
+    let healthyNodes = 0;
+    let busyNodes = 0;
+    let alertNodes = 0;
+    let activeSlots = 0;
+    let totalSlots = 0;
+    let totalCredits = 0;
+    let hasCreditsData = false;
+    let todaySuccess = 0;
+    let todayFail = 0;
+
+    for (const node of scopedNodes) {
+      todaySuccess += node.success_count;
+      todayFail += node.fail_count;
+      if (node.credits !== null) {
+        totalCredits += node.credits;
+        hasCreditsData = true;
       }
-      if (targetSid) {
-          console.log(`[Dispatcher] Sending admin command '${action}' to worker ${token}`);
-          this.io.to(targetSid).emit('admin_command', { action });
-      } else {
-          console.log(`[Dispatcher] Worker ${token} is not connected. Command '${action}' ignored.`);
+      if (node.connected) {
+        onlineNodes++;
+        if (node.pool_state === 'online' || node.pool_state === 'busy') {
+          healthyNodes++;
+          const limit = Math.min(node.flow_concurrency, node.supported_concurrency);
+          totalSlots += limit;
+          activeSlots += Math.min(node.active_slots, limit);
+          if (node.pool_state === 'busy') busyNodes++;
+        } else if (node.pool_state === 'need_auth' || node.pool_state === 'low_credits' || node.pool_state === 'cooling') {
+          alertNodes++;
+        }
       }
+    }
+
+    return {
+      onlineNodes,
+      healthyNodes,
+      busyNodes,
+      alertNodes,
+      totalNodes: scopedNodes.length,
+      activeSlots,
+      totalSlots,
+      freeSlots: Math.max(0, totalSlots - activeSlots),
+      totalCredits: includeCredits && hasCreditsData ? totalCredits : null,
+      todaySuccess,
+      todayFail,
+      poolGroups: Array.from(groupSet),
+      userPoolGroup: effectiveGroup
+    };
+  }
+
+  public selectBestPoolWorker(poolGroup: string, triedWorkerIds: string[] = []): {
+    workerId: string;
+    workerName: string;
+    maxConcurrency: number;
+  } | null {
+    const triedSet = new Set(triedWorkerIds);
+    const effectiveGroup = sanitizePoolGroup(poolGroup, true);
+    const nodes = this.getAdminPoolNodes();
+
+    let best: { node: PoolNodeSnapshot; score: number; limit: number } | null = null;
+
+    for (const node of nodes) {
+      if (node.worker_mode !== 'pool') continue;
+      if (!node.connected) continue;
+      if (node.is_disabled === 1) continue;
+      if (triedSet.has(node.id)) continue;
+      if (effectiveGroup !== 'all' && node.pool_group !== effectiveGroup) continue;
+      if (node.pool_state !== 'online' && node.pool_state !== 'busy') continue;
+
+      const socket = this.getSocketByToken(node.token);
+      if (!socket || !socket.data.flowVideo) continue;
+
+      const limit = Math.max(1, Math.min(node.flow_concurrency, node.supported_concurrency));
+      const freeSlots = limit - node.active_slots;
+      if (freeSlots <= 0) continue;
+
+      const totalToday = node.success_count + node.fail_count;
+      const successRate = totalToday > 0 ? node.success_count / totalToday : 0.85;
+      const creditBonus = Math.min(200, (node.credits ?? 500) * 0.05);
+      const score = freeSlots * 100 + creditBonus + successRate * 60 - node.fail_count * 5;
+
+      if (!best || score > best.score) {
+        best = { node, score, limit };
+      }
+    }
+
+    if (!best) return null;
+    return {
+      workerId: best.node.id,
+      workerName: best.node.name,
+      maxConcurrency: best.limit
+    };
+  }
+
+  public handleAiVideoTaskOutcome(
+    jobId: string,
+    workerId: string,
+    outcome: 'completed' | 'failed',
+    errorMsg = '',
+    explicitCategory?: FlowPoolErrorCategory
+  ): { finalStatus: 'completed' | 'failed' | 'requeued'; requeuedToPool: boolean } {
+    const taskRow = db.prepare('SELECT id, data, status, retry_count, tried_workers, failover_log, user_id FROM tasks WHERE id = ?').get(jobId) as any;
+    const workerRow = db.prepare('SELECT id, name, pool_group, worker_mode FROM workers WHERE id = ?').get(workerId) as any;
+    const workerName = workerRow?.name || workerId;
+
+    let failoverLog: FailoverLogEntry[] = [];
+    try {
+      const parsed = JSON.parse(taskRow?.failover_log || '[]');
+      if (Array.isArray(parsed)) failoverLog = parsed;
+    } catch {}
+
+    let triedWorkers: string[] = [];
+    try {
+      const parsed = JSON.parse(taskRow?.tried_workers || '[]');
+      if (Array.isArray(parsed)) triedWorkers = parsed.filter((x): x is string => typeof x === 'string');
+    } catch {}
+
+    if (outcome === 'completed') {
+      this.recordWorkerStats(workerId, 'success');
+      failoverLog.push({
+        workerId,
+        workerName,
+        status: 'completed',
+        at: Date.now()
+      });
+      if (taskRow) {
+        db.prepare('UPDATE tasks SET failover_log = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(JSON.stringify(failoverLog), jobId);
+      }
+      return { finalStatus: 'completed', requeuedToPool: false };
+    }
+
+    // Failure path
+    const classified = classifyFlowError(errorMsg);
+    const category: FlowPoolErrorCategory = explicitCategory || classified.category;
+    const shouldFailover = category !== 'POLICY_BLOCKED';
+    const shortLabel =
+      category === 'POLICY_BLOCKED' ? '内容受限' :
+      category === 'AUTH_REQUIRED' ? '需登录/验证' :
+      category === 'OUT_OF_CREDITS' ? '积分不足' :
+      category === 'RATE_LIMITED' ? '触发限流' :
+      classified.shortLabel;
+
+    this.recordWorkerStats(workerId, 'fail', errorMsg || shortLabel);
+
+    // Update worker pool health state based on fault category
+    if (category === 'AUTH_REQUIRED') {
+      db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
+        .run('need_auth', (errorMsg || '账号需重新登录或人机验证').slice(0, 300), workerId);
+    } else if (category === 'OUT_OF_CREDITS') {
+      db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
+        .run('low_credits', (errorMsg || '账号积分不足').slice(0, 300), workerId);
+    } else if (category === 'RATE_LIMITED') {
+      const coolingUntil = new Date(Date.now() + 4 * 60 * 1000).toISOString();
+      db.prepare('UPDATE workers SET pool_state = ?, cooling_until = ?, last_error = ? WHERE id = ?')
+        .run('cooling', coolingUntil, (errorMsg || '触发 Flow 限流，冷却 4 分钟').slice(0, 300), workerId);
+    }
+
+    if (!triedWorkers.includes(workerId)) triedWorkers.push(workerId);
+    failoverLog.push({
+      workerId,
+      workerName,
+      status: 'failed',
+      category,
+      reason: shortLabel,
+      at: Date.now()
+    });
+
+    if (!taskRow) {
+      return { finalStatus: 'failed', requeuedToPool: false };
+    }
+
+    let taskData: any = {};
+    try { taskData = JSON.parse(taskRow.data || '{}'); } catch {}
+
+    const isPoolTask = taskData.executionTarget === 'pool';
+    const maxAttempts = 3; // Initial attempt + up to 2 automatic failovers
+
+    if (isPoolTask && shouldFailover && triedWorkers.length < maxAttempts) {
+      const userRow = db.prepare('SELECT pool_group FROM users WHERE id = ?').get(taskRow.user_id) as { pool_group?: string } | undefined;
+      const effectiveGroup = sanitizePoolGroup(taskData.poolGroup || userRow?.pool_group || 'default', true);
+
+      // Check if another healthy pool node exists in the same pool group (even if momentarily busy)
+      const allPoolCandidates = this.getAdminPoolNodes().filter(
+        (n) =>
+          n.worker_mode === 'pool' &&
+          n.connected &&
+          n.is_disabled === 0 &&
+          !triedWorkers.includes(n.id) &&
+          (effectiveGroup === 'all' || n.pool_group === effectiveGroup) &&
+          (n.pool_state === 'online' || n.pool_state === 'busy')
+      );
+
+      if (allPoolCandidates.length > 0) {
+        const failoverMessage = `节点 ${workerName}（${shortLabel}），已自动切换至其他虚拟机节点重试 (${triedWorkers.length}/${maxAttempts - 1})`;
+        db.prepare(`
+          UPDATE tasks
+          SET status = 'pending', worker_id = NULL, progress = 0,
+              retry_count = COALESCE(retry_count, 0) + 1,
+              tried_workers = ?, failover_log = ?, error = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(JSON.stringify(triedWorkers), JSON.stringify(failoverLog), failoverMessage, jobId);
+
+        aiVideoJobProgress.delete(jobId);
+        console.log(`[PoolFailover] Task ${jobId} failed on ${workerName} (${category}), requeuing to healthy VM pool (${allPoolCandidates.length} candidates).`);
+        setTimeout(() => this.poke(), 350);
+        return { finalStatus: 'requeued', requeuedToPool: true };
+      }
+    }
+
+    db.prepare('UPDATE tasks SET tried_workers = ?, failover_log = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(JSON.stringify(triedWorkers), JSON.stringify(failoverLog), jobId);
+
+    return { finalStatus: 'failed', requeuedToPool: false };
   }
 
   public sendXhsPublishToWorker(token: string, payload: any) {
-      if (!this.io) return false;
-      let targetSid: string | null = null;
-      for (const [sid, t] of this.connectedWorkers.entries()) {
-          if (t === token) { targetSid = sid; break; }
-      }
-      if (targetSid) {
-          console.log(`[Dispatcher] Sending xhs_publish to worker ${token}, noteId=${payload.noteId}`);
-          this.io.to(targetSid).emit('run_xhs_publish', payload);
-          return true;
-      }
-      return false;
+    if (!this.io) return false;
+    const socket = this.getSocketByToken(token);
+    if (socket) {
+      console.log(`[Dispatcher] Sending xhs_publish to worker ${token}, noteId=${payload.noteId}`);
+      socket.emit('run_xhs_publish', payload);
+      return true;
+    }
+    return false;
   }
 
   public getWorkerSupportedFlowConcurrency(workerId: string): number | null {
-      const worker = db.prepare("SELECT token, status FROM workers WHERE id = ? AND status != 'offline'").get(workerId) as { token: string; status: string } | undefined;
-      if (!worker) return null;
-      const socketId = [...this.connectedWorkers].find(([, token]) => token === worker.token)?.[0];
-      const socket = socketId && this.io?.sockets.sockets.get(socketId);
-      if (!socket) return null;
-      return typeof socket.data.supportedFlowConcurrency === 'number' ? socket.data.supportedFlowConcurrency : 1;
+    const socket = this.getSocketByWorkerId(workerId);
+    if (!socket) return null;
+    return typeof socket.data.supportedFlowConcurrency === 'number' ? socket.data.supportedFlowConcurrency : 1;
   }
 
   private countAiVideoLoops(data: any): number {
-      const list = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
-      const total = list.reduce((sum: number, item: any) => sum + Math.max(1, parseInt(String(item?.count)) || 1), 0);
-      return Math.max(1, total);
+    const list = Array.isArray(data) ? data : (Array.isArray(data?.tasks) ? data.tasks : []);
+    const total = list.reduce((sum: number, item: any) => sum + Math.max(1, parseInt(String(item?.count)) || 1), 0);
+    return Math.max(1, total);
   }
 
-  private dispatchAiVideoToWorker(workerId: string, task: { id: string; user_id: number }, data: any, maxFlowConcurrency: number) {
-      const worker = db.prepare("SELECT token, status FROM workers WHERE id = ? AND status != 'offline'").get(workerId) as { token: string; status: string } | undefined;
-      if (!worker) return;
-      const socketId = [...this.connectedWorkers].find(([, token]) => token === worker.token)?.[0];
-      const socket = socketId && this.io?.sockets.sockets.get(socketId);
-      if (!socket || !socket.data.flowVideo) return;
+  private dispatchAiVideoToWorker(
+    workerId: string,
+    task: { id: string; user_id: number },
+    data: any,
+    maxFlowConcurrency: number,
+    isPoolDispatch = false
+  ): boolean {
+    const worker = db.prepare("SELECT id, name, token, status, is_disabled, flow_concurrency FROM workers WHERE id = ? AND status != 'offline'").get(workerId) as any;
+    if (!worker) return false;
+    if (isPoolDispatch && Number(worker.is_disabled) === 1) return false;
 
-      const supportedConcurrency = typeof socket.data.supportedFlowConcurrency === 'number'
-        ? socket.data.supportedFlowConcurrency
-        : 1;
-      const effectiveLimit = Math.max(1, Math.min(maxFlowConcurrency, supportedConcurrency));
+    const socket = this.getSocketByToken(worker.token);
+    if (!socket || !socket.data.flowVideo) return false;
 
-      const flowJobIds: Set<string> = socket.data.flowJobIds instanceof Set
-        ? socket.data.flowJobIds
-        : (socket.data.flowJobIds = new Set<string>());
-      if (flowJobIds.has(task.id) || flowJobIds.size >= effectiveLimit) return;
+    const supportedConcurrency = typeof socket.data.supportedFlowConcurrency === 'number'
+      ? socket.data.supportedFlowConcurrency
+      : 1;
+    const effectiveLimit = Math.max(1, Math.min(maxFlowConcurrency, supportedConcurrency));
 
-      db.transaction(() => {
-        db.prepare("UPDATE tasks SET status = 'running', worker_id = ?, error = NULL WHERE id = ?").run(workerId, task.id);
-        db.prepare("UPDATE workers SET status = 'running' WHERE id = ?").run(workerId);
-      })();
-      flowJobIds.add(task.id);
-      aiVideoJobProgress.set(task.id, {
-        completed: 0,
-        total: this.countAiVideoLoops(data),
-        status: 'running',
-        message: `📡 已下发至本机客户端 (并发槽位 ${flowJobIds.size}/${effectiveLimit})，正在启动...`
-      });
-      console.log(`[Dispatcher] -> Dispatched AI VIDEO ${task.id} to worker ${workerId} (并发槽位 ${flowJobIds.size}/${effectiveLimit})`);
-      socket.emit('run_ai_video_task', { id: task.id, userId: task.user_id, data, concurrency: effectiveLimit });
+    const flowJobIds: Set<string> = socket.data.flowJobIds instanceof Set
+      ? socket.data.flowJobIds
+      : (socket.data.flowJobIds = new Set<string>());
+    if (flowJobIds.has(task.id) || flowJobIds.size >= effectiveLimit) return false;
+
+    flowJobIds.add(task.id);
+    const nextPoolState: FlowPoolState = flowJobIds.size >= effectiveLimit ? 'busy' : 'online';
+    db.transaction(() => {
+      db.prepare("UPDATE tasks SET status = 'running', worker_id = ?, error = NULL WHERE id = ?").run(workerId, task.id);
+      db.prepare("UPDATE workers SET status = 'running', pool_state = ?, active_slots = ? WHERE id = ?").run(nextPoolState, flowJobIds.size, workerId);
+    })();
+
+    const label = isPoolDispatch
+      ? `已调度至号池节点 [${worker.name}] (并发槽位 ${flowJobIds.size}/${effectiveLimit})，正在启动...`
+      : `已下发至本机客户端 [${worker.name}] (并发槽位 ${flowJobIds.size}/${effectiveLimit})，正在启动...`;
+
+    aiVideoJobProgress.set(task.id, {
+      completed: 0,
+      total: this.countAiVideoLoops(data),
+      status: 'running',
+      message: label
+    });
+    console.log(`[Dispatcher] -> Dispatched AI VIDEO ${task.id} to ${isPoolDispatch ? 'POOL ' : ''}worker ${worker.name} (${flowJobIds.size}/${effectiveLimit})`);
+    socket.emit('run_ai_video_task', { id: task.id, userId: task.user_id, data, concurrency: effectiveLimit });
+    return true;
   }
 
   private isDispatching = false;
@@ -312,274 +945,253 @@ export class DispatcherService {
       // 1. Read global config
       const configRow = db.prepare('SELECT value FROM system_config WHERE key = ?').get('app_config') as any;
       let config: any = { dispatchStrategy: 'all', globalConcurrency: 3 };
-      
+
       if (configRow) {
-        try { 
+        try {
           const dbConfig = JSON.parse(configRow.value);
           config = { ...config, ...dbConfig };
-          // console.log(`[Dispatcher] Loaded config from DB: strategy=${config.dispatchStrategy}, concurrency=${config.globalConcurrency}`);
-        } catch(e) {
+        } catch (e) {
           console.error("[Dispatcher] Failed to parse config from DB", e);
         }
       } else {
         const configPath = path.join(process.cwd(), 'data', 'config.json');
         if (fs.existsSync(configPath)) {
-            try { 
-              const fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-              config = { ...config, ...fileConfig };
-              // console.log(`[Dispatcher] Loaded config from File: strategy=${config.dispatchStrategy}`);
-            } catch(e) {}
+          try {
+            const fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+            config = { ...config, ...fileConfig };
+          } catch (e) {}
         }
       }
 
-      // 2. Find pending tasks. Increase limit to allow scanning past blocked tasks.
+      // 2. Find pending tasks
       const pendingTasks = db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY created_at ASC LIMIT 50').all('pending') as any[];
-      if (pendingTasks.length > 0) {
-          console.log(`[Dispatcher] Found ${pendingTasks.length} pending tasks to process.`);
-      } else {
-          this.isDispatching = false;
-          return;
+      if (pendingTasks.length === 0) {
+        this.isDispatching = false;
+        return;
       }
 
       // 3. Count current running jobs separately
       const counts = db.prepare('SELECT type, COUNT(*) as count FROM tasks WHERE status = ? GROUP BY type').all('running') as any[];
       let runningImageCount = 0;
       counts.forEach(c => {
-          if (c.type === 'image') runningImageCount = c.count;
+        if (c.type === 'image') runningImageCount = c.count;
       });
 
       const maxImage = config.globalConcurrency || 10;
       let runningServerAiVideoCount = getRunningServerAiVideoCount();
-      
-      console.log(`[Dispatcher] Current running: Image=${runningImageCount}/${maxImage}, ServerAiVideo=${runningServerAiVideoCount}`);
 
       for (const task of pendingTasks) {
-         let dispatched = false;
-         const taskData = JSON.parse(task.data);
+        let dispatched = false;
+        const taskData = JSON.parse(task.data);
+        const strategy = config.dispatchStrategy || 'all';
 
-         // Resolve Worker vs Server based on dispatchStrategy
-         const strategy = config.dispatchStrategy || 'all';
+        if (task.type === 'video') {
+          // Video rendering always runs on server
+        } else if (task.type === 'ai_video') {
+          const user = db.prepare('SELECT role, bound_worker_id, pool_group FROM users WHERE id = ?').get(task.user_id) as
+            { role: string; bound_worker_id?: string; pool_group?: string } | undefined;
+          const executionTarget = taskData.executionTarget || 'local';
 
-         // CRITICAL: Video tasks ALWAYS go to server, regardless of worker availability
-         // This simplifies the logic and reflects that workers don't have FFmpeg setups
-         if (task.type === 'video') {
-             console.log(`[Dispatcher] Task ${task.id} is VIDEO, forcing server dispatch.`);
-         } else if (task.type === 'ai_video') {
-             const user = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(task.user_id) as { role: string; bound_worker_id?: string } | undefined;
-             const executionTarget = taskData.executionTarget;
-             if (executionTarget === 'server') {
-                 if (user?.role !== 'admin') continue;
-                 console.log(`[Dispatcher] AI Video task ${task.id} explicitly set to SERVER by admin.`);
-             } else {
-                 const targetWorkerId =
-                   (typeof taskData.targetWorkerId === 'string' && taskData.targetWorkerId && taskData.targetWorkerId !== 'local-server-id')
-                     ? taskData.targetWorkerId
-                     : (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : null);
-                 if (targetWorkerId) {
-                     const flowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
-                     this.dispatchAiVideoToWorker(targetWorkerId, task, taskData, flowConcurrency);
-                     continue;
-                 }
-                 if (executionTarget === 'local' || user?.role !== 'admin') continue;
-             }
-         } else {
-             const userRow = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(task.user_id) as { role: string; bound_worker_id?: string } | undefined;
-             const executionTarget = taskData.executionTarget;
+          if (executionTarget === 'pool') {
+            let triedWorkers: string[] = [];
+            try {
+              const parsed = JSON.parse(task.tried_workers || '[]');
+              if (Array.isArray(parsed)) triedWorkers = parsed;
+            } catch {}
 
-             if (executionTarget === 'server') {
-                 if (userRow?.role !== 'admin') {
-                     continue;
-                 }
-                 console.log(`[Dispatcher] Image task ${task.id} explicitly set to SERVER by admin.`);
-             } else if (executionTarget === 'local') {
-                 const targetWorkerId =
-                   (typeof taskData.targetWorkerId === 'string' && taskData.targetWorkerId && taskData.targetWorkerId !== 'local-server-id')
-                     ? taskData.targetWorkerId
-                     : (userRow?.bound_worker_id && userRow.bound_worker_id !== 'local-server-id' ? userRow.bound_worker_id : null);
+            const requestedGroup = user?.role === 'admin' && taskData.poolGroup
+              ? sanitizePoolGroup(taskData.poolGroup, true)
+              : sanitizePoolGroup(user?.pool_group || 'default', true);
 
-                 if (targetWorkerId) {
-                     const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(targetWorkerId) as any;
-                     if (worker && worker.status === 'idle') {
-                         let targetSocketId: string | null = null;
-                         for (const [sid, token] of this.connectedWorkers.entries()) {
-                             if (token === worker.token) { targetSocketId = sid; break; }
-                         }
-                         if (targetSocketId) {
-                             const socket = this.io!.sockets.sockets.get(targetSocketId);
-                             const serverUrl = this.getServerUrl(socket);
-                             const taskPayload = {
-                                 data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
-                                 id: task.id,
-                                 userId: task.user_id,
-                                 serverUrl
-                             };
+            const best = this.selectBestPoolWorker(requestedGroup, triedWorkers);
+            if (best) {
+              this.dispatchAiVideoToWorker(best.workerId, task, taskData, best.maxConcurrency, true);
+            }
+            // Pool tasks never fall back to local server automatically
+            continue;
+          } else if (executionTarget === 'server') {
+            if (user?.role !== 'admin') continue;
+          } else {
+            const targetWorkerId =
+              (typeof taskData.targetWorkerId === 'string' && taskData.targetWorkerId && taskData.targetWorkerId !== 'local-server-id')
+                ? taskData.targetWorkerId
+                : (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : null);
+            if (targetWorkerId) {
+              const flowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
+              this.dispatchAiVideoToWorker(targetWorkerId, task, taskData, flowConcurrency, false);
+              continue;
+            }
+            if (executionTarget === 'local' || user?.role !== 'admin') continue;
+          }
+        } else {
+          const userRow = db.prepare('SELECT role, bound_worker_id FROM users WHERE id = ?').get(task.user_id) as { role: string; bound_worker_id?: string } | undefined;
+          const executionTarget = taskData.executionTarget;
 
-                             db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
-                             db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
-                             this.io!.to(targetSocketId).emit('run_task', taskPayload);
-                             console.log(`[Dispatcher] -> Dispatched LOCAL task ${task.id} to client ${worker.name}`);
-                             dispatched = true;
-                             runningImageCount++;
-                         }
-                     }
-                 }
-                 // Never silently fall back to server when user requested local execution
-                 if (!dispatched) {
-                     dispatched = true;
-                     continue;
-                 }
-             } else {
-                 console.log(`[Dispatcher] Task ${task.id} (${task.type}) strategy: ${strategy}`);
-                 const boundWorkerId = userRow ? userRow.bound_worker_id : null;
+          if (executionTarget === 'server') {
+            if (userRow?.role !== 'admin') continue;
+          } else if (executionTarget === 'local') {
+            const targetWorkerId =
+              (typeof taskData.targetWorkerId === 'string' && taskData.targetWorkerId && taskData.targetWorkerId !== 'local-server-id')
+                ? taskData.targetWorkerId
+                : (userRow?.bound_worker_id && userRow.bound_worker_id !== 'local-server-id' ? userRow.bound_worker_id : null);
 
-                 if (boundWorkerId) {
-                     const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(boundWorkerId) as any;
-                     if (worker && worker.status === 'idle') {
-                         let targetSocketId: string | null = null;
-                         for (const [sid, token] of this.connectedWorkers.entries()) {
-                             if (token === worker.token) { targetSocketId = sid; break; }
-                         }
+            if (targetWorkerId) {
+              const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(targetWorkerId) as any;
+              if (worker && worker.status === 'idle') {
+                const socket = this.getSocketByToken(worker.token);
+                if (socket) {
+                  const serverUrl = this.getServerUrl(socket);
+                  const taskPayload = {
+                    data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
+                    id: task.id,
+                    userId: task.user_id,
+                    serverUrl
+                  };
 
-                         if (targetSocketId) {
-                             const socket = this.io!.sockets.sockets.get(targetSocketId);
-                             const serverUrl = this.getServerUrl(socket);
-                             const taskPayload = {
-                                 data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
-                                 id: task.id, 
-                                 userId: task.user_id,
-                                 serverUrl: serverUrl
-                             };
-
-                             db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
-                             db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
-                             this.io!.to(targetSocketId).emit('run_task', taskPayload);
-                             console.log(`[Dispatcher] -> Dispatched task ${task.id} to BOUND WORKER ${worker.name}`);
-                             dispatched = true;
-                             runningImageCount++;
-                         }
-                     }
-                     
-                     if (!dispatched) {
-                         console.log(`[Dispatcher] Task ${task.id} is bound to worker ${boundWorkerId} which is currently offline or busy. Holding in queue.`);
-                         dispatched = true;
-                         continue;
-                     }
-                 } else if (strategy === 'worker' || strategy === 'all') {
-                    const idleWorkers = db.prepare('SELECT * FROM workers WHERE status = ?').all('idle') as any[];
-                    const matchedWorker = idleWorkers.find(w => {
-                        try {
-                            const caps = JSON.parse(w.capabilities);
-                            return Array.isArray(caps) && caps.includes('gemini_image');
-                        } catch(e) { return false; }
-                    });
-
-                    if (matchedWorker) {
-                        let targetSocketId: string | null = null;
-                        for (const [sid, token] of this.connectedWorkers.entries()) {
-                            if (token === matchedWorker.token) { targetSocketId = sid; break; }
-                        }
-
-                        if (targetSocketId) {
-                            const socket = this.io!.sockets.sockets.get(targetSocketId);
-                            const serverUrl = this.getServerUrl(socket);
-                            console.log(`[Dispatcher] Found task ${task.id}, preparing payload with serverUrl: ${serverUrl}`);
-
-                            const taskPayload = {
-                                data: { ...taskData, systemConfig: { ...config, ...(typeof matchedWorker.config === 'string' ? JSON.parse(matchedWorker.config || '{}') : (matchedWorker.config || {})) } },
-                                id: task.id, 
-                                userId: task.user_id,
-                                serverUrl: serverUrl
-                            };
-
-                            db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', matchedWorker.id);
-                            db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', matchedWorker.id, task.id);
-                            this.io!.to(targetSocketId).emit('run_task', taskPayload);
-                            console.log(`[Dispatcher] -> Dispatched task ${task.id} to WORKER ${matchedWorker.name}`);
-                            dispatched = true;
-                            runningImageCount++;
-                        }
-                    }
-                 }
-             }
-         }
-
-         // Fallback/Direct to local server
-         const allowServerDispatch =
-           task.type === 'video' ||
-           taskData.executionTarget === 'server' ||
-           (task.type === 'ai_video' && taskData.executionTarget !== 'local') ||
-           (!taskData.executionTarget && (strategy === 'server' || strategy === 'all'));
-
-         if (!dispatched && allowServerDispatch) {
-             if (task.type !== 'video' && task.type !== 'ai_video' && runningImageCount >= maxImage) {
-                 continue; // Still respect image concurrency
-             }
-             if (task.type === 'ai_video') {
-                 const serverFlowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
-                 if (runningServerAiVideoCount >= serverFlowConcurrency) {
-                     continue; // Wait as pending until a server concurrency slot is free
-                 }
-             }
-             // Dispatch locally
-             try {
-                const reqUserId = task.user_id;
-                const baseDirName = task.type === 'video' ? 'task_video' : (task.type === 'ai_video' ? 'task_ai_video' : 'task');
-                const userTaskDir = task.type === 'ai_video'
-                  ? path.join(aiVideoTaskDir, String(reqUserId))
-                  : path.join(process.cwd(), baseDirName, String(reqUserId));
-                
-                if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
-                const filename = `${task.id}.json`;
-                fs.writeFileSync(path.join(userTaskDir, filename), JSON.stringify(taskData, null, 2));
-
-                db.prepare('UPDATE tasks SET status = ?, worker_id = NULL WHERE id = ?').run('running', task.id);
-                console.log(`[Dispatcher] -> Dispatched task ${task.id} to LOCAL SERVER (${baseDirName}).`);
-                dispatched = true;
-                if (task.type === 'ai_video') {
-                    const serverFlowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
-                    runningServerAiVideoCount++;
-                    aiVideoJobProgress.set(task.id, {
-                      completed: 0,
-                      total: this.countAiVideoLoops(taskData),
-                      status: 'running',
-                      message: `🚀 已进入服务器并发队列 (${runningServerAiVideoCount}/${serverFlowConcurrency})，正在启动...`
-                    });
-                    triggerAiVideoWatcherScan();
-                } else if (task.type !== 'video') {
-                    runningImageCount++;
+                  db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
+                  db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
+                  socket.emit('run_task', taskPayload);
+                  console.log(`[Dispatcher] -> Dispatched LOCAL task ${task.id} to client ${worker.name}`);
+                  dispatched = true;
+                  runningImageCount++;
                 }
-             } catch(e: any) {
-                console.error(`[Dispatcher] Failed to dispatch locally: ${e.message}`);
-             }
-         }
-      }
+              }
+            }
+            if (!dispatched) {
+              dispatched = true;
+              continue;
+            }
+          } else {
+            const boundWorkerId = userRow ? userRow.bound_worker_id : null;
 
-    } catch(e) {
-       console.error("[Dispatcher Loop Error]", e);
+            if (boundWorkerId) {
+              const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(boundWorkerId) as any;
+              if (worker && worker.status === 'idle') {
+                const socket = this.getSocketByToken(worker.token);
+                if (socket) {
+                  const serverUrl = this.getServerUrl(socket);
+                  const taskPayload = {
+                    data: { ...taskData, systemConfig: { ...config, ...(typeof worker.config === 'string' ? JSON.parse(worker.config || '{}') : (worker.config || {})) } },
+                    id: task.id,
+                    userId: task.user_id,
+                    serverUrl
+                  };
+
+                  db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', worker.id);
+                  db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', worker.id, task.id);
+                  socket.emit('run_task', taskPayload);
+                  console.log(`[Dispatcher] -> Dispatched task ${task.id} to BOUND WORKER ${worker.name}`);
+                  dispatched = true;
+                  runningImageCount++;
+                }
+              }
+
+              if (!dispatched) {
+                dispatched = true;
+                continue;
+              }
+            } else if (strategy === 'worker' || strategy === 'all') {
+              const idleWorkers = db.prepare('SELECT * FROM workers WHERE status = ?').all('idle') as any[];
+              const matchedWorker = idleWorkers.find(w => {
+                try {
+                  const caps = JSON.parse(w.capabilities);
+                  return Array.isArray(caps) && caps.includes('gemini_image');
+                } catch { return false; }
+              });
+
+              if (matchedWorker) {
+                const socket = this.getSocketByToken(matchedWorker.token);
+                if (socket) {
+                  const serverUrl = this.getServerUrl(socket);
+                  const taskPayload = {
+                    data: { ...taskData, systemConfig: { ...config, ...(typeof matchedWorker.config === 'string' ? JSON.parse(matchedWorker.config || '{}') : (matchedWorker.config || {})) } },
+                    id: task.id,
+                    userId: task.user_id,
+                    serverUrl
+                  };
+
+                  db.prepare('UPDATE workers SET status = ? WHERE id = ?').run('running', matchedWorker.id);
+                  db.prepare('UPDATE tasks SET status = ?, worker_id = ? WHERE id = ?').run('running', matchedWorker.id, task.id);
+                  socket.emit('run_task', taskPayload);
+                  console.log(`[Dispatcher] -> Dispatched task ${task.id} to WORKER ${matchedWorker.name}`);
+                  dispatched = true;
+                  runningImageCount++;
+                }
+              }
+            }
+          }
+        }
+
+        // Fallback/Direct to local server
+        const allowServerDispatch =
+          task.type === 'video' ||
+          taskData.executionTarget === 'server' ||
+          (task.type === 'ai_video' && taskData.executionTarget !== 'local' && taskData.executionTarget !== 'pool') ||
+          (!taskData.executionTarget && (strategy === 'server' || strategy === 'all'));
+
+        if (!dispatched && allowServerDispatch) {
+          if (task.type !== 'video' && task.type !== 'ai_video' && runningImageCount >= maxImage) {
+            continue;
+          }
+          if (task.type === 'ai_video') {
+            const serverFlowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
+            if (runningServerAiVideoCount >= serverFlowConcurrency) {
+              continue;
+            }
+          }
+          try {
+            const reqUserId = task.user_id;
+            const baseDirName = task.type === 'video' ? 'task_video' : (task.type === 'ai_video' ? 'task_ai_video' : 'task');
+            const userTaskDir = task.type === 'ai_video'
+              ? path.join(aiVideoTaskDir, String(reqUserId))
+              : path.join(process.cwd(), baseDirName, String(reqUserId));
+
+            if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
+            const filename = `${task.id}.json`;
+            fs.writeFileSync(path.join(userTaskDir, filename), JSON.stringify(taskData, null, 2));
+
+            db.prepare('UPDATE tasks SET status = ?, worker_id = NULL WHERE id = ?').run('running', task.id);
+            console.log(`[Dispatcher] -> Dispatched task ${task.id} to LOCAL SERVER (${baseDirName}).`);
+            dispatched = true;
+            if (task.type === 'ai_video') {
+              const serverFlowConcurrency = normalizeFlowConcurrency(taskData.flowConcurrency ?? config.flowVideoConcurrency);
+              runningServerAiVideoCount++;
+              aiVideoJobProgress.set(task.id, {
+                completed: 0,
+                total: this.countAiVideoLoops(taskData),
+                status: 'running',
+                message: `已进入服务器并发队列 (${runningServerAiVideoCount}/${serverFlowConcurrency})，正在启动...`
+              });
+              triggerAiVideoWatcherScan();
+            } else if (task.type !== 'video') {
+              runningImageCount++;
+            }
+          } catch (e: any) {
+            console.error(`[Dispatcher] Failed to dispatch locally: ${e.message}`);
+          }
+        }
+      }
+    } catch (e) {
+      console.error("[Dispatcher Loop Error]", e);
     } finally {
-       this.isDispatching = false;
+      this.isDispatching = false;
     }
   }
+
   public cancelTask(taskId: string) {
-      if (!this.io) return;
-      try {
-          const task = db.prepare('SELECT worker_id FROM tasks WHERE id = ?').get(taskId) as any;
-          if (task && task.worker_id) {
-              const worker = db.prepare('SELECT token FROM workers WHERE id = ?').get(task.worker_id) as any;
-              if (worker) {
-                  let targetSid: string | null = null;
-                  for (const [sid, t] of this.connectedWorkers.entries()) {
-                      if (t === worker.token) { targetSid = sid; break; }
-                  }
-                  if (targetSid) {
-                      console.log(`[Dispatcher] Sending cancel_task for ${taskId} to worker ${task.worker_id}`);
-                      this.io.to(targetSid).emit('cancel_task', { jobId: taskId });
-                  }
-              }
-          }
-      } catch (e) {
-          console.error(`[Dispatcher] Cancel Task Error for ${taskId}:`, e);
+    if (!this.io) return;
+    try {
+      const task = db.prepare('SELECT worker_id FROM tasks WHERE id = ?').get(taskId) as any;
+      if (task && task.worker_id) {
+        const socket = this.getSocketByWorkerId(task.worker_id);
+        if (socket) {
+          console.log(`[Dispatcher] Sending cancel_task for ${taskId} to worker ${task.worker_id}`);
+          socket.emit('cancel_task', { jobId: taskId });
+        }
       }
+    } catch (e) {
+      console.error(`[Dispatcher] Cancel Task Error for ${taskId}:`, e);
+    }
   }
 }
 

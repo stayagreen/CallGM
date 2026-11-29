@@ -6,6 +6,7 @@ interface User {
   role: string;
   xhs_homepage_url?: string;
   bound_worker_id?: string;
+  pool_group?: string;
 }
 
 interface AuthContextType {

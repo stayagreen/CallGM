@@ -3279,3 +3279,255 @@ export function startAiVideoAutomationWatcher() {
     void scanOnce();
   }, 3000);
 }
+
+export interface FlowAccountHealthProbe {
+  browserConnected: boolean;
+  workspaceReady: boolean;
+  needsAuth: boolean;
+  authReason: string;
+  googleEmail: string | null;
+  credits: number | null;
+  currentUrl: string;
+  pageTitle: string;
+  probedAt: number;
+}
+
+export async function probeFlowAccountHealth(options?: {
+  port?: number;
+  allowLaunch?: boolean;
+}): Promise<FlowAccountHealthProbe> {
+  const port = options?.port ?? FLOW_CHROME_PORT;
+  const now = Date.now();
+  const fallback: FlowAccountHealthProbe = {
+    browserConnected: false,
+    workspaceReady: false,
+    needsAuth: false,
+    authReason: '',
+    googleEmail: null,
+    credits: null,
+    currentUrl: '',
+    pageTitle: '',
+    probedAt: now
+  };
+
+  let targets: any[] = [];
+  try {
+    targets = await CDP.List({ port });
+  } catch {
+    if (options?.allowLaunch) {
+      try {
+        const launched = await ensureBrowserLaunched({ flow: port === FLOW_CHROME_PORT });
+        if (launched) {
+          targets = await CDP.List({ port });
+        }
+      } catch {}
+    }
+  }
+
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return fallback;
+  }
+
+  const pageTargets = targets.filter((t: any) => t && t.type === 'page' && t.id);
+  const target =
+    pageTargets.find((t: any) => isFlowPage(String(t.url || ''))) ||
+    pageTargets.find((t: any) => /accounts\.google\.com|google\.com\/sorry/i.test(String(t.url || ''))) ||
+    pageTargets[0];
+
+  if (!target) {
+    return { ...fallback, browserConnected: true };
+  }
+
+  let client: any = null;
+  try {
+    client = await CDP({ target: target.id, port });
+    const evalRes = await client.Runtime.evaluate({
+      returnByValue: true,
+      expression: `(() => {
+        const url = String(location.href || '');
+        const title = String(document.title || '');
+        const bodyText = String(document.body?.innerText || '').slice(0, 12000);
+        const lowerUrl = url.toLowerCase();
+        const lowerText = bodyText.toLowerCase();
+
+        // 1. Auth / Captcha detection
+        let needsAuth = false;
+        let authReason = '';
+        if (lowerUrl.includes('accounts.google.com') || lowerUrl.includes('/signin') || lowerUrl.includes('/servicelogin')) {
+          needsAuth = true;
+          authReason = 'Google 账号未登录或登录已过期';
+        } else if (lowerUrl.includes('/sorry/') || document.querySelector('iframe[src*="recaptcha"], iframe[title*="reCAPTCHA"], #captcha-form')) {
+          needsAuth = true;
+          authReason = '触发 Google 人机验证 (reCAPTCHA)';
+        } else if (/verify it'?s you|confirm you'?re not a robot|sign in to continue|登录以继续/i.test(bodyText) && !document.querySelector('[contenteditable="true"], textarea')) {
+          needsAuth = true;
+          authReason = '页面要求重新登录或身份验证';
+        }
+
+        // 2. Extract Google email (avatar aria-label / title / account chip)
+        const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/;
+        let googleEmail = null;
+        const candidates = document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], img[alt*="@"], [title*="@"], [data-email], header button, header a');
+        for (const el of candidates) {
+          const raw = [
+            el.getAttribute('data-email') || '',
+            el.getAttribute('aria-label') || '',
+            el.getAttribute('title') || '',
+            el.getAttribute('alt') || '',
+            (el.textContent || '').slice(0, 120)
+          ].join(' ');
+          const m = raw.match(emailRegex);
+          if (m && !m[0].toLowerCase().endsWith('@example.com')) {
+            googleEmail = m[0].toLowerCase();
+            break;
+          }
+        }
+        if (!googleEmail) {
+          const bodyMatch = bodyText.match(emailRegex);
+          if (bodyMatch && !bodyMatch[0].toLowerCase().endsWith('@example.com')) {
+            googleEmail = bodyMatch[0].toLowerCase();
+          }
+        }
+
+        // 3. Extract Flow credits (inspect badges/buttons/header text)
+        let credits = null;
+        const parseNum = (s) => {
+          const n = parseInt(String(s || '').replace(/,/g, ''), 10);
+          return Number.isFinite(n) && n >= 0 && n <= 10000000 ? n : null;
+        };
+        const creditEls = document.querySelectorAll('button, a, span, div');
+        for (const el of creditEls) {
+          if (el.children.length > 3) continue;
+          const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
+          if (!label || label.length > 80) continue;
+          let m = label.match(/(\\d[\\d,]*)\\s*(?:ai\\s*)?(?:credits?|pts|积分|点数)/i);
+          if (m) {
+            const val = parseNum(m[1]);
+            if (val !== null) { credits = val; break; }
+          }
+          m = label.match(/(?:ai\\s*)?(?:credits?|积分|点数|余额)\\s*[:：]?\\s*(\\d[\\d,]*)/i);
+          if (m) {
+            const val = parseNum(m[1]);
+            if (val !== null) { credits = val; break; }
+          }
+        }
+
+        const isFlow = /labs\\.google\\/fx\\/.*tools\\/flow/i.test(url);
+        const hasComposer = Boolean(document.querySelector('[contenteditable="true"], textarea'));
+        const workspaceReady = isFlow && !needsAuth && (hasComposer || /new project|新建项目|project/i.test(lowerText));
+
+        return {
+          url,
+          title,
+          needsAuth,
+          authReason,
+          googleEmail,
+          credits,
+          workspaceReady
+        };
+      })()`
+    });
+
+    const val = evalRes?.result?.value;
+    if (val && typeof val === 'object') {
+      return {
+        browserConnected: true,
+        workspaceReady: Boolean(val.workspaceReady),
+        needsAuth: Boolean(val.needsAuth),
+        authReason: typeof val.authReason === 'string' ? val.authReason : '',
+        googleEmail: typeof val.googleEmail === 'string' ? val.googleEmail : null,
+        credits: typeof val.credits === 'number' && Number.isFinite(val.credits) ? val.credits : null,
+        currentUrl: typeof val.url === 'string' ? val.url : String(target.url || ''),
+        pageTitle: typeof val.title === 'string' ? val.title : String(target.title || ''),
+        probedAt: Date.now()
+      };
+    }
+    return {
+      ...fallback,
+      browserConnected: true,
+      currentUrl: String(target.url || ''),
+      pageTitle: String(target.title || '')
+    };
+  } catch {
+    return {
+      ...fallback,
+      browserConnected: true,
+      currentUrl: String(target.url || ''),
+      pageTitle: String(target.title || '')
+    };
+  } finally {
+    if (client) {
+      try { await client.close(); } catch {}
+    }
+  }
+}
+
+export async function captureFlowScreenshot(options?: {
+  port?: number;
+  quality?: number;
+}): Promise<{
+  ok: boolean;
+  imageBase64?: string;
+  url?: string;
+  title?: string;
+  capturedAt: number;
+  error?: string;
+}> {
+  const port = options?.port ?? FLOW_CHROME_PORT;
+  const quality = Math.max(30, Math.min(90, options?.quality ?? 68));
+  let targets: any[] = [];
+  try {
+    targets = await CDP.List({ port });
+  } catch {
+    return {
+      ok: false,
+      capturedAt: Date.now(),
+      error: `未检测到受控 Chrome (端口 ${port})，请确认虚拟机已启动 Flow 浏览器`
+    };
+  }
+
+  const pageTargets = (targets || []).filter((t: any) => t && t.type === 'page' && t.id);
+  const target =
+    pageTargets.find((t: any) => isFlowPage(String(t.url || ''))) ||
+    pageTargets.find((t: any) => /accounts\.google\.com|google\.com\/sorry/i.test(String(t.url || ''))) ||
+    pageTargets[0];
+
+  if (!target) {
+    return {
+      ok: false,
+      capturedAt: Date.now(),
+      error: 'Chrome 已运行，但未找到可截屏的网页标签页'
+    };
+  }
+
+  let client: any = null;
+  try {
+    client = await CDP({ target: target.id, port });
+    await client.Page.enable();
+    const shot = await client.Page.captureScreenshot({
+      format: 'jpeg',
+      quality
+    });
+    if (!shot?.data) {
+      return { ok: false, capturedAt: Date.now(), error: '浏览器未返回截屏图像' };
+    }
+    return {
+      ok: true,
+      imageBase64: shot.data,
+      url: String(target.url || ''),
+      title: String(target.title || ''),
+      capturedAt: Date.now()
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      capturedAt: Date.now(),
+      error: `截屏失败: ${err?.message || String(err)}`
+    };
+  } finally {
+    if (client) {
+      try { await client.close(); } catch {}
+    }
+  }
+}
+

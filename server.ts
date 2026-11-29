@@ -13,6 +13,7 @@ import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import session from "express-session";
 import { checkAccess, getUserStoragePath } from "./src/lib/auth-security.js";
 import { getFlowDownloadResolution } from "./src/lib/flowVideoDownload.js";
+import { sanitizePoolGroup } from "./src/lib/flowPoolErrorClassifier.js";
 import bcrypt from "bcryptjs";
 import db from "./src/db/db.js";
 import { proxyService } from "./src/services/proxyService.js";
@@ -29,6 +30,7 @@ declare module 'express-session' {
       role: string;
       xhs_homepage_url?: string;
       bound_worker_id?: string;
+      pool_group?: string;
     };
   }
 }
@@ -85,11 +87,12 @@ async function startServer() {
   // Auth routes
   app.get('/api/me', (req: any, res) => {
     if (req.session.user) {
-      const user = db.prepare('SELECT xhs_homepage_url, bound_worker_id FROM users WHERE id = ?').get(req.session.user.id) as any;
+      const user = db.prepare('SELECT xhs_homepage_url, bound_worker_id, pool_group FROM users WHERE id = ?').get(req.session.user.id) as any;
       const xhs_homepage_url = user ? (user.xhs_homepage_url || '') : '';
       const bound_worker_id = user ? (user.bound_worker_id || '') : '';
+      const pool_group = sanitizePoolGroup(user?.pool_group, true);
       res.json({
-        user: { ...req.session.user, xhs_homepage_url, bound_worker_id }
+        user: { ...req.session.user, xhs_homepage_url, bound_worker_id, pool_group }
       });
     } else {
       res.json({ user: null });
@@ -144,7 +147,8 @@ async function startServer() {
         username: user.username, 
         role: user.role,
         xhs_homepage_url: user.xhs_homepage_url || '',
-        bound_worker_id: user.bound_worker_id || ''
+        bound_worker_id: user.bound_worker_id || '',
+        pool_group: sanitizePoolGroup(user.pool_group, true)
       };
       
       if (remember) {
@@ -163,18 +167,19 @@ async function startServer() {
 
   // User Management Routes (Admin Only)
   app.get('/api/admin/users', requireAdmin, (req, res) => {
-    const users = db.prepare('SELECT id, username, role FROM users').all();
+    const users = db.prepare('SELECT id, username, role, COALESCE(pool_group, "default") as pool_group FROM users').all();
     res.json(users);
   });
 
   app.post('/api/admin/users', requireAdmin, async (req, res) => {
-    const { username, password, role } = req.body;
+    const { username, password, role, pool_group } = req.body;
     if (!username || !password || !role) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
+    const safePoolGroup = sanitizePoolGroup(pool_group, true);
     const hashedPassword = await bcrypt.hash(password, 10);
     try {
-      db.prepare('INSERT INTO users (username, password, role) VALUES (?, ?, ?)').run(username, hashedPassword, role);
+      db.prepare('INSERT INTO users (username, password, role, pool_group) VALUES (?, ?, ?, ?)').run(username, hashedPassword, role, safePoolGroup);
       res.json({ message: 'User created' });
     } catch (e) {
       res.status(400).json({ error: 'User already exists' });
@@ -183,13 +188,14 @@ async function startServer() {
 
   app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
     const { id } = req.params;
-    const { username, password, role } = req.body;
+    const { username, password, role, pool_group } = req.body;
+    const safePoolGroup = sanitizePoolGroup(pool_group, true);
     try {
       if (password) {
         const hashedPassword = await bcrypt.hash(password, 10);
-        db.prepare('UPDATE users SET username = ?, password = ?, role = ? WHERE id = ?').run(username, hashedPassword, role, id);
+        db.prepare('UPDATE users SET username = ?, password = ?, role = ?, pool_group = ? WHERE id = ?').run(username, hashedPassword, role, safePoolGroup, id);
       } else {
-        db.prepare('UPDATE users SET username = ?, role = ? WHERE id = ?').run(username, role, id);
+        db.prepare('UPDATE users SET username = ?, role = ?, pool_group = ? WHERE id = ?').run(username, role, safePoolGroup, id);
       }
       res.json({ message: 'User updated' });
     } catch (e) {
@@ -266,14 +272,16 @@ async function startServer() {
         );
       } else {
         workerToken = 'wk-' + crypto.randomBytes(24).toString('hex');
-        db.prepare('INSERT INTO workers (id, name, token, concurrency, capabilities, config, status) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        db.prepare('INSERT INTO workers (id, name, token, concurrency, capabilities, config, status, worker_mode, pool_group) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
           workerId,
           workerName,
           workerToken,
           1,
           JSON.stringify(['gemini_image', 'flow_video']),
           JSON.stringify({}),
-          'offline'
+          'offline',
+          'personal',
+          'default'
         );
       }
 
@@ -380,6 +388,372 @@ async function startServer() {
       res.json({ message: `Update command sent to ${count} workers` });
     } catch (e: any) {
       res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ========= VM Account Pool Routes (Phase 1 + Phase 2) =========
+  app.get('/api/pool/summary', requireAuth, (req: any, res) => {
+    try {
+      const user = req.session.user;
+      const isAdmin = user.role === 'admin';
+      const userRow = db.prepare('SELECT pool_group FROM users WHERE id = ?').get(user.id) as { pool_group?: string } | undefined;
+      const requestedGroup = isAdmin && typeof req.query.poolGroup === 'string' && req.query.poolGroup.trim()
+        ? sanitizePoolGroup(req.query.poolGroup, true)
+        : sanitizePoolGroup(userRow?.pool_group || 'default', true);
+      const summary = dispatcherService.getPoolSummary(requestedGroup, isAdmin);
+      res.json(summary);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get('/api/admin/pool/nodes', requireAdmin, (req: any, res) => {
+    try {
+      const nodes = dispatcherService.getAdminPoolNodes();
+      const summary = dispatcherService.getPoolSummary('all', true);
+      res.json({ summary, nodes });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post('/api/admin/pool/nodes', requireAdmin, (req: any, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 64) : '';
+    if (!rawName) return res.status(400).json({ error: '节点名称不能为空' });
+
+    const flowConcurrency = normalizeFlowConcurrency(req.body?.flowConcurrency ?? 2);
+    const poolGroup = sanitizePoolGroup(req.body?.poolGroup, false);
+    const workerMode = req.body?.workerMode === 'personal' ? 'personal' : 'pool';
+    const lowCreditThreshold = Number.isFinite(Number(req.body?.lowCreditThreshold))
+      ? Math.max(0, Math.min(100000, Math.floor(Number(req.body.lowCreditThreshold))))
+      : 20;
+    const googleEmail = typeof req.body?.googleEmail === 'string' && req.body.googleEmail.trim()
+      ? req.body.googleEmail.trim().slice(0, 120)
+      : null;
+
+    const id = 'vm_' + crypto.randomBytes(6).toString('hex');
+    const token = 'wk-' + crypto.randomBytes(20).toString('hex');
+
+    try {
+      db.prepare(`
+        INSERT INTO workers (
+          id, name, token, concurrency, capabilities, config, status,
+          worker_mode, pool_group, pool_state, is_disabled, flow_concurrency,
+          low_credit_threshold, google_email
+        ) VALUES (?, ?, ?, ?, ?, ?, 'offline', ?, ?, 'offline', 0, ?, ?, ?)
+      `).run(
+        id,
+        rawName,
+        token,
+        flowConcurrency,
+        JSON.stringify(['gemini_image', 'flow_video']),
+        JSON.stringify({}),
+        workerMode,
+        poolGroup,
+        flowConcurrency,
+        lowCreditThreshold,
+        googleEmail
+      );
+      res.json({
+        message: 'Pool node created',
+        node: { id, name: rawName, token, pool_group: poolGroup, flow_concurrency: flowConcurrency, worker_mode: workerMode }
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.patch('/api/admin/pool/nodes/:id', requireAdmin, (req: any, res) => {
+    const { id } = req.params;
+    if (id === 'local-server-id') {
+      return res.status(403).json({ error: '系统内置节点不支持修改' });
+    }
+    const existing = db.prepare('SELECT * FROM workers WHERE id = ?').get(id) as any;
+    if (!existing) return res.status(404).json({ error: '节点不存在' });
+
+    const nextName = typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 64)
+      : existing.name;
+    const nextDisabled = typeof req.body?.is_disabled === 'boolean'
+      ? (req.body.is_disabled ? 1 : 0)
+      : (typeof req.body?.is_disabled === 'number' ? (req.body.is_disabled ? 1 : 0) : Number(existing.is_disabled || 0));
+    const nextConcurrency = req.body?.flow_concurrency !== undefined
+      ? normalizeFlowConcurrency(req.body.flow_concurrency)
+      : normalizeFlowConcurrency(existing.flow_concurrency ?? 2);
+    const nextGroup = req.body?.pool_group !== undefined
+      ? sanitizePoolGroup(req.body.pool_group, false)
+      : sanitizePoolGroup(existing.pool_group, false);
+    const nextMode = req.body?.worker_mode === 'personal' || req.body?.worker_mode === 'pool'
+      ? req.body.worker_mode
+      : (existing.worker_mode === 'personal' ? 'personal' : 'pool');
+    const nextThreshold = req.body?.low_credit_threshold !== undefined && Number.isFinite(Number(req.body.low_credit_threshold))
+      ? Math.max(0, Math.min(100000, Math.floor(Number(req.body.low_credit_threshold))))
+      : (Number.isFinite(Number(existing.low_credit_threshold)) ? Number(existing.low_credit_threshold) : 20);
+    const nextEmail = typeof req.body?.google_email === 'string'
+      ? (req.body.google_email.trim().slice(0, 120) || null)
+      : existing.google_email;
+    const resetAlert = req.body?.resetAlert === true;
+
+    try {
+      if (resetAlert) {
+        db.prepare(`
+          UPDATE workers
+          SET name = ?, is_disabled = ?, flow_concurrency = ?, pool_group = ?, worker_mode = ?,
+              low_credit_threshold = ?, google_email = ?,
+              pool_state = CASE WHEN status = 'offline' THEN 'offline' WHEN ? = 1 THEN 'disabled' ELSE 'online' END,
+              cooling_until = NULL, last_error = NULL
+          WHERE id = ?
+        `).run(nextName, nextDisabled, nextConcurrency, nextGroup, nextMode, nextThreshold, nextEmail, nextDisabled, id);
+      } else {
+        db.prepare(`
+          UPDATE workers
+          SET name = ?, is_disabled = ?, flow_concurrency = ?, pool_group = ?, worker_mode = ?,
+              low_credit_threshold = ?, google_email = ?,
+              pool_state = CASE WHEN ? = 1 AND status != 'offline' THEN 'disabled' WHEN ? = 0 AND pool_state = 'disabled' AND status != 'offline' THEN 'online' ELSE pool_state END
+          WHERE id = ?
+        `).run(nextName, nextDisabled, nextConcurrency, nextGroup, nextMode, nextThreshold, nextEmail, nextDisabled, nextDisabled, id);
+      }
+
+      dispatcherService.pushWorkerSettings(id);
+      dispatcherService.poke();
+      res.json({ success: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post('/api/admin/pool/nodes/:id/probe', requireAdmin, (req: any, res) => {
+    const sent = dispatcherService.triggerWorkerProbe(req.params.id, Boolean(req.body?.allowLaunch));
+    if (!sent) {
+      return res.status(409).json({ error: '该节点当前离线，无法触发实时检测' });
+    }
+    res.json({ success: true });
+  });
+
+  app.post('/api/admin/pool/nodes/:id/screenshot', requireAdmin, async (req: any, res) => {
+    try {
+      const result = await dispatcherService.requestWorkerScreenshot(req.params.id);
+      if (!result.ok) {
+        return res.status(409).json(result);
+      }
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // ========= Zero-Config VM Pool Enrollment & Admin Approval =========
+  app.post('/api/pool/enroll/request', (req: any, res) => {
+    const machineId = typeof req.body?.machineId === 'string' ? req.body.machineId.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{6,128}$/.test(machineId)) {
+      return res.status(400).json({ ok: false, error: '无效的设备标识' });
+    }
+
+    const hostname = typeof req.body?.hostname === 'string'
+      ? req.body.hostname.trim().replace(/[^\w\u4e00-\u9fa5.-]/g, '').slice(0, 48)
+      : 'VM';
+    const nodeName = typeof req.body?.nodeName === 'string' && req.body.nodeName.trim()
+      ? req.body.nodeName.trim().slice(0, 64)
+      : (hostname || 'VM-Node');
+    const googleEmail = typeof req.body?.googleEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.body.googleEmail.trim())
+      ? req.body.googleEmail.trim().slice(0, 120).toLowerCase()
+      : null;
+    const credits = typeof req.body?.credits === 'number' && Number.isFinite(req.body.credits) && req.body.credits >= 0 && req.body.credits <= 10_000_000
+      ? Math.floor(req.body.credits)
+      : null;
+
+    const rawIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
+
+    try {
+      const pendingCount = (db.prepare("SELECT COUNT(*) as c FROM pool_enrollments WHERE status = 'pending'").get() as { c: number } | undefined)?.c || 0;
+      const existing = db.prepare('SELECT id FROM pool_enrollments WHERE machine_id = ?').get(machineId) as { id: string } | undefined;
+      if (!existing && pendingCount >= 50) {
+        return res.status(429).json({ ok: false, error: '当前待审批的虚拟机过多，请管理员先处理现有申请' });
+      }
+
+      const requestId = existing ? existing.id : ('enr_' + crypto.randomBytes(8).toString('hex'));
+      const pollSecret = crypto.randomBytes(24).toString('hex');
+
+      if (existing) {
+        db.prepare(`
+          UPDATE pool_enrollments
+          SET hostname = ?, node_name = ?, ip_address = ?, google_email = ?, credits = ?,
+              status = 'pending', poll_secret = ?, issued_worker_id = NULL, issued_token = NULL,
+              claimed_at = NULL, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(hostname, nodeName, rawIp, googleEmail, credits, pollSecret, requestId);
+      } else {
+        db.prepare(`
+          INSERT INTO pool_enrollments (
+            id, machine_id, hostname, node_name, ip_address, google_email, credits,
+            status, poll_secret
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        `).run(requestId, machineId, hostname, nodeName, rawIp, googleEmail, credits, pollSecret);
+      }
+
+      return res.json({ ok: true, requestId, pollSecret, status: 'pending' });
+    } catch (e: any) {
+      return res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  app.get('/api/pool/enroll/status/:id', (req: any, res) => {
+    const { id } = req.params;
+    const secret = typeof req.query?.secret === 'string' ? req.query.secret.trim() : '';
+    if (!id || !secret) {
+      return res.status(400).json({ error: 'Missing enrollment credentials' });
+    }
+
+    const row = db.prepare('SELECT * FROM pool_enrollments WHERE id = ?').get(id) as any;
+    if (!row || typeof row.poll_secret !== 'string') {
+      return res.status(404).json({ error: 'Enrollment not found' });
+    }
+
+    const expectedBuf = Buffer.from(row.poll_secret, 'utf8');
+    const actualBuf = Buffer.from(secret, 'utf8');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      return res.status(403).json({ error: 'Invalid enrollment secret' });
+    }
+
+    if (row.status === 'approved' && row.issued_token) {
+      const tokenToDeliver = row.issued_token;
+      db.prepare('UPDATE pool_enrollments SET issued_token = NULL, claimed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(id);
+      return res.json({
+        status: 'approved',
+        workerId: row.issued_worker_id,
+        workerName: row.node_name,
+        workerToken: tokenToDeliver,
+        poolGroup: row.pool_group || 'default',
+        flowConcurrency: normalizeFlowConcurrency(row.flow_concurrency ?? 2)
+      });
+    }
+
+    return res.json({
+      status: row.status,
+      claimed: Boolean(row.claimed_at)
+    });
+  });
+
+  app.get('/api/admin/pool/enrollments', requireAdmin, (req: any, res) => {
+    try {
+      const rows = db.prepare(`
+        SELECT id, machine_id, hostname, node_name, ip_address, google_email, credits,
+               status, pool_group, flow_concurrency, created_at, updated_at
+        FROM pool_enrollments
+        WHERE status = 'pending'
+        ORDER BY datetime(updated_at) DESC
+      `).all();
+      res.json(rows);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post('/api/admin/pool/enrollments/:id/approve', requireAdmin, (req: any, res) => {
+    const { id } = req.params;
+    const enrollment = db.prepare('SELECT * FROM pool_enrollments WHERE id = ?').get(id) as any;
+    if (!enrollment) return res.status(404).json({ error: '入池申请不存在' });
+    if (enrollment.status !== 'pending') {
+      return res.status(409).json({ error: '该入池申请已处理' });
+    }
+
+    const finalName = typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 64)
+      : enrollment.node_name;
+    const poolGroup = sanitizePoolGroup(req.body?.poolGroup ?? enrollment.pool_group, false);
+    const flowConcurrency = normalizeFlowConcurrency(req.body?.flowConcurrency ?? enrollment.flow_concurrency ?? 2);
+    const lowCreditThreshold = Number.isFinite(Number(req.body?.lowCreditThreshold))
+      ? Math.max(0, Math.min(100000, Math.floor(Number(req.body.lowCreditThreshold))))
+      : 20;
+
+    const workerId = 'vm_' + crypto.createHash('sha256').update(String(enrollment.machine_id)).digest('hex').slice(0, 14);
+    const workerToken = 'wk-' + crypto.randomBytes(24).toString('hex');
+
+    try {
+      db.transaction(() => {
+        const existingWorker = db.prepare('SELECT id FROM workers WHERE id = ?').get(workerId) as { id: string } | undefined;
+        if (existingWorker) {
+          db.prepare(`
+            UPDATE workers
+            SET name = ?, token = ?, concurrency = ?, capabilities = ?,
+                worker_mode = 'pool', pool_group = ?, is_disabled = 0,
+                flow_concurrency = ?, low_credit_threshold = ?,
+                google_email = COALESCE(?, google_email),
+                credits = COALESCE(?, credits),
+                pool_state = 'offline', cooling_until = NULL, last_error = NULL
+            WHERE id = ?
+          `).run(
+            finalName,
+            workerToken,
+            flowConcurrency,
+            JSON.stringify(['gemini_image', 'flow_video']),
+            poolGroup,
+            flowConcurrency,
+            lowCreditThreshold,
+            enrollment.google_email || null,
+            enrollment.credits !== null && enrollment.credits !== undefined ? enrollment.credits : null,
+            workerId
+          );
+        } else {
+          db.prepare(`
+            INSERT INTO workers (
+              id, name, token, ip_address, concurrency, capabilities, config, status,
+              worker_mode, pool_group, pool_state, is_disabled, flow_concurrency,
+              low_credit_threshold, google_email, credits
+            ) VALUES (?, ?, ?, ?, ?, ?, '{}', 'offline', 'pool', ?, 'offline', 0, ?, ?, ?, ?)
+          `).run(
+            workerId,
+            finalName,
+            workerToken,
+            enrollment.ip_address || null,
+            flowConcurrency,
+            JSON.stringify(['gemini_image', 'flow_video']),
+            poolGroup,
+            flowConcurrency,
+            lowCreditThreshold,
+            enrollment.google_email || null,
+            enrollment.credits !== null && enrollment.credits !== undefined ? enrollment.credits : null
+          );
+        }
+
+        db.prepare(`
+          UPDATE pool_enrollments
+          SET status = 'approved', node_name = ?, pool_group = ?, flow_concurrency = ?,
+              issued_worker_id = ?, issued_token = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(finalName, poolGroup, flowConcurrency, workerId, workerToken, id);
+      })();
+
+      res.json({ success: true, workerId, name: finalName, poolGroup, flowConcurrency });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post('/api/admin/pool/enrollments/:id/reject', requireAdmin, (req: any, res) => {
+    const { id } = req.params;
+    try {
+      db.prepare("UPDATE pool_enrollments SET status = 'rejected', issued_token = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id);
+      res.json({ success: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Serve the full-auto VM pool bootstrap script publicly
+  app.get('/pool_install.ps1', (req, res) => {
+    const psPath = path.join(__dirname, 'pool_install.ps1');
+    if (fs.existsSync(psPath)) {
+      let content = fs.readFileSync(psPath, 'utf8');
+      const proto = req.get('x-forwarded-proto') === 'https' || req.protocol === 'https' ? 'https' : 'http';
+      const rawHost = (req.get('x-forwarded-host') || req.get('host') || 'localhost:4000').split(',')[0].trim();
+      if (/^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost)) {
+        content = content.replace('__SERVER_ORIGIN__', `${proto}://${rawHost}`);
+      }
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(content);
+    } else {
+      res.status(404).send('Script not found');
     }
   });
 
@@ -1572,11 +1946,33 @@ async function startServer() {
       return res.status(400).json({ error: "No tasks provided" });
     }
 
-    const effectiveTarget: 'local' | 'server' =
-      user.role === 'admin' && req.body.executionTarget === 'server' ? 'server' : 'local';
+    const rawTarget = req.body.executionTarget;
+    const effectiveTarget: 'pool' | 'local' | 'server' =
+      rawTarget === 'server' && user.role === 'admin'
+        ? 'server'
+        : rawTarget === 'local'
+          ? 'local'
+          : 'pool';
 
     let resolvedWorkerId: string | null = null;
-    if (effectiveTarget === 'local') {
+    let resolvedPoolGroup = 'default';
+
+    if (effectiveTarget === 'pool') {
+      const userRow = db.prepare('SELECT pool_group FROM users WHERE id = ?').get(user.id) as { pool_group?: string } | undefined;
+      resolvedPoolGroup =
+        user.role === 'admin' && typeof req.body.poolGroup === 'string' && req.body.poolGroup.trim()
+          ? sanitizePoolGroup(req.body.poolGroup, true)
+          : sanitizePoolGroup(userRow?.pool_group || 'default', true);
+
+      const summary = dispatcherService.getPoolSummary(resolvedPoolGroup, false);
+      if (summary.healthyNodes === 0) {
+        return res.status(409).json({
+          error: summary.totalNodes === 0
+            ? `当前号池分组「${resolvedPoolGroup === 'all' ? '全部' : resolvedPoolGroup}」尚未接入虚拟机节点，请联系管理员在号池监控中配置，或切换为「本机执行」。`
+            : `当前号池分组「${resolvedPoolGroup === 'all' ? '全部' : resolvedPoolGroup}」暂无健康的在线节点（在线 ${summary.onlineNodes}/${summary.totalNodes}，告警 ${summary.alertNodes}），请稍候或联系管理员检查。`
+        });
+      }
+    } else if (effectiveTarget === 'local') {
       const requestedWorkerId = typeof req.body.targetWorkerId === 'string' ? req.body.targetWorkerId.trim() : '';
       if (requestedWorkerId && requestedWorkerId !== 'local-server-id') {
         const w = db.prepare('SELECT id FROM workers WHERE id = ?').get(requestedWorkerId) as { id: string } | undefined;
@@ -1591,8 +1987,8 @@ async function startServer() {
       if (!resolvedWorkerId) {
         return res.status(409).json({
           error: user.role === 'admin'
-            ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「服务器」执行。'
-            : '未检测到本机客户端连接，请先在本机启动客户端后重试。'
+            ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「号池自动调度」/「服务器」执行。'
+            : '未检测到本机客户端连接，建议切换为「号池自动调度」，或先在本机启动客户端后重试。'
         });
       }
     }
@@ -1641,6 +2037,7 @@ async function startServer() {
       userId: user.id,
       id: jobId,
       executionTarget: effectiveTarget,
+      poolGroup: effectiveTarget === 'pool' ? resolvedPoolGroup : undefined,
       targetWorkerId: resolvedWorkerId,
       flowConcurrency
     };
@@ -1662,7 +2059,13 @@ async function startServer() {
   app.get("/api/ai-video/jobs", requireAuth, checkAccess, (req: any, res) => {
     const user = req.session.user;
 
-    let query = 'SELECT tasks.*, users.username, users.bound_worker_id FROM tasks LEFT JOIN users ON tasks.user_id = users.id WHERE tasks.type = ?';
+    let query = `
+      SELECT tasks.*, users.username, users.bound_worker_id, workers.name as worker_name
+      FROM tasks
+      LEFT JOIN users ON tasks.user_id = users.id
+      LEFT JOIN workers ON tasks.worker_id = workers.id
+      WHERE tasks.type = ?
+    `;
     const params: any[] = ['ai_video'];
 
     if (user.role !== 'admin') {
@@ -1678,11 +2081,21 @@ async function startServer() {
         const data = JSON.parse(row.data);
         const progressInfo = aiVideoJobProgress.get(row.id) as any;
 
+        let failoverLog: any[] = [];
+        try {
+          const parsed = JSON.parse(row.failover_log || '[]');
+          if (Array.isArray(parsed)) failoverLog = parsed;
+        } catch {}
+
         let progress = row.progress;
         let statusMessage = row.error || '';
         let currentStatus = row.status;
         if (row.status === 'pending') {
-          if (data.executionTarget === 'server') {
+          if (data.executionTarget === 'pool') {
+            if (!statusMessage) {
+              statusMessage = '已进入号池调度队列，等待空闲虚拟机节点接单...';
+            }
+          } else if (data.executionTarget === 'server') {
             statusMessage = '等待服务器并发槽位空闲执行...';
           } else {
             const targetWId = data.targetWorkerId || (row.bound_worker_id && row.bound_worker_id !== 'local-server-id' ? row.bound_worker_id : '');
@@ -1712,6 +2125,11 @@ async function startServer() {
           status: currentStatus,
           progress: progress,
           statusMessage: statusMessage,
+          workerId: row.worker_id || null,
+          workerName: row.worker_name || (data.executionTarget === 'server' ? '主服务器' : null),
+          executionTarget: data.executionTarget || 'local',
+          poolGroup: data.poolGroup || 'default',
+          failoverLog,
           timestamp: new Date(row.created_at.endsWith('Z') ? row.created_at : row.created_at.replace(' ', 'T') + 'Z').getTime(),
           tasks: data.tasks || (Array.isArray(data) ? data : []),
           resultFiles: JSON.parse(row.result_files || '[]')

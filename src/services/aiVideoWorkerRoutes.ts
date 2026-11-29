@@ -6,12 +6,15 @@ import { pipeline } from 'node:stream/promises';
 import db from '../db/db.js';
 import { getFlowDownloadResolution } from '../lib/flowVideoDownload.js';
 import { generateVideoThumbnail } from '../../ai_video_automation.js';
+import { dispatcherService } from './dispatcherService.js';
+import type { FlowPoolErrorCategory } from '../lib/flowPoolErrorClassifier.js';
 
 interface WorkerVideoTask {
   user_id: number;
   status: string;
   data: string;
   result_files: string;
+  worker_id: string;
 }
 
 function assignedTask(req: Request, res: Response): WorkerVideoTask | undefined {
@@ -22,7 +25,7 @@ function assignedTask(req: Request, res: Response): WorkerVideoTask | undefined 
     return;
   }
 
-  const task = db.prepare(`SELECT user_id, status, data, result_files FROM tasks
+  const task = db.prepare(`SELECT user_id, status, data, result_files, worker_id FROM tasks
     WHERE id = ? AND type = 'ai_video' AND worker_id = ?`).get(req.params.jobId, worker.id) as WorkerVideoTask | undefined;
   if (!task) {
     res.status(404).json({ error: 'AI video task not assigned to this worker' });
@@ -120,6 +123,30 @@ export function registerAiVideoWorkerRoutes(app: Express, videoDir: string, thum
       total + Math.max(1, parseInt(String(item.count)) || 1), 0);
     const progress = status === 'completed' ? 100 : requested ? Math.min(99, Math.round(files.length / requested * 100)) : 0;
     const error = typeof req.body?.message === 'string' ? req.body.message.slice(0, 500) : '';
+    const validCategories = new Set<FlowPoolErrorCategory>(['AUTH_REQUIRED', 'OUT_OF_CREDITS', 'RATE_LIMITED', 'POLICY_BLOCKED', 'TRANSIENT']);
+    const explicitCategory: FlowPoolErrorCategory | undefined = validCategories.has(req.body?.errorCategory)
+      ? req.body.errorCategory
+      : undefined;
+
+    if (status === 'failed' && files.length === 0) {
+      // Attempt automatic pool failover before finalizing failure
+      const outcome = dispatcherService.handleAiVideoTaskOutcome(
+        req.params.jobId,
+        task.worker_id,
+        'failed',
+        error,
+        explicitCategory
+      );
+      if (outcome.requeuedToPool) {
+        return res.json({ status: 'pending', requeued: true });
+      }
+    } else if (status === 'failed') {
+      // Partial files already saved — record worker failure/stats but don't duplicate generation
+      dispatcherService.handleAiVideoTaskOutcome(req.params.jobId, task.worker_id, 'failed', error, explicitCategory);
+    } else {
+      dispatcherService.handleAiVideoTaskOutcome(req.params.jobId, task.worker_id, 'completed');
+    }
+
     db.prepare(`UPDATE tasks SET status = ?, progress = ?, data = ?, error = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND status = 'running'`).run(status, progress, JSON.stringify(Array.isArray(data) ? tasks : { ...data, tasks }), error, req.params.jobId);
     return res.json({ status });

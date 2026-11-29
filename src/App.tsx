@@ -9,6 +9,8 @@ import { ImageCropper } from './components/ImageCropper';
 import { VideoCropper } from './components/VideoCropper';
 import { VideoBgmChanger } from './components/VideoBgmChanger';
 import { XhsPhonePreview } from './components/XhsPhonePreview';
+import { AiVideoPoolMonitor } from './components/AiVideoPoolMonitor';
+import { PoolEnrollPage } from './components/PoolEnrollPage';
 import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
 
 // Shared type interfaces
@@ -27,6 +29,15 @@ interface Task {
   status?: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'paused';
 }
 
+interface FailoverLogItem {
+  workerId: string;
+  workerName: string;
+  status: 'failed' | 'completed';
+  category?: string;
+  reason?: string;
+  at: number;
+}
+
 interface Job {
   id: string;
   timestamp: number;
@@ -38,6 +49,11 @@ interface Job {
   data?: any;
   userId?: number;
   username?: string;
+  workerId?: string | null;
+  workerName?: string | null;
+  executionTarget?: 'pool' | 'local' | 'server';
+  poolGroup?: string;
+  failoverLog?: FailoverLogItem[];
 }
 
 interface GalleryAsset {
@@ -140,6 +156,13 @@ const JobItem = React.memo(({
             
             <div className="text-sm text-gray-600 flex flex-wrap items-center gap-x-4 gap-y-1">
               <span>包含 {job.tasks.length} 个任务项</span>
+              {isAiVideo && (job.workerName || job.executionTarget === 'pool') && (
+                <span className="text-xs text-slate-600 tabular-nums">
+                  {job.workerName
+                    ? `执行节点：${job.workerName}${job.executionTarget === 'pool' && job.poolGroup ? ` · 号池 ${job.poolGroup}` : ''}`
+                    : `号池调度 · 分组 ${job.poolGroup || 'default'}`}
+                </span>
+              )}
               {job.status === 'running' && (
                 <>
                   <span className="font-bold text-blue-600">总进度: {job.progress}%</span>
@@ -154,6 +177,21 @@ const JobItem = React.memo(({
                 <span className="text-xs text-gray-600">{job.statusMessage}</span>
               )}
             </div>
+            {isAiVideo && Array.isArray(job.failoverLog) && job.failoverLog.length > 0 && (
+              job.failoverLog.length > 1 || job.failoverLog.some(item => item.status === 'failed')
+            ) && (
+              <div className="mt-2 text-xs text-slate-600 flex flex-wrap items-center gap-1.5 tabular-nums">
+                <span className="font-semibold text-slate-500">故障切换链路：</span>
+                {job.failoverLog.map((entry, idx) => (
+                  <React.Fragment key={`${entry.workerId}-${entry.at}-${idx}`}>
+                    {idx > 0 && <span className="text-slate-400">→</span>}
+                    <span className={entry.status === 'completed' ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-medium'}>
+                      {entry.workerName}({entry.status === 'completed' ? '成功' : (entry.reason || '异常')})
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
+            )}
           </div>
           
           {isExpanded && (
@@ -279,7 +317,7 @@ const JobItem = React.memo(({
 
 // ... rest of the code ...
 
-export default function AppContent() {
+function AuthenticatedApp() {
   const { user, loading, logout } = useAuth();
   
   if (loading) return <div>加载中...</div>;
@@ -298,19 +336,36 @@ export default function AppContent() {
   );
 }
 
+export default function AppContent() {
+  if (typeof window !== 'undefined' && window.location.pathname === '/pool-enroll') {
+    return <PoolEnrollPage />;
+  }
+  return <AuthenticatedApp />;
+}
+
 function UserManagement() {
   const [users, setUsers] = useState<any[]>([]);
+  const [poolGroups, setPoolGroups] = useState<string[]>(['default']);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingUser, setEditingUser] = useState<any>(null);
-  const [formData, setFormData] = useState({ username: '', password: '', role: 'user' });
+  const [formData, setFormData] = useState({ username: '', password: '', role: 'user', pool_group: 'default' });
 
   const fetchUsers = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/users');
-      const data = await res.json();
-      setUsers(data);
+      const [usersRes, poolRes] = await Promise.all([
+        fetch('/api/admin/users'),
+        fetch('/api/pool/summary')
+      ]);
+      const data = await usersRes.json();
+      if (Array.isArray(data)) setUsers(data);
+      if (poolRes.ok) {
+        const summary = await poolRes.json();
+        if (Array.isArray(summary?.poolGroups) && summary.poolGroups.length > 0) {
+          setPoolGroups(summary.poolGroups);
+        }
+      }
     } catch (e) {
       console.error(e);
     } finally {
@@ -366,10 +421,10 @@ function UserManagement() {
         <button 
           onClick={() => {
             setEditingUser(null);
-            setFormData({ username: '', password: '', role: 'user' });
+            setFormData({ username: '', password: '', role: 'user', pool_group: 'default' });
             setShowModal(true);
           }}
-          className="bg-blue-600 text-white px-4 py-2 rounded-xl font-bold hover:bg-blue-700 transition"
+          className="bg-blue-600 text-white px-4 py-2 rounded-xl font-bold hover:bg-blue-700 transition cursor-pointer"
         >
           新增用户
         </button>
@@ -384,6 +439,7 @@ function UserManagement() {
               <tr className="border-b border-gray-100">
                 <th className="py-3 px-4 text-xs font-bold text-gray-400 uppercase tracking-wider">用户名</th>
                 <th className="py-3 px-4 text-xs font-bold text-gray-400 uppercase tracking-wider">权限</th>
+                <th className="py-3 px-4 text-xs font-bold text-gray-400 uppercase tracking-wider">分配 AI 视频号池分组</th>
                 <th className="py-3 px-4 text-xs font-bold text-gray-400 uppercase tracking-wider text-right">操作</th>
               </tr>
             </thead>
@@ -396,18 +452,21 @@ function UserManagement() {
                       {u.role === 'admin' ? '管理员' : '普通用户'}
                     </span>
                   </td>
+                  <td className="py-4 px-4 text-xs font-medium text-slate-700">
+                    {u.pool_group === 'all' ? '全部号池 (all)' : (u.pool_group || 'default') === 'default' ? '公共号池 (default)' : u.pool_group}
+                  </td>
                   <td className="py-4 px-4 text-right space-x-2">
                     <button 
                       onClick={() => {
                         setEditingUser(u);
-                        setFormData({ username: u.username, password: '', role: u.role });
+                        setFormData({ username: u.username, password: '', role: u.role, pool_group: u.pool_group || 'default' });
                         setShowModal(true);
                       }}
-                      className="text-blue-600 hover:text-blue-800 text-sm font-bold"
+                      className="text-blue-600 hover:text-blue-800 text-sm font-bold cursor-pointer"
                     >编辑</button>
                     <button 
                       onClick={() => deleteUser(u.id)}
-                      className="text-red-600 hover:text-red-800 text-sm font-bold"
+                      className="text-red-600 hover:text-red-800 text-sm font-bold cursor-pointer"
                     >删除</button>
                   </td>
                 </tr>
@@ -453,9 +512,30 @@ function UserManagement() {
                   <option value="admin">管理员</option>
                 </select>
               </div>
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-1">AI 视频号池分组</label>
+                <input
+                  type="text"
+                  list="pool-group-options"
+                  value={formData.pool_group}
+                  onChange={e => setFormData({ ...formData, pool_group: e.target.value })}
+                  placeholder="default / all / 自定义团队分组"
+                  className="w-full p-3 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <datalist id="pool-group-options">
+                  <option value="default">default（公共号池）</option>
+                  <option value="all">all（可调度全部号池）</option>
+                  {poolGroups.filter(g => g !== 'default').map(g => (
+                    <option key={g} value={g}>{g}</option>
+                  ))}
+                </datalist>
+                <p className="text-[11px] text-gray-500 mt-1">
+                  该用户提交号池 AI 视频任务时，仅会调度至对应分组的虚拟机节点（填 all 可使用全部号池）。
+                </p>
+              </div>
               <div className="flex gap-4 pt-4">
-                <button type="button" onClick={() => setShowModal(false)} className="flex-1 py-3 bg-gray-100 rounded-xl font-bold text-gray-600 hover:bg-gray-200">取消</button>
-                <button type="submit" className="flex-1 py-3 bg-blue-600 rounded-xl font-bold text-white hover:bg-blue-700">提交</button>
+                <button type="button" onClick={() => setShowModal(false)} className="flex-1 py-3 bg-gray-100 rounded-xl font-bold text-gray-600 hover:bg-gray-200 cursor-pointer">取消</button>
+                <button type="submit" className="flex-1 py-3 bg-blue-600 rounded-xl font-bold text-white hover:bg-blue-700 cursor-pointer">提交</button>
               </div>
             </form>
           </div>
@@ -1005,7 +1085,27 @@ function MainApp() {
   const [localClientWorkerId, setLocalClientWorkerId] = useState<string>('');
   const [localClientName, setLocalClientName] = useState<string>('');
   const [imageExecutionTarget, setImageExecutionTarget] = useState<'local' | 'server'>('local');
-  const [aiVideoExecutionTarget, setAiVideoExecutionTarget] = useState<'local' | 'server'>('local');
+  const [aiVideoExecutionTarget, setAiVideoExecutionTarget] = useState<'pool' | 'local' | 'server'>(() => {
+    try {
+      const saved = localStorage.getItem('callgm_ai_video_target');
+      if (saved === 'pool' || saved === 'local' || saved === 'server') return saved;
+    } catch {}
+    return 'pool';
+  });
+  const [aiVideoPoolGroup, setAiVideoPoolGroup] = useState<string>('default');
+  const [poolSummary, setPoolSummary] = useState<{
+    onlineNodes: number;
+    healthyNodes: number;
+    busyNodes: number;
+    alertNodes: number;
+    totalNodes: number;
+    activeSlots: number;
+    totalSlots: number;
+    freeSlots: number;
+    poolGroups: string[];
+    userPoolGroup: string;
+  } | null>(null);
+  const [workersViewTab, setWorkersViewTab] = useState<'pool' | 'legacy'>('pool');
   const [aiVideoConcurrency, setAiVideoConcurrency] = useState<number>(() => {
     try {
       const saved = parseInt(localStorage.getItem('callgm_ai_video_concurrency') || '2', 10);
@@ -1952,6 +2052,31 @@ function MainApp() {
       console.error('Failed to fetch processing status:', error);
     }
   };
+
+  const fetchPoolSummary = async (overrideGroup?: string) => {
+    try {
+      const groupParam = user?.role === 'admin' && (overrideGroup || aiVideoPoolGroup)
+        ? `?poolGroup=${encodeURIComponent(overrideGroup || aiVideoPoolGroup)}`
+        : '';
+      const res = await fetch(`/api/pool/summary${groupParam}`);
+      if (res.ok) {
+        const data = await res.json();
+        setPoolSummary(data);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!user) return;
+    if (user.role !== 'admin' && user.pool_group) {
+      setAiVideoPoolGroup(user.pool_group);
+    }
+    if (activeTab === 'ai_video_tasks') {
+      void fetchPoolSummary();
+      const timer = setInterval(() => void fetchPoolSummary(), 6000);
+      return () => clearInterval(timer);
+    }
+  }, [activeTab, user, aiVideoPoolGroup]);
 
   useEffect(() => {
     let interval: any;
@@ -3136,27 +3261,219 @@ function MainApp() {
 
   const renderExecutionTargetBar = (kind: 'image' | 'ai_video' | 'video') => {
     const isAdmin = user?.role === 'admin';
-    const rawTarget =
-      kind === 'image'
-        ? imageExecutionTarget
-        : kind === 'ai_video'
-          ? aiVideoExecutionTarget
-          : videoExecutionTarget;
+    if (kind === 'ai_video') {
+      const effectiveAiTarget: 'pool' | 'local' | 'server' =
+        aiVideoExecutionTarget === 'server' && isAdmin
+          ? 'server'
+          : aiVideoExecutionTarget === 'local'
+            ? 'local'
+            : 'pool';
+
+      const setAiTarget = (next: 'pool' | 'local' | 'server') => {
+        if (next === 'server' && !isAdmin) return;
+        setAiVideoExecutionTarget(next);
+        try { localStorage.setItem('callgm_ai_video_target', next); } catch {}
+      };
+
+      const hasBoundFallback = Boolean(user?.bound_worker_id && user.bound_worker_id !== 'local-server-id');
+
+      return (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/90 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-xs font-bold text-slate-600">调度方式：</span>
+            <div className="inline-flex rounded-lg bg-white p-1 border border-slate-200 shadow-xs">
+              <button
+                type="button"
+                onClick={() => setAiTarget('pool')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-md transition cursor-pointer ${
+                  effectiveAiTarget === 'pool'
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                }`}
+              >
+                号池自动调度
+              </button>
+              <button
+                type="button"
+                onClick={() => setAiTarget('local')}
+                className={`px-3 py-1.5 text-xs font-bold rounded-md transition cursor-pointer ${
+                  effectiveAiTarget === 'local'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                }`}
+              >
+                本机执行
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAiTarget('server')}
+                  className={`px-3 py-1.5 text-xs font-bold rounded-md transition cursor-pointer ${
+                    effectiveAiTarget === 'server'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  服务器执行
+                </button>
+              )}
+            </div>
+
+            {effectiveAiTarget === 'pool' && isAdmin && poolSummary && poolSummary.poolGroups.length > 0 && (
+              <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200">
+                <span className="text-xs font-semibold text-slate-500">号池分组：</span>
+                <select
+                  value={aiVideoPoolGroup}
+                  onChange={(e) => setAiVideoPoolGroup(e.target.value)}
+                  className="text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 outline-none focus:border-slate-400"
+                >
+                  <option value="all">全部号池</option>
+                  {poolSummary.poolGroups.map((g) => (
+                    <option key={g} value={g}>
+                      {g === 'default' ? 'default（公共池）' : g}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {effectiveAiTarget !== 'pool' && (
+              <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+                <span className="text-xs font-bold text-slate-600">同项目并发：</span>
+                <div className="inline-flex rounded-lg bg-white p-1 border border-slate-200 shadow-xs">
+                  {[1, 2, 3].map((num) => (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => {
+                        setAiVideoConcurrency(num);
+                        try { localStorage.setItem('callgm_ai_video_concurrency', String(num)); } catch {}
+                      }}
+                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                        aiVideoConcurrency === num
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                      }`}
+                    >
+                      {num === 1 ? '1（串行）' : `${num} 并发`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 text-xs tabular-nums">
+            {effectiveAiTarget === 'pool' ? (
+              poolSummary ? (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span
+                    className={`inline-flex items-center gap-1.5 font-semibold ${
+                      poolSummary.healthyNodes > 0
+                        ? 'text-emerald-700'
+                        : poolSummary.totalNodes > 0
+                          ? 'text-amber-700'
+                          : 'text-slate-500'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        poolSummary.healthyNodes > 0
+                          ? 'bg-emerald-600'
+                          : poolSummary.totalNodes > 0
+                            ? 'bg-amber-500'
+                            : 'bg-slate-400'
+                      }`}
+                    />
+                    号池在线 {poolSummary.healthyNodes}/{poolSummary.totalNodes} 台
+                  </span>
+                  <span className="text-slate-300">·</span>
+                  <span className="text-slate-700 font-medium">
+                    空闲并发槽位 <strong className="text-slate-900">{poolSummary.freeSlots}</strong> / {poolSummary.totalSlots}
+                  </span>
+                  {poolSummary.alertNodes > 0 && (
+                    <>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-red-600 font-semibold">{poolSummary.alertNodes} 台告警</span>
+                    </>
+                  )}
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('workers')}
+                      className="text-blue-600 hover:text-blue-800 font-semibold underline underline-offset-2 cursor-pointer"
+                    >
+                      打开号池监控
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <span className="text-slate-500">正在同步号池状态...</span>
+              )
+            ) : effectiveAiTarget === 'server' ? (
+              <span className="inline-flex items-center gap-1.5 text-indigo-700 font-medium">
+                <span className="w-2 h-2 rounded-full bg-indigo-500" />
+                由主服务器自动排队执行
+              </span>
+            ) : localClientStatus === 'connected' ? (
+              <span
+                className="inline-flex items-center gap-1.5 text-emerald-700 font-medium"
+                title={localClientName ? `当前本机设备：${localClientName}` : '本机客户端已自动连接'}
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                本机已自动连接
+              </span>
+            ) : localClientStatus === 'checking' ? (
+              <span className="inline-flex items-center gap-1.5 text-slate-500 font-medium">
+                正在连接本机...
+              </span>
+            ) : hasBoundFallback ? (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-blue-700 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-blue-500" />
+                  将发送至已绑定的本机客户端
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void autoConnectLocalClient(false)}
+                  className="text-blue-600 hover:text-blue-800 underline font-medium cursor-pointer"
+                >
+                  重新检测
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-amber-500" />
+                  未检测到本机客户端
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void autoConnectLocalClient(false)}
+                  className="text-blue-600 hover:text-blue-800 underline font-medium cursor-pointer"
+                >
+                  重试连接
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    const rawTarget = kind === 'image' ? imageExecutionTarget : videoExecutionTarget;
     const effectiveTarget: 'local' | 'server' = isAdmin ? rawTarget : 'local';
 
     const setTarget = (next: 'local' | 'server') => {
       if (!isAdmin) return;
       if (kind === 'image') setImageExecutionTarget(next);
-      else if (kind === 'ai_video') setAiVideoExecutionTarget(next);
       else setVideoExecutionTarget(next);
     };
 
     const labels =
       kind === 'image'
         ? { title: '生图位置', local: '本机生图', server: '服务器生图' }
-        : kind === 'ai_video'
-          ? { title: '执行位置', local: '本机执行', server: '服务器执行' }
-          : { title: '渲染位置', local: '本机渲染', server: '服务器渲染' };
+        : { title: '渲染位置', local: '本机渲染', server: '服务器渲染' };
 
     const hasBoundFallback = Boolean(user?.bound_worker_id && user.bound_worker_id !== 'local-server-id');
 
@@ -3194,30 +3511,6 @@ function MainApp() {
               {labels.local}（默认）
             </span>
           )}
-          {kind === 'ai_video' && (
-            <div className="flex items-center gap-2 pl-2 border-l border-gray-200">
-              <span className="text-xs font-bold text-gray-600">同项目并发：</span>
-              <div className="inline-flex rounded-lg bg-white p-1 border border-gray-200 shadow-xs">
-                {[1, 2, 3].map((num) => (
-                  <button
-                    key={num}
-                    type="button"
-                    onClick={() => {
-                      setAiVideoConcurrency(num);
-                      try { localStorage.setItem('callgm_ai_video_concurrency', String(num)); } catch {}
-                    }}
-                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
-                      aiVideoConcurrency === num
-                        ? 'bg-emerald-600 text-white shadow-sm'
-                        : 'text-gray-600 hover:text-gray-900 hover:bg-gray-50'
-                    }`}
-                  >
-                    {num === 1 ? '1（串行）' : `${num} 并发`}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
 
         <div className="flex items-center gap-2 text-xs">
@@ -3241,7 +3534,6 @@ function MainApp() {
             </span>
           ) : localClientStatus === 'checking' ? (
             <span className="inline-flex items-center gap-1.5 text-gray-500 font-medium">
-              <span className="w-2 h-2 rounded-full bg-gray-400 animate-pulse" />
               正在连接本机...
             </span>
           ) : hasBoundFallback ? (
@@ -3355,8 +3647,12 @@ function MainApp() {
       return;
     }
 
-    const effectiveTarget: 'local' | 'server' =
-      user?.role === 'admin' ? aiVideoExecutionTarget : 'local';
+    const effectiveTarget: 'pool' | 'local' | 'server' =
+      aiVideoExecutionTarget === 'server' && user?.role === 'admin'
+        ? 'server'
+        : aiVideoExecutionTarget === 'local'
+          ? 'local'
+          : 'pool';
     const resolvedWorkerId =
       effectiveTarget === 'local'
         ? (localClientWorkerId || (user?.bound_worker_id && user.bound_worker_id !== 'local-server-id' ? user.bound_worker_id : ''))
@@ -3365,8 +3661,8 @@ function MainApp() {
     if (effectiveTarget === 'local' && !resolvedWorkerId) {
       alert(
         user?.role === 'admin'
-          ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「服务器执行」。'
-          : '未检测到本机客户端连接，请先在本机启动客户端后重试。'
+          ? '未检测到本机客户端连接，请先启动本机客户端，或切换为「号池自动调度」/「服务器执行」。'
+          : '未检测到本机客户端连接，建议切换为「号池自动调度」，或先在本机启动客户端后重试。'
       );
       return;
     }
@@ -3394,6 +3690,7 @@ function MainApp() {
         body: JSON.stringify({
           tasks: validTasks,
           executionTarget: effectiveTarget,
+          poolGroup: effectiveTarget === 'pool' ? aiVideoPoolGroup : undefined,
           targetWorkerId: resolvedWorkerId || undefined,
           flowConcurrency: aiVideoConcurrency
         }),
@@ -3609,7 +3906,7 @@ function MainApp() {
                     onClick={() => { setActiveTab('workers'); setShowNavDropdown(null); }}
                     className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'workers' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
                   >
-                    节点管理
+                    号池监控
                   </button>
                   <button 
                     onClick={() => { setActiveTab('proxy'); setShowNavDropdown(null); }}
@@ -7176,7 +7473,29 @@ function MainApp() {
       )}
 
       {activeTab === 'workers' && user?.role === 'admin' && (
-        <WorkersManagement />
+        <div className="space-y-4">
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setWorkersViewTab('pool')}
+              className={`px-3.5 py-1.5 rounded-md font-semibold transition cursor-pointer ${
+                workersViewTab === 'pool' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              虚拟机号池监控
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkersViewTab('legacy')}
+              className={`px-3.5 py-1.5 rounded-md font-semibold transition cursor-pointer ${
+                workersViewTab === 'legacy' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              节点批量更新与传统列表
+            </button>
+          </div>
+          {workersViewTab === 'pool' ? <AiVideoPoolMonitor /> : <WorkersManagement />}
+        </div>
       )}
 
       {activeTab === 'proxy' && user?.role === 'admin' && (

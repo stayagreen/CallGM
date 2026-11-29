@@ -11,6 +11,7 @@ fs.copyFileSync('automation.ts', path.join(dist, 'automation.ts'));
 fs.copyFileSync('ai_video_automation.ts', path.join(dist, 'ai_video_automation.ts'));
 fs.mkdirSync(path.join(dist, 'src', 'lib'), { recursive: true });
 fs.copyFileSync('src/lib/flowVideoDownload.ts', path.join(dist, 'src', 'lib', 'flowVideoDownload.ts'));
+fs.copyFileSync('src/lib/flowPoolErrorClassifier.ts', path.join(dist, 'src', 'lib', 'flowPoolErrorClassifier.ts'));
 if (fs.existsSync('video_automation.ts')) fs.copyFileSync('video_automation.ts', path.join(dist, 'video_automation.ts'));
 if (fs.existsSync('watermarkRemover.ts')) fs.copyFileSync('watermarkRemover.ts', path.join(dist, 'watermarkRemover.ts'));
 if (fs.existsSync('xhs_automation.ts')) fs.copyFileSync('xhs_automation.ts', path.join(dist, 'xhs_automation.ts'));

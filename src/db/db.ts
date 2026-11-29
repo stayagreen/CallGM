@@ -128,6 +128,49 @@ try { db.exec('ALTER TABLE assets ADD COLUMN video_width INTEGER;'); } catch (e)
 try { db.exec('ALTER TABLE assets ADD COLUMN video_height INTEGER;'); } catch (e) {}
 try { db.exec('ALTER TABLE assets ADD COLUMN resolution_tag TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE asset_groups ADD COLUMN type TEXT NOT NULL DEFAULT "image";'); } catch (e) {}
+
+// VM Account Pool (Phase 1 + Phase 2) auto-migrations
+try { db.exec('ALTER TABLE workers ADD COLUMN worker_mode TEXT DEFAULT "pool";'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN pool_group TEXT DEFAULT "default";'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN pool_state TEXT DEFAULT "offline";'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN is_disabled INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN flow_concurrency INTEGER DEFAULT 2;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN google_email TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN credits INTEGER;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN low_credit_threshold INTEGER DEFAULT 20;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN cooling_until DATETIME;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN last_error TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN success_count INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN fail_count INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN stats_date TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN active_slots INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN active_summary TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN last_probe_at DATETIME;'); } catch (e) {}
+try { db.exec('ALTER TABLE users ADD COLUMN pool_group TEXT DEFAULT "default";'); } catch (e) {}
+try { db.exec('ALTER TABLE tasks ADD COLUMN tried_workers TEXT DEFAULT "[]";'); } catch (e) {}
+try { db.exec('ALTER TABLE tasks ADD COLUMN failover_log TEXT DEFAULT "[]";'); } catch (e) {}
+try {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pool_enrollments (
+      id TEXT PRIMARY KEY,
+      machine_id TEXT UNIQUE NOT NULL,
+      hostname TEXT,
+      node_name TEXT NOT NULL,
+      ip_address TEXT,
+      google_email TEXT,
+      credits INTEGER,
+      status TEXT NOT NULL DEFAULT 'pending',
+      poll_secret TEXT NOT NULL,
+      issued_worker_id TEXT,
+      issued_token TEXT,
+      claimed_at DATETIME,
+      pool_group TEXT DEFAULT 'default',
+      flow_concurrency INTEGER DEFAULT 2,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+} catch (e) {}
 try {
   db.exec(`
     CREATE TABLE IF NOT EXISTS xhs_notes (

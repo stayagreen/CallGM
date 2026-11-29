@@ -5,8 +5,10 @@ import os from "node:os";
 import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "url";
-import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched } from "./automation.js";
-import { aiVideoJobProgress, cancelledAiVideoJobs, DEFAULT_FLOW_CONCURRENCY, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, videoDownloadDir } from "./ai_video_automation.js";
+import CDP from "chrome-remote-interface";
+import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched, FLOW_CHROME_PORT } from "./automation.js";
+import { aiVideoJobProgress, cancelledAiVideoJobs, captureFlowScreenshot, DEFAULT_FLOW_CONCURRENCY, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, probeFlowAccountHealth, videoDownloadDir } from "./ai_video_automation.js";
+import { classifyFlowError, sanitizePoolGroup } from "./src/lib/flowPoolErrorClassifier.js";
 
 // ========= 本地配置与设备标识 =========
 const configPath = path.join(process.cwd(), "config.json");
@@ -16,6 +18,9 @@ interface WorkerLocalConfig {
     SERVER_URL?: string;
     WORKER_TOKEN?: string;
     MACHINE_ID?: string;
+    WORKER_MODE?: "pool" | "personal";
+    POOL_GROUP?: string;
+    FLOW_CONCURRENCY?: number;
 }
 
 function readLocalConfig(): WorkerLocalConfig {
@@ -43,7 +48,7 @@ function saveLocalConfig(next: WorkerLocalConfig) {
 }
 
 const initialConfig = readLocalConfig();
-const MACHINE_ID =
+let MACHINE_ID =
     typeof initialConfig.MACHINE_ID === "string" && /^[a-zA-Z0-9_-]{6,128}$/.test(initialConfig.MACHINE_ID)
         ? initialConfig.MACHINE_ID
         : crypto.randomUUID();
@@ -55,7 +60,9 @@ if (initialConfig.MACHINE_ID !== MACHINE_ID) {
 let currentServerUrl =
     typeof initialConfig.SERVER_URL === "string" && initialConfig.SERVER_URL.trim()
         ? initialConfig.SERVER_URL.trim().replace(/\/+$/, "")
-        : "";
+        : (typeof process.env.CALLGM_SERVER_URL === "string" && process.env.CALLGM_SERVER_URL.trim()
+            ? process.env.CALLGM_SERVER_URL.trim().replace(/\/+$/, "")
+            : "");
 let currentWorkerToken =
     typeof initialConfig.WORKER_TOKEN === "string" &&
     initialConfig.WORKER_TOKEN.trim() &&
@@ -63,13 +70,56 @@ let currentWorkerToken =
         ? initialConfig.WORKER_TOKEN.trim()
         : "";
 
+let currentWorkerMode: "pool" | "personal" =
+    initialConfig.WORKER_MODE === "personal"
+        ? "personal"
+        : initialConfig.WORKER_MODE === "pool"
+            ? "pool"
+            : (currentServerUrl && currentWorkerToken ? "pool" : "personal");
+let currentPoolGroup = sanitizePoolGroup(initialConfig.POOL_GROUP);
+
 let socket: ReturnType<typeof io> | null = null;
 let registeredWorkerId: string | null = null;
 let registeredWorkerName: string | null = null;
 const activeFlowJobIds = new Set<string>();
 const cancelledFlowJobIds = new Set<string>();
-let maxFlowConcurrency = DEFAULT_FLOW_CONCURRENCY;
+let maxFlowConcurrency = normalizeFlowConcurrency(initialConfig.FLOW_CONCURRENCY ?? DEFAULT_FLOW_CONCURRENCY);
 let pendingConnectWaiters: Array<(connected: boolean) => void> = [];
+let isProbingHealth = false;
+
+async function reportHealthToServer(allowLaunch = false) {
+    if (!socket || !socket.connected || !registeredWorkerId || isProbingHealth) return;
+    isProbingHealth = true;
+    try {
+        const probe = await probeFlowAccountHealth({ allowLaunch });
+        const summaries: string[] = [];
+        for (const jobId of activeFlowJobIds) {
+            const p = aiVideoJobProgress.get(jobId);
+            if (p) {
+                summaries.push(`${p.completed}/${p.total}${p.message ? ` ${p.message.slice(0, 40)}` : ""}`);
+            }
+        }
+        if (socket && socket.connected) {
+            socket.emit("worker:health_report", {
+                browserConnected: probe.browserConnected,
+                workspaceReady: probe.workspaceReady,
+                needsAuth: probe.needsAuth,
+                authReason: probe.authReason,
+                googleEmail: probe.googleEmail,
+                credits: probe.credits,
+                currentUrl: probe.currentUrl,
+                activeSlots: activeFlowJobIds.size,
+                maxConcurrency: maxFlowConcurrency,
+                activeSummary: summaries.join(" | ").slice(0, 240),
+                probedAt: probe.probedAt
+            });
+        }
+    } catch (err: any) {
+        console.warn("[号池探针] 健康检测异常:", err?.message || err);
+    } finally {
+        isProbingHealth = false;
+    }
+}
 
 function resolvePendingWaiters(connected: boolean) {
     const waiters = pendingConnectWaiters;
@@ -142,7 +192,10 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
     saveLocalConfig({
         SERVER_URL: currentServerUrl,
         WORKER_TOKEN: currentWorkerToken,
-        MACHINE_ID
+        MACHINE_ID,
+        WORKER_MODE: currentWorkerMode,
+        POOL_GROUP: currentPoolGroup,
+        FLOW_CONCURRENCY: maxFlowConcurrency
     });
 
     if (socket) {
@@ -177,6 +230,9 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             token: currentWorkerToken,
             flowVideo: true,
             flowConcurrency: MAX_FLOW_CONCURRENCY,
+            workerMode: currentWorkerMode,
+            poolGroup: currentPoolGroup,
+            hostname: os.hostname(),
             activeFlowJobId: currentActiveIds[0] || null,
             activeFlowJobIds: currentActiveIds
         });
@@ -192,7 +248,10 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
     nextSocket.on("registered", async (info: any) => {
         registeredWorkerId = info?.workerId || null;
         registeredWorkerName = info?.name || os.hostname();
-        console.log(`鉴权成功! 本机节点已上线: ${registeredWorkerName} (${registeredWorkerId})`);
+        if (typeof info?.flowConcurrency === "number") {
+            maxFlowConcurrency = normalizeFlowConcurrency(info.flowConcurrency);
+        }
+        console.log(`鉴权成功! 本机节点已上线: ${registeredWorkerName} (${registeredWorkerId}), 并发上限=${maxFlowConcurrency}`);
 
         // 仅保存节点专属本地参数（如 Chrome 路径），不拉取/覆盖任何脚本文件
         if (info && info.workerConfig) {
@@ -219,6 +278,44 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         }
 
         resolvePendingWaiters(true);
+        setTimeout(() => { void reportHealthToServer(false); }, 1500);
+    });
+
+    nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean }) => {
+        void reportHealthToServer(Boolean(payload?.allowLaunch));
+    });
+
+    nextSocket.on("worker:capture_screenshot", async (payload?: { requestId?: string }) => {
+        const requestId = typeof payload?.requestId === "string" ? payload.requestId : "";
+        if (!requestId) return;
+        const shot = await captureFlowScreenshot();
+        if (nextSocket.connected) {
+            nextSocket.emit("worker:screenshot_result", {
+                requestId,
+                ...shot
+            });
+        }
+    });
+
+    nextSocket.on("worker:update_settings", (payload?: { flowConcurrency?: number; poolGroup?: string; workerMode?: "pool" | "personal" }) => {
+        if (typeof payload?.flowConcurrency === "number") {
+            maxFlowConcurrency = normalizeFlowConcurrency(payload.flowConcurrency);
+        }
+        if (typeof payload?.poolGroup === "string") {
+            currentPoolGroup = sanitizePoolGroup(payload.poolGroup);
+        }
+        if (payload?.workerMode === "pool" || payload?.workerMode === "personal") {
+            currentWorkerMode = payload.workerMode;
+        }
+        saveLocalConfig({
+            SERVER_URL: currentServerUrl,
+            WORKER_TOKEN: currentWorkerToken,
+            MACHINE_ID,
+            WORKER_MODE: currentWorkerMode,
+            POOL_GROUP: currentPoolGroup,
+            FLOW_CONCURRENCY: maxFlowConcurrency
+        });
+        console.log(`[号池] 已同步服务端节点设置: mode=${currentWorkerMode}, group=${currentPoolGroup}, concurrency=${maxFlowConcurrency}`);
     });
 
     nextSocket.on("run_task", async (taskData: any) => {
@@ -397,13 +494,18 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             message = error instanceof Error ? error.message : String(error);
             console.error(`[FlowAI] 任务 ${jobId} 失败:`, error);
         } finally {
+            const errorClassification = message ? classifyFlowError(message) : null;
             try {
                 const response = await postFlowResult(
                     `/api/worker/ai-video-finish/${encodeURIComponent(jobId)}`,
                     () => ({
                         method: "POST",
                         headers: { ...headers, "Content-Type": "application/json" },
-                        body: JSON.stringify({ tasks: reports, message }),
+                        body: JSON.stringify({
+                            tasks: reports,
+                            message,
+                            errorCategory: errorClassification?.category
+                        }),
                         signal: AbortSignal.timeout(20_000)
                     }),
                     jobId
@@ -417,6 +519,7 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                 cancelledFlowJobIds.delete(jobId);
                 activeFlowJobIds.delete(jobId);
                 if (nextSocket.connected) nextSocket.emit("ai_video_ready", { jobId });
+                setTimeout(() => { void reportHealthToServer(false); }, 2500);
                 if (downloadDirectory) {
                     await fs.promises.rm(downloadDirectory, { recursive: true, force: true }).catch(console.error);
                 }
@@ -552,6 +655,12 @@ setInterval(() => {
     }
 }, 2000);
 
+// 定期检测 Flow 账号健康与剩余积分（每 90 秒，只读检测不刷新页面）
+setInterval(() => {
+    if (!socket || !socket.connected || !registeredWorkerId) return;
+    void reportHealthToServer(false);
+}, 90_000);
+
 // ========= 内置本机握手服务 (127.0.0.1:41234) =========
 // 浏览器登录网页后自动向本机握手并下发连接凭证，实现零配置即登即连
 function setLoopbackCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse) {
@@ -568,6 +677,107 @@ function setLoopbackCorsHeaders(req: http.IncomingMessage, res: http.ServerRespo
 function sendJson(res: http.ServerResponse, statusCode: number, body: Record<string, unknown>) {
     res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify(body));
+}
+
+let enrollmentState: "idle" | "pending" | "approved" | "rejected" = "idle";
+let enrollmentId: string | null = null;
+let enrollmentSecret: string | null = null;
+let enrollmentMessage = "";
+let enrollmentPollTimer: NodeJS.Timeout | null = null;
+
+function stopEnrollmentPolling() {
+    if (enrollmentPollTimer) {
+        clearInterval(enrollmentPollTimer);
+        enrollmentPollTimer = null;
+    }
+}
+
+async function openFlowBrowserTabs(enrollOrigin?: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+        const launched = await ensureBrowserLaunched({ flow: true });
+        if (!launched) {
+            return { ok: false, error: "未能启动受控 Chrome（端口 9223），请确认本机已安装 Google Chrome" };
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        const targets = await CDP.List({ port: FLOW_CHROME_PORT });
+        const pages = (targets || []).filter((t: any) => t && t.type === "page");
+
+        let flowTab = pages.find((t: any) => /labs\.google\/fx\/.*tools\/flow/i.test(String(t.url || "")));
+        if (!flowTab) {
+            flowTab = await CDP.New({ port: FLOW_CHROME_PORT, url: "https://labs.google/fx/tools/flow" });
+        }
+
+        if (enrollOrigin && /^https?:\/\//i.test(enrollOrigin)) {
+            const enrollUrl = `${enrollOrigin.replace(/\/+$/, "")}/pool-enroll`;
+            let enrollTab = pages.find((t: any) => String(t.url || "").includes("/pool-enroll"));
+            if (!enrollTab) {
+                enrollTab = await CDP.New({ port: FLOW_CHROME_PORT, url: enrollUrl });
+            }
+            if (enrollTab?.id) {
+                await CDP.Activate({ port: FLOW_CHROME_PORT, id: enrollTab.id }).catch(() => {});
+            }
+        } else if (flowTab?.id) {
+            await CDP.Activate({ port: FLOW_CHROME_PORT, id: flowTab.id }).catch(() => {});
+        }
+        return { ok: true };
+    } catch (err: any) {
+        return { ok: false, error: err?.message || "拉起 Flow 浏览器失败" };
+    }
+}
+
+function startEnrollmentPolling(serverOrigin: string, reqId: string, secret: string) {
+    stopEnrollmentPolling();
+    enrollmentPollTimer = setInterval(async () => {
+        try {
+            const url = `${serverOrigin.replace(/\/+$/, "")}/api/pool/enroll/status/${encodeURIComponent(reqId)}?secret=${encodeURIComponent(secret)}`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+            if (!res.ok) return;
+            const data = (await res.json()) as any;
+            if (data.status === "approved" && typeof data.workerToken === "string" && data.workerToken.startsWith("wk-")) {
+                stopEnrollmentPolling();
+                enrollmentState = "approved";
+                enrollmentMessage = "管理员已确认，正在自动接入号池...";
+                currentWorkerMode = "pool";
+                if (typeof data.poolGroup === "string") {
+                    currentPoolGroup = sanitizePoolGroup(data.poolGroup);
+                }
+                if (typeof data.flowConcurrency === "number") {
+                    maxFlowConcurrency = normalizeFlowConcurrency(data.flowConcurrency);
+                }
+                console.log(`[号池入池] ✅ 管理员已确认入池，正在自动连接主服务器...`);
+                await connectToServer(serverOrigin, data.workerToken);
+            } else if (data.status === "rejected") {
+                stopEnrollmentPolling();
+                enrollmentState = "rejected";
+                enrollmentMessage = "入池申请已被管理员拒绝";
+                console.warn("[号池入池] 申请已被管理员拒绝");
+            }
+        } catch {}
+    }, 2500);
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<any> {
+    return new Promise((resolve, reject) => {
+        let rawBody = "";
+        let tooLarge = false;
+        req.on("data", (chunk) => {
+            rawBody += chunk;
+            if (rawBody.length > 64 * 1024) {
+                tooLarge = true;
+                req.destroy();
+                reject(new Error("Payload too large"));
+            }
+        });
+        req.on("end", () => {
+            if (tooLarge) return;
+            try {
+                resolve(JSON.parse(rawBody || "{}"));
+            } catch {
+                reject(new Error("Invalid JSON"));
+            }
+        });
+        req.on("error", reject);
+    });
 }
 
 const handshakeServer = http.createServer((req, res) => {
@@ -594,23 +804,133 @@ const handshakeServer = http.createServer((req, res) => {
         return;
     }
 
-    if (req.method === "POST" && reqUrl === "/connect") {
-        let rawBody = "";
-        let tooLarge = false;
-        req.on("data", (chunk) => {
-            rawBody += chunk;
-            if (rawBody.length > 64 * 1024) {
-                tooLarge = true;
-                req.destroy();
-            }
-        });
-        req.on("end", async () => {
-            if (tooLarge) {
-                sendJson(res, 413, { ok: false, error: "Payload too large" });
-                return;
-            }
+    if (req.method === "GET" && reqUrl === "/pool-status") {
+        void (async () => {
+            const probe = await probeFlowAccountHealth({ allowLaunch: false });
+            sendJson(res, 200, {
+                ok: true,
+                machineId: MACHINE_ID,
+                hostname: os.hostname(),
+                connected: Boolean(socket?.connected && registeredWorkerId),
+                serverUrl: currentServerUrl,
+                workerId: registeredWorkerId,
+                workerName: registeredWorkerName,
+                poolGroup: currentPoolGroup,
+                flowConcurrency: maxFlowConcurrency,
+                enrollmentState,
+                enrollmentId,
+                enrollmentMessage,
+                browserConnected: probe.browserConnected,
+                workspaceReady: probe.workspaceReady,
+                needsAuth: probe.needsAuth,
+                authReason: probe.authReason,
+                googleEmail: probe.googleEmail,
+                credits: probe.credits,
+                currentUrl: probe.currentUrl
+            });
+        })();
+        return;
+    }
+
+    if (req.method === "POST" && reqUrl === "/open-flow") {
+        void (async () => {
+            const result = await openFlowBrowserTabs();
+            sendJson(res, result.ok ? 200 : 500, result);
+        })();
+        return;
+    }
+
+    if (req.method === "POST" && reqUrl === "/enroll") {
+        void (async () => {
             try {
-                const payload = JSON.parse(rawBody || "{}");
+                const payload = await readJsonBody(req);
+                const serverUrl = typeof payload.serverUrl === "string" ? payload.serverUrl.trim() : currentServerUrl;
+                const nodeName = typeof payload.nodeName === "string" ? payload.nodeName.trim().slice(0, 64) : os.hostname();
+
+                let parsedUrl: URL;
+                try {
+                    parsedUrl = new URL(serverUrl);
+                } catch {
+                    sendJson(res, 400, { ok: false, error: "主服务器地址无效" });
+                    return;
+                }
+                if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+                    sendJson(res, 400, { ok: false, error: "主服务器协议仅支持 http/https" });
+                    return;
+                }
+
+                const probe = await probeFlowAccountHealth({ allowLaunch: false });
+                const resp = await fetch(`${parsedUrl.origin}/api/pool/enroll/request`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        machineId: MACHINE_ID,
+                        hostname: os.hostname(),
+                        nodeName: nodeName || os.hostname(),
+                        googleEmail: probe.googleEmail,
+                        credits: probe.credits
+                    }),
+                    signal: AbortSignal.timeout(10_000)
+                });
+                const data = (await resp.json()) as any;
+                if (!resp.ok || !data.ok || !data.requestId || !data.pollSecret) {
+                    sendJson(res, resp.status || 500, { ok: false, error: data?.error || "提交入池申请失败" });
+                    return;
+                }
+
+                currentServerUrl = parsedUrl.origin;
+                currentWorkerMode = "pool";
+                enrollmentId = data.requestId;
+                enrollmentSecret = data.pollSecret;
+                enrollmentState = "pending";
+                enrollmentMessage = "已提交申请，等待管理员确认";
+                startEnrollmentPolling(parsedUrl.origin, data.requestId, data.pollSecret);
+
+                sendJson(res, 200, {
+                    ok: true,
+                    enrollmentId: data.requestId,
+                    status: "pending"
+                });
+            } catch (err: any) {
+                sendJson(res, 500, { ok: false, error: err?.message || "提交申请异常" });
+            }
+        })();
+        return;
+    }
+
+    if (req.method === "POST" && reqUrl === "/reset-enrollment") {
+        stopEnrollmentPolling();
+        if (socket) {
+            try {
+                socket.removeAllListeners();
+                socket.disconnect();
+            } catch {}
+            socket = null;
+        }
+        registeredWorkerId = null;
+        registeredWorkerName = null;
+        currentWorkerToken = "";
+        enrollmentState = "idle";
+        enrollmentId = null;
+        enrollmentSecret = null;
+        enrollmentMessage = "";
+        MACHINE_ID = crypto.randomUUID();
+        saveLocalConfig({
+            SERVER_URL: currentServerUrl,
+            WORKER_TOKEN: "",
+            MACHINE_ID,
+            WORKER_MODE: "pool",
+            POOL_GROUP: "default",
+            FLOW_CONCURRENCY: maxFlowConcurrency
+        });
+        sendJson(res, 200, { ok: true, machineId: MACHINE_ID });
+        return;
+    }
+
+    if (req.method === "POST" && reqUrl === "/connect") {
+        void (async () => {
+            try {
+                const payload = await readJsonBody(req);
                 const serverUrl = typeof payload.serverUrl === "string" ? payload.serverUrl.trim() : "";
                 const workerToken = typeof payload.workerToken === "string" ? payload.workerToken.trim() : "";
 
@@ -643,7 +963,7 @@ const handshakeServer = http.createServer((req, res) => {
             } catch (err: any) {
                 sendJson(res, 400, { ok: false, error: err?.message || "Invalid request" });
             }
-        });
+        })();
         return;
     }
 
@@ -656,8 +976,17 @@ handshakeServer.on("error", (err: any) => {
 
 handshakeServer.listen(HANDSHAKE_PORT, "127.0.0.1", () => {
     console.log(`[握手服务] 已在本机就绪: http://127.0.0.1:${HANDSHAKE_PORT}`);
+    const isPoolBootstrap = process.env.CALLGM_POOL_BOOTSTRAP === "1" || currentWorkerMode === "pool";
+
     if (currentServerUrl && currentWorkerToken) {
         void connectToServer(currentServerUrl, currentWorkerToken);
+        if (isPoolBootstrap) {
+            // 虚拟机重启自动拉起 Flow 专用浏览器，确保随时可接单
+            setTimeout(() => { void openFlowBrowserTabs(); }, 2500);
+        }
+    } else if (isPoolBootstrap && currentServerUrl) {
+        console.log(`[号池向导] 正在自动拉起 Flow 浏览器与一键入池页 (${currentServerUrl}/pool-enroll)...`);
+        setTimeout(() => { void openFlowBrowserTabs(currentServerUrl); }, 1500);
     } else {
         console.log("[等待登录] 请在浏览器打开 CallGM 并登录账号，本机客户端将自动连接服务器...");
     }
