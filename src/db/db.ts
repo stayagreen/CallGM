@@ -201,6 +201,7 @@ db.exec(`
     type TEXT NOT NULL DEFAULT 'image',
     name TEXT NOT NULL,
     prompt TEXT NOT NULL,
+    media_json TEXT NOT NULL DEFAULT '[]',
     sort_order INTEGER DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -208,6 +209,27 @@ db.exec(`
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS idx_prompt_templates_user_type ON prompt_templates(user_id, type, sort_order);
+`);
+
+try {
+  db.exec(`ALTER TABLE prompt_templates ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'`);
+} catch (e) {}
+
+// System-wide default prompt templates (managed exclusively by admins, visible to all users)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS system_prompt_templates (
+    id TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'image',
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    media_json TEXT NOT NULL DEFAULT '[]',
+    sort_order INTEGER DEFAULT 0,
+    created_by INTEGER,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (type, id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_system_prompt_templates_type ON system_prompt_templates(type, sort_order);
 `);
 
 // Bootstrap admin user

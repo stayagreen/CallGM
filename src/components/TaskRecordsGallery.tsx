@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  BookMarked,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -27,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, type FlowDownloadResolution } from '../lib/flowVideoDownload';
+import type { PromptMediaItem, PromptTemplateType } from '../types/promptLibrary';
 
 export interface RecordTask {
   id: string;
@@ -87,6 +89,7 @@ interface TaskRecordsGalleryProps {
   onViewImage: (url: string) => void;
   onViewVideo?: (url: string) => void;
   onImportTask?: (task: RecordTask) => void;
+  onSaveAsPrompt?: (payload: { type: PromptTemplateType; prompt: string; media: PromptMediaItem[] }) => void;
   onImportVideoRenderJob?: (job: RecordJob) => void;
   onBatch4GridImport?: (job: RecordJob) => void;
   getCustomCoverSrc?: (job: RecordJob) => string;
@@ -230,6 +233,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
   onViewImage,
   onViewVideo,
   onImportTask,
+  onSaveAsPrompt,
   onImportVideoRenderJob,
   onBatch4GridImport,
   getCustomCoverSrc,
@@ -1433,7 +1437,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                           </span>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {t.prompt && (
                             <button
                               type="button"
@@ -1442,6 +1446,73 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                             >
                               {copiedKey === copyId ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
                               {copiedKey === copyId ? '已复制' : '复制提示词'}
+                            </button>
+                          )}
+                          {onSaveAsPrompt && t.prompt && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const packedMedia: PromptMediaItem[] = [];
+                                const seenUrls = new Set<string>();
+                                const pushMedia = (item: PromptMediaItem) => {
+                                  if (!item.url || seenUrls.has(item.url)) return;
+                                  if (
+                                    !item.url.startsWith('/downloads/') &&
+                                    !item.url.startsWith('/uploads/')
+                                  ) {
+                                    return;
+                                  }
+                                  seenUrls.add(item.url);
+                                  packedMedia.push(item);
+                                };
+
+                                itemFiles.forEach((f, fIdx) => {
+                                  if (isAiVideo) {
+                                    const cleanVid = f.replace(/^downloads\/videos\//, '').replace(/^\/+/, '');
+                                    pushMedia({
+                                      id: `rec_vid_${Date.now()}_${fIdx}`,
+                                      kind: 'video',
+                                      url: `/downloads/videos/${cleanVid}`,
+                                      thumbnailUrl: `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}`,
+                                      role: 'example',
+                                    });
+                                  } else {
+                                    const cleanImg = f.replace(/^downloads\//, '').replace(/^\/+/, '');
+                                    pushMedia({
+                                      id: `rec_img_${Date.now()}_${fIdx}`,
+                                      kind: 'image',
+                                      url: `/downloads/${cleanImg}`,
+                                      thumbnailUrl: `/api/thumbnails/downloads/${cleanImg}`,
+                                      role: 'example',
+                                    });
+                                  }
+                                });
+
+                                (t.images || []).forEach((imgUrl, imgIdx) => {
+                                  if (typeof imgUrl !== 'string') return;
+                                  const normalized = imgUrl.startsWith('/')
+                                    ? imgUrl
+                                    : imgUrl.startsWith('uploads/') || imgUrl.startsWith('downloads/')
+                                      ? `/${imgUrl}`
+                                      : '';
+                                  if (!normalized) return;
+                                  pushMedia({
+                                    id: `rec_ref_${Date.now()}_${imgIdx}`,
+                                    kind: 'image',
+                                    url: normalized,
+                                    role: 'reference',
+                                  });
+                                });
+
+                                onSaveAsPrompt({
+                                  type: isAiVideo ? 'ai_video' : 'image',
+                                  prompt: t.prompt,
+                                  media: packedMedia,
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 rounded-lg transition cursor-pointer whitespace-nowrap"
+                            >
+                              <BookMarked size={13} /> 存为提示词
                             </button>
                           )}
                           {onImportTask && (

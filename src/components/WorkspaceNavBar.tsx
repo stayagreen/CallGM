@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  BookMarked,
   Chrome,
   Clapperboard,
   Film,
@@ -27,6 +28,7 @@ export type WorkspaceTab =
   | 'ai_video_records'
   | 'gallery'
   | 'video_gallery'
+  | 'prompt_library'
   | 'users'
   | 'proxy'
   | 'workers'
@@ -61,7 +63,7 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
 }) => {
   const isCreationActive = ['tasks', 'video_tasks', 'ai_video_tasks'].includes(activeTab);
   const isRecordsActive = ['records', 'video_records', 'ai_video_records'].includes(activeTab);
-  const isLibraryActive = ['gallery', 'video_gallery'].includes(activeTab);
+  const isLibraryActive = ['gallery', 'video_gallery', 'prompt_library'].includes(activeTab);
   const isXhsActive = activeTab === 'xhs_notes';
 
   return (
@@ -395,6 +397,24 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
               }`}
             />
             <span>视频库</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectTab('prompt_library')}
+            className={`group inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
+              activeTab === 'prompt_library'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'text-slate-700 hover:bg-white hover:text-amber-700 hover:shadow-xs'
+            }`}
+          >
+            <BookMarked
+              size={14}
+              className={`transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:scale-110 ${
+                activeTab === 'prompt_library' ? 'text-white' : 'text-amber-600'
+              }`}
+            />
+            <span>提示词库</span>
           </button>
         </div>
 

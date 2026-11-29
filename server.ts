@@ -2385,23 +2385,299 @@ async function startServer() {
   const resolveTemplateType = (typeParam: unknown): 'image' | 'ai_video' =>
     String(typeParam || '').trim() === 'ai_video' ? 'ai_video' : 'image';
 
-  // Per-account prompt templates API (isolated strictly by authenticated user_id + type)
+  const resolveTemplateScope = (scopeParam: unknown): 'personal' | 'system' =>
+    String(scopeParam || '').trim() === 'system' ? 'system' : 'personal';
+
+  const isSafeAppMediaUrl = (rawUrl: unknown): rawUrl is string => {
+    if (typeof rawUrl !== 'string') return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 600) return false;
+    if (trimmed.includes('..') || trimmed.includes('\\') || /[\r\n\0]/.test(trimmed)) return false;
+    return (
+      trimmed.startsWith('/uploads/') ||
+      trimmed.startsWith('/downloads/') ||
+      trimmed.startsWith('/api/thumbnails/')
+    );
+  };
+
+  interface SanitizedPromptMedia {
+    id: string;
+    kind: 'image' | 'video';
+    url: string;
+    thumbnailUrl?: string;
+    role: 'example' | 'reference';
+  }
+
+  const sanitizePromptMedia = (rawMedia: unknown): SanitizedPromptMedia[] => {
+    if (!Array.isArray(rawMedia)) return [];
+    const result: SanitizedPromptMedia[] = [];
+    const seenUrls = new Set<string>();
+    for (let i = 0; i < Math.min(rawMedia.length, 20); i++) {
+      const item = rawMedia[i];
+      if (!item || typeof item !== 'object') continue;
+      if (!isSafeAppMediaUrl(item.url)) continue;
+      const cleanUrl = item.url.trim();
+      if (seenUrls.has(cleanUrl)) continue;
+      seenUrls.add(cleanUrl);
+      const kind: 'image' | 'video' = item.kind === 'video' ? 'video' : 'image';
+      const role: 'example' | 'reference' = item.role === 'reference' ? 'reference' : 'example';
+      const id = typeof item.id === 'string' && item.id.trim()
+        ? item.id.trim().slice(0, 80)
+        : `m_${Date.now()}_${i}`;
+      const sanitizedItem: SanitizedPromptMedia = { id, kind, url: cleanUrl, role };
+      if (isSafeAppMediaUrl(item.thumbnailUrl)) {
+        sanitizedItem.thumbnailUrl = item.thumbnailUrl.trim();
+      }
+      result.push(sanitizedItem);
+    }
+    return result;
+  };
+
+  const parseMediaJson = (raw: unknown): SanitizedPromptMedia[] => {
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    try {
+      return sanitizePromptMedia(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  };
+
+  const formatTemplateRow = (row: any, scope: 'personal' | 'system') => ({
+    id: String(row.id),
+    type: resolveTemplateType(row.type),
+    name: String(row.name || ''),
+    prompt: String(row.prompt || ''),
+    media: parseMediaJson(row.media_json),
+    scope,
+    isSystem: scope === 'system',
+    updatedAt: row.updated_at || row.created_at || undefined,
+  });
+
+  // Prompt Library API: returns authenticated user's personal templates + global system default templates
   app.get('/api/templates', requireAuth, (req: any, res) => {
     try {
       const userId = Number(req.session.user?.id);
       if (!Number.isInteger(userId) || userId <= 0) {
         return res.status(401).json({ error: 'Unauthorized' });
       }
-      const templateType = resolveTemplateType(req.query.type);
-      const rows = db.prepare(
-        'SELECT id, name, prompt FROM prompt_templates WHERE user_id = ? AND type = ? ORDER BY sort_order ASC, rowid ASC'
-      ).all(userId, templateType);
-      res.json(rows);
+      const rawType = String(req.query.type || '').trim();
+      const loadAllTypes = rawType === 'all';
+      const templateType = resolveTemplateType(rawType);
+
+      const personalRows = loadAllTypes
+        ? db.prepare(
+            'SELECT id, type, name, prompt, media_json, created_at, updated_at FROM prompt_templates WHERE user_id = ? ORDER BY updated_at DESC, sort_order ASC, rowid DESC'
+          ).all(userId)
+        : db.prepare(
+            'SELECT id, type, name, prompt, media_json, created_at, updated_at FROM prompt_templates WHERE user_id = ? AND type = ? ORDER BY updated_at DESC, sort_order ASC, rowid DESC'
+          ).all(userId, templateType);
+
+      const systemRows = loadAllTypes
+        ? db.prepare(
+            'SELECT id, type, name, prompt, media_json, created_at, updated_at FROM system_prompt_templates ORDER BY updated_at DESC, sort_order ASC, rowid DESC'
+          ).all()
+        : db.prepare(
+            'SELECT id, type, name, prompt, media_json, created_at, updated_at FROM system_prompt_templates WHERE type = ? ORDER BY updated_at DESC, sort_order ASC, rowid DESC'
+          ).all(templateType);
+
+      const personal = (personalRows as any[]).map((r) => formatTemplateRow(r, 'personal'));
+      const system = (systemRows as any[]).map((r) => formatTemplateRow(r, 'system'));
+      res.json([...personal, ...system]);
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Failed to load templates' });
     }
   });
 
+  // Upsert a single prompt template (personal for any logged-in user; system strictly for admins)
+  app.post('/api/templates/item', requireAuth, (req: any, res) => {
+    try {
+      const sessionUser = req.session.user;
+      const userId = Number(sessionUser?.id);
+      const isAdmin = sessionUser?.role === 'admin';
+      if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+
+      const body = req.body || {};
+      const targetScope = resolveTemplateScope(body.scope);
+      const previousScope = body.previousScope ? resolveTemplateScope(body.previousScope) : targetScope;
+      const targetType = resolveTemplateType(body.type);
+      const previousType = body.previousType ? resolveTemplateType(body.previousType) : targetType;
+
+      if ((targetScope === 'system' || previousScope === 'system') && !isAdmin) {
+        return res.status(403).json({ error: '仅管理员可维护系统默认提示词库' });
+      }
+
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 200) : '';
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 20000) : '';
+      if (!name || !prompt) {
+        return res.status(400).json({ error: '提示词名称和内容不能为空' });
+      }
+
+      const id = typeof body.id === 'string' && body.id.trim()
+        ? body.id.trim().slice(0, 100)
+        : `tpl_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const media = sanitizePromptMedia(body.media);
+      const mediaJson = JSON.stringify(media);
+
+      const upsertTx = db.transaction(() => {
+        if (body.id && (previousScope !== targetScope || previousType !== targetType)) {
+          if (previousScope === 'system') {
+            db.prepare('DELETE FROM system_prompt_templates WHERE type = ? AND id = ?').run(previousType, id);
+          } else {
+            db.prepare('DELETE FROM prompt_templates WHERE user_id = ? AND type = ? AND id = ?').run(userId, previousType, id);
+          }
+        }
+
+        if (targetScope === 'system') {
+          db.prepare(`
+            INSERT INTO system_prompt_templates (id, type, name, prompt, media_json, created_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(type, id) DO UPDATE SET
+              name = excluded.name,
+              prompt = excluded.prompt,
+              media_json = excluded.media_json,
+              updated_at = CURRENT_TIMESTAMP
+          `).run(id, targetType, name, prompt, mediaJson, userId);
+        } else {
+          db.prepare(`
+            INSERT INTO prompt_templates (id, user_id, type, name, prompt, media_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id, type, id) DO UPDATE SET
+              name = excluded.name,
+              prompt = excluded.prompt,
+              media_json = excluded.media_json,
+              updated_at = CURRENT_TIMESTAMP
+          `).run(id, userId, targetType, name, prompt, mediaJson);
+        }
+      });
+
+      upsertTx();
+
+      const savedRow = targetScope === 'system'
+        ? db.prepare('SELECT id, type, name, prompt, media_json, created_at, updated_at FROM system_prompt_templates WHERE type = ? AND id = ?').get(targetType, id)
+        : db.prepare('SELECT id, type, name, prompt, media_json, created_at, updated_at FROM prompt_templates WHERE user_id = ? AND type = ? AND id = ?').get(userId, targetType, id);
+
+      res.json({ success: true, template: formatTemplateRow(savedRow, targetScope) });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Failed to save prompt template' });
+    }
+  });
+
+  // Delete a single prompt template (personal by owner; system strictly by admin)
+  app.delete('/api/templates/item/:id', requireAuth, (req: any, res) => {
+    try {
+      const sessionUser = req.session.user;
+      const userId = Number(sessionUser?.id);
+      const isAdmin = sessionUser?.role === 'admin';
+      if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+
+      const id = String(req.params.id || '').trim().slice(0, 100);
+      if (!id) {
+        return res.status(400).json({ error: 'Invalid template id' });
+      }
+      const scope = resolveTemplateScope(req.query.scope);
+      const templateType = resolveTemplateType(req.query.type);
+
+      if (scope === 'system') {
+        if (!isAdmin) {
+          return res.status(403).json({ error: '仅管理员可删除系统默认提示词' });
+        }
+        db.prepare('DELETE FROM system_prompt_templates WHERE type = ? AND id = ?').run(templateType, id);
+      } else {
+        db.prepare('DELETE FROM prompt_templates WHERE user_id = ? AND type = ? AND id = ?').run(userId, templateType, id);
+      }
+      res.json({ success: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Failed to delete prompt template' });
+    }
+  });
+
+  // Upload example image or video for a prompt template
+  app.post('/api/templates/upload-media', requireAuth, express.json({ limit: '150mb' }), (req: any, res) => {
+    try {
+      const sessionUser = req.session.user;
+      const userId = Number(sessionUser?.id);
+      const isAdmin = sessionUser?.role === 'admin';
+      if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+
+      const scope = resolveTemplateScope(req.body?.scope);
+      if (scope === 'system' && !isAdmin) {
+        return res.status(403).json({ error: '仅管理员可上传系统默认库素材' });
+      }
+
+      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+      const match = dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+      if (!match) {
+        return res.status(400).json({ error: '无效的文件格式，请上传图片或视频文件' });
+      }
+
+      const mime = match[1].toLowerCase();
+      const mimeToExt: Record<string, { ext: string; kind: 'image' | 'video'; maxBytes: number }> = {
+        'image/jpeg': { ext: '.jpg', kind: 'image', maxBytes: 20 * 1024 * 1024 },
+        'image/jpg': { ext: '.jpg', kind: 'image', maxBytes: 20 * 1024 * 1024 },
+        'image/png': { ext: '.png', kind: 'image', maxBytes: 20 * 1024 * 1024 },
+        'image/webp': { ext: '.webp', kind: 'image', maxBytes: 20 * 1024 * 1024 },
+        'image/gif': { ext: '.gif', kind: 'image', maxBytes: 20 * 1024 * 1024 },
+        'video/mp4': { ext: '.mp4', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+        'video/webm': { ext: '.webm', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+        'video/quicktime': { ext: '.mov', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+      };
+
+      const spec = mimeToExt[mime];
+      if (!spec) {
+        return res.status(400).json({ error: '仅支持 JPG/PNG/WebP/GIF 图片或 MP4/WebM/MOV 视频' });
+      }
+
+      const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+      if (buffer.length === 0 || buffer.length > spec.maxBytes) {
+        const limitMb = Math.round(spec.maxBytes / (1024 * 1024));
+        return res.status(400).json({ error: `文件大小超出限制（上限 ${limitMb}MB）` });
+      }
+
+      const promptExamplesRoot = path.resolve(uploadsDir, 'prompt_examples');
+      const scopeFolder = scope === 'system' ? 'system' : `user_${userId}`;
+      const targetDir = path.resolve(promptExamplesRoot, scopeFolder);
+      if (!targetDir.startsWith(promptExamplesRoot + path.sep)) {
+        return res.status(400).json({ error: 'Invalid upload directory' });
+      }
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+
+      const fileName = `${spec.kind}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${spec.ext}`;
+      const resolvedFilePath = path.resolve(targetDir, fileName);
+      if (!resolvedFilePath.startsWith(targetDir + path.sep)) {
+        return res.status(400).json({ error: 'Invalid file path' });
+      }
+
+      fs.writeFileSync(resolvedFilePath, buffer);
+      const url = `/uploads/prompt_examples/${scopeFolder}/${fileName}`;
+      const thumbnailUrl = spec.kind === 'image'
+        ? `/api/thumbnails/uploads/prompt_examples/${scopeFolder}/${fileName}`
+        : undefined;
+
+      res.json({
+        success: true,
+        media: {
+          id: `m_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          kind: spec.kind,
+          url,
+          thumbnailUrl,
+          role: 'example',
+        },
+      });
+    } catch (e: any) {
+      console.error('[Prompt Media Upload] Failed:', e);
+      res.status(500).json({ error: e?.message || '上传示例文件失败' });
+    }
+  });
+
+  // Legacy bulk personal template save endpoint (kept compatible, preserves media_json)
   app.post('/api/templates', requireAuth, (req: any, res) => {
     try {
       const userId = Number(req.session.user?.id);
@@ -2413,9 +2689,10 @@ async function startServer() {
       }
       const templateType = resolveTemplateType(req.query.type);
       const seenIds = new Set<string>();
-      const sanitized: Array<{ id: string; name: string; prompt: string }> = [];
+      const sanitized: Array<{ id: string; name: string; prompt: string; media: SanitizedPromptMedia[] }> = [];
       for (let i = 0; i < Math.min(req.body.length, 500); i++) {
         const raw = req.body[i];
+        if (raw?.isSystem || raw?.scope === 'system') continue;
         const name = typeof raw?.name === 'string' ? raw.name.trim().slice(0, 200) : '';
         const prompt = typeof raw?.prompt === 'string' ? raw.prompt.trim().slice(0, 20000) : '';
         if (!name || !prompt) continue;
@@ -2426,20 +2703,28 @@ async function startServer() {
           id = `${id}_${i}`;
         }
         seenIds.add(id);
-        sanitized.push({ id, name, prompt });
+        sanitized.push({ id, name, prompt, media: sanitizePromptMedia(raw?.media) });
       }
 
-      const replaceUserTemplates = db.transaction((items: Array<{ id: string; name: string; prompt: string }>) => {
+      const replaceUserTemplates = db.transaction((items: Array<{ id: string; name: string; prompt: string; media: SanitizedPromptMedia[] }>) => {
         db.prepare('DELETE FROM prompt_templates WHERE user_id = ? AND type = ?').run(userId, templateType);
         const insertStmt = db.prepare(
-          'INSERT INTO prompt_templates (id, user_id, type, name, prompt, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
+          'INSERT INTO prompt_templates (id, user_id, type, name, prompt, media_json, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
         );
         items.forEach((item, index) => {
-          insertStmt.run(item.id, userId, templateType, item.name, item.prompt, index);
+          insertStmt.run(item.id, userId, templateType, item.name, item.prompt, JSON.stringify(item.media), index);
         });
       });
       replaceUserTemplates(sanitized);
-      res.json({ success: true, templates: sanitized });
+      res.json({
+        success: true,
+        templates: sanitized.map((item) => ({
+          ...item,
+          type: templateType,
+          scope: 'personal',
+          isSystem: false,
+        })),
+      });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Failed to save templates' });
     }

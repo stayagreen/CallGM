@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Plus, Minus, Trash2, Upload, Settings, X, History, Image as ImageIcon, Download, ExternalLink, List as ListIcon, CheckCircle2, Clock, PlayCircle, Edit2, Camera, ChevronDown, ChevronUp, Film, Scissors, Mic, MicOff, Paintbrush, Target, Sparkles, Crop, Share2, Calendar, Link, Eye, User, Chrome, FolderPlus, Folder, Search, Music, Cpu, CheckSquare, Square, Grid } from 'lucide-react';
+import { Plus, Minus, Trash2, Upload, Settings, X, History, Image as ImageIcon, Download, ExternalLink, List as ListIcon, CheckCircle2, Clock, PlayCircle, Edit2, Camera, ChevronDown, ChevronUp, Film, Scissors, Mic, MicOff, Paintbrush, Target, Sparkles, Crop, Share2, Calendar, Link, Eye, User, Chrome, FolderPlus, Folder, Search, Music, Cpu, CheckSquare, Square, Grid, BookMarked, LayoutGrid } from 'lucide-react';
 import ImageEditor from './ImageEditor';
 import VideoEditor, { VideoTask } from './VideoEditor';
 import { renderVideoClientSide } from './clientRenderer';
@@ -12,8 +12,12 @@ import { XhsPhonePreview } from './components/XhsPhonePreview';
 import { AiVideoPoolMonitor } from './components/AiVideoPoolMonitor';
 import { PoolEnrollPage } from './components/PoolEnrollPage';
 import { TaskRecordsGallery } from './components/TaskRecordsGallery';
-import { WorkspaceNavBar } from './components/WorkspaceNavBar';
+import { WorkspaceNavBar, type WorkspaceTab } from './components/WorkspaceNavBar';
+import { PromptLibrary } from './components/PromptLibrary';
+import { PromptEditorModal } from './components/PromptEditorModal';
+import { PromptPickerModal } from './components/PromptPickerModal';
 import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
+import type { PromptDraftInput, PromptMediaItem, PromptTemplate, PromptTemplateScope, PromptTemplateType } from './types/promptLibrary';
 
 // Shared type interfaces
 interface Task {
@@ -73,11 +77,7 @@ interface GalleryAsset {
   isPublished?: number;
 }
 
-interface Template {
-  id: string;
-  name: string;
-  prompt: string;
-}
+// PromptTemplate type is imported from ./types/promptLibrary
 
 interface HistoryItem {
   id: string;
@@ -1060,11 +1060,15 @@ function MainApp() {
   const [aiVideoTasks, setAiVideoTasks] = useState<Task[]>([]);
   const [activeAiVideoTaskId, setActiveAiVideoTaskId] = useState<string>('');
   const [showAddTaskMenu, setShowAddTaskMenu] = useState(false);
-  const [templates, setTemplates] = useState<Template[]>([]);
-  const [aiVideoTemplates, setAiVideoTemplates] = useState<Template[]>([]);
-  const [showTemplateModal, setShowTemplateModal] = useState(false);
-  const [templateModalScope, setTemplateModalScope] = useState<'image' | 'ai_video'>('image');
-  const [activeTab, setActiveTab] = useState<'tasks' | 'video_tasks' | 'ai_video_tasks' | 'records' | 'video_records' | 'ai_video_records' | 'gallery' | 'video_gallery' | 'users' | 'proxy' | 'workers' | 'xhs_notes'>('tasks');
+  const [allPromptTemplates, setAllPromptTemplates] = useState<PromptTemplate[]>([]);
+  const [isPromptLibraryLoading, setIsPromptLibraryLoading] = useState(false);
+  const [promptPickerType, setPromptPickerType] = useState<PromptTemplateType | null>(null);
+  const [promptEditorDraft, setPromptEditorDraft] = useState<PromptDraftInput | null>(null);
+  const [promptEditorTitle, setPromptEditorTitle] = useState<string | undefined>(undefined);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('tasks');
+
+  const templates = allPromptTemplates.filter((t) => t.type === 'image');
+  const aiVideoTemplates = allPromptTemplates.filter((t) => t.type === 'ai_video');
   const [xhsNotesList, setXhsNotesList] = useState<any[]>([]);
   const [xhsSearchText, setXhsSearchText] = useState('');
   const [xhsSelectedUser, setXhsSelectedUser] = useState('全部');
@@ -1938,48 +1942,175 @@ function MainApp() {
     fetch('/api/config').then(res => res.json()).then(data => setSystemConfig(data)).catch(() => {});
   }, []);
 
-  useEffect(() => {
+  const fetchPromptTemplates = async () => {
     if (!user?.id) {
-      setTemplates([]);
-      setAiVideoTemplates([]);
+      setAllPromptTemplates([]);
       return;
     }
-    let cancelled = false;
-    fetch('/api/templates')
-      .then(res => (res.ok ? res.json() : []))
-      .then(data => { if (!cancelled) setTemplates(Array.isArray(data) ? data : []); })
-      .catch(() => { if (!cancelled) setTemplates([]); });
-    fetch('/api/templates?type=ai_video')
-      .then(res => (res.ok ? res.json() : []))
-      .then(data => { if (!cancelled) setAiVideoTemplates(Array.isArray(data) ? data : []); })
-      .catch(() => { if (!cancelled) setAiVideoTemplates([]); });
-    return () => { cancelled = true; };
-  }, [user?.id]);
-
-  const saveTemplates = async (newTemplates: Template[]) => {
-    setTemplates(newTemplates);
-    const res = await fetch('/api/templates', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newTemplates)
-    });
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (Array.isArray(data?.templates)) setTemplates(data.templates);
+    setIsPromptLibraryLoading(true);
+    try {
+      const res = await fetch('/api/templates?type=all');
+      if (res.ok) {
+        const data = await res.json();
+        setAllPromptTemplates(Array.isArray(data) ? data : []);
+      } else {
+        setAllPromptTemplates([]);
+      }
+    } catch {
+      setAllPromptTemplates([]);
+    } finally {
+      setIsPromptLibraryLoading(false);
     }
   };
 
-  const saveAiVideoTemplates = async (newTemplates: Template[]) => {
-    setAiVideoTemplates(newTemplates);
-    const res = await fetch('/api/templates?type=ai_video', {
+  useEffect(() => {
+    if (!user?.id) {
+      setAllPromptTemplates([]);
+      return;
+    }
+    fetchPromptTemplates();
+  }, [user?.id]);
+
+  const handleSavePromptTemplateItem = async (draft: PromptDraftInput) => {
+    const res = await fetch('/api/templates/item', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newTemplates)
+      body: JSON.stringify(draft),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload?.error || '保存提示词失败');
+    }
+    await fetchPromptTemplates();
+  };
+
+  const handleDeletePromptTemplateItem = async (tpl: PromptTemplate) => {
+    const params = new URLSearchParams({
+      type: tpl.type,
+      scope: tpl.scope,
+    });
+    const res = await fetch(`/api/templates/item/${encodeURIComponent(tpl.id)}?${params.toString()}`, {
+      method: 'DELETE',
     });
     if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (Array.isArray(data?.templates)) setAiVideoTemplates(data.templates);
+      setAllPromptTemplates((prev) =>
+        prev.filter((item) => !(item.id === tpl.id && item.type === tpl.type && item.scope === tpl.scope))
+      );
     }
+  };
+
+  const handleForkPromptToPersonal = async (tpl: PromptTemplate) => {
+    await handleSavePromptTemplateItem({
+      type: tpl.type,
+      scope: 'personal',
+      name: `${tpl.name}（副本）`,
+      prompt: tpl.prompt,
+      media: tpl.media || [],
+    });
+  };
+
+  const handleApplyPromptTemplate = (
+    tpl: PromptTemplate,
+    includeReferenceImages: boolean,
+    mode: 'active' | 'from_library'
+  ) => {
+    const refImageUrls = includeReferenceImages
+      ? (tpl.media || [])
+          .filter((m) => m.kind === 'image' && m.role === 'reference')
+          .map((m) => m.url)
+      : [];
+
+    if (tpl.type === 'ai_video') {
+      if (mode === 'active' && activeAiVideoTask) {
+        const mergedImages = refImageUrls.length > 0
+          ? Array.from(new Set([...(activeAiVideoTask.images || []), ...refImageUrls])).slice(0, 10)
+          : activeAiVideoTask.images;
+        updateAiVideoTask({
+          prompt: tpl.prompt,
+          ...(refImageUrls.length > 0 ? { images: mergedImages } : {}),
+        });
+        return;
+      }
+
+      const emptyDraft = aiVideoTasks.find((t) => !t.prompt.trim() && (!t.images || t.images.length === 0));
+      if (emptyDraft) {
+        setAiVideoTasks(
+          aiVideoTasks.map((t) =>
+            t.id === emptyDraft.id
+              ? { ...t, prompt: tpl.prompt, images: refImageUrls.slice(0, 10) }
+              : t
+          )
+        );
+        setActiveAiVideoTaskId(emptyDraft.id);
+      } else {
+        const newTask: Task = {
+          id: Date.now().toString(),
+          prompt: tpl.prompt,
+          images: refImageUrls.slice(0, 10),
+          count: 1,
+          download: true,
+          aspectRatio: '9:16',
+          resolution: '720p',
+          downloadResolution: DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
+          duration: 5,
+        };
+        setAiVideoTasks([...aiVideoTasks, newTask]);
+        setActiveAiVideoTaskId(newTask.id);
+      }
+      setActiveTab('ai_video_tasks');
+      return;
+    }
+
+    if (mode === 'active' && activeTask) {
+      const mergedImages = refImageUrls.length > 0
+        ? Array.from(new Set([...(activeTask.images || []), ...refImageUrls])).slice(0, 10)
+        : activeTask.images;
+      updateTask({
+        prompt: tpl.prompt,
+        ...(refImageUrls.length > 0 ? { images: mergedImages } : {}),
+      });
+      return;
+    }
+
+    const emptyDraft = tasks.find((t) => !t.prompt.trim() && (!t.images || t.images.length === 0));
+    if (emptyDraft) {
+      setTasks(
+        tasks.map((t) =>
+          t.id === emptyDraft.id
+            ? { ...t, prompt: tpl.prompt, images: refImageUrls.slice(0, 10) }
+            : t
+        )
+      );
+      setActiveTaskId(emptyDraft.id);
+    } else {
+      const newTask: Task = {
+        id: Date.now().toString(),
+        prompt: tpl.prompt,
+        images: refImageUrls.slice(0, 10),
+        count: 1,
+        download: true,
+      };
+      setTasks([...tasks, newTask]);
+      setActiveTaskId(newTask.id);
+    }
+    setActiveTab('tasks');
+  };
+
+  const handleOpenSaveRecordAsPrompt = (payload: {
+    type: PromptTemplateType;
+    prompt: string;
+    media: PromptMediaItem[];
+  }) => {
+    const firstLine = (payload.prompt || '').split(/\r?\n/)[0]?.trim() || '';
+    const suggestedName = firstLine.length > 18 ? `${firstLine.slice(0, 18)}...` : firstLine || '新建提示词';
+    setPromptEditorTitle('从任务记录存为提示词');
+    setPromptEditorDraft({
+      type: payload.type,
+      scope: 'personal',
+      name: suggestedName,
+      prompt: payload.prompt,
+      media: payload.media || [],
+    });
   };
 
   const fetchJobs = async () => {
@@ -2441,6 +2572,7 @@ function MainApp() {
   useEffect(() => {
     if (activeTab === 'gallery' || activeTab === 'video_tasks' || activeTab === 'ai_video_tasks') fetchGallery();
     if (activeTab === 'video_gallery') fetchVideoGallery();
+    if (activeTab === 'prompt_library') fetchPromptTemplates();
     if (activeTab === 'xhs_notes') fetchXhsNotes();
     return () => {
       if (videoResPollTimerRef.current) {
@@ -2940,7 +3072,7 @@ function MainApp() {
       images: [],
       count: 1,
       download: true,
-      aspectRatio: '16:9',
+      aspectRatio: '9:16',
       resolution: '720p',
       downloadResolution: DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
       duration: 5
@@ -3918,13 +4050,49 @@ function MainApp() {
       ) : (
       <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
         <div className="mb-6">
-          <label className="block mb-2 font-semibold text-gray-700">生图提示词模板：</label>
-          <div className="flex gap-2">
-            <select className="flex-grow p-3 border border-gray-200 rounded-xl bg-gray-50" onChange={(e) => updateTask({ prompt: e.target.value })}>
-              <option value="">-- 选择生图模板 --</option>
-              {templates.map(t => <option key={t.id} value={t.prompt}>{t.name}</option>)}
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <label className="font-semibold text-gray-700">生图提示词模板：</label>
+            <button
+              type="button"
+              onClick={() => setActiveTab('prompt_library')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:text-amber-800 cursor-pointer"
+            >
+              <BookMarked size={13} />
+              前往提示词库维护
+            </button>
+          </div>
+          <div className="flex flex-wrap sm:flex-nowrap gap-2">
+            <button
+              type="button"
+              onClick={() => setPromptPickerType('image')}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 font-semibold text-sm transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <LayoutGrid size={16} />
+              按图选词 ({templates.length})
+            </button>
+            <select
+              className="flex-grow min-w-[180px] p-3 border border-gray-200 rounded-xl bg-gray-50 text-sm"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) updateTask({ prompt: e.target.value });
+              }}
+            >
+              <option value="">-- 快速下拉选择生图模板 --</option>
+              {templates.some((t) => !t.isSystem) && (
+                <optgroup label="我的提示词">
+                  {templates.filter((t) => !t.isSystem).map((t) => (
+                    <option key={`p_${t.id}`} value={t.prompt}>{t.name}</option>
+                  ))}
+                </optgroup>
+              )}
+              {templates.some((t) => t.isSystem) && (
+                <optgroup label="系统默认库">
+                  {templates.filter((t) => t.isSystem).map((t) => (
+                    <option key={`s_${t.id}`} value={t.prompt}>{t.name}</option>
+                  ))}
+                </optgroup>
+              )}
             </select>
-            <button onClick={() => { setTemplateModalScope('image'); setShowTemplateModal(true); }} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200" title="管理生图提示词模板"><Settings size={20}/></button>
           </div>
         </div>
 
@@ -4104,13 +4272,49 @@ function MainApp() {
           ) : (
             <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
               <div className="mb-6">
-                <label className="block mb-2 font-semibold text-gray-700">AI 视频提示词模板：</label>
-                <div className="flex gap-2">
-                  <select className="flex-grow p-3 border border-gray-200 rounded-xl bg-gray-50" onChange={(e) => updateAiVideoTask({ prompt: e.target.value })}>
-                    <option value="">-- 选择 AI 视频模板 --</option>
-                    {aiVideoTemplates.map(t => <option key={t.id} value={t.prompt}>{t.name}</option>)}
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <label className="font-semibold text-gray-700">AI 视频提示词模板：</label>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('prompt_library')}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:text-amber-800 cursor-pointer"
+                  >
+                    <BookMarked size={13} />
+                    前往提示词库维护
+                  </button>
+                </div>
+                <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPromptPickerType('ai_video')}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 font-semibold text-sm transition cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <LayoutGrid size={16} />
+                    按图选词 ({aiVideoTemplates.length})
+                  </button>
+                  <select
+                    className="flex-grow min-w-[180px] p-3 border border-gray-200 rounded-xl bg-gray-50 text-sm"
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) updateAiVideoTask({ prompt: e.target.value });
+                    }}
+                  >
+                    <option value="">-- 快速下拉选择 AI 视频模板 --</option>
+                    {aiVideoTemplates.some((t) => !t.isSystem) && (
+                      <optgroup label="我的提示词">
+                        {aiVideoTemplates.filter((t) => !t.isSystem).map((t) => (
+                          <option key={`p_${t.id}`} value={t.prompt}>{t.name}</option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {aiVideoTemplates.some((t) => t.isSystem) && (
+                      <optgroup label="系统默认库">
+                        {aiVideoTemplates.filter((t) => t.isSystem).map((t) => (
+                          <option key={`s_${t.id}`} value={t.prompt}>{t.name}</option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
-                  <button onClick={() => { setTemplateModalScope('ai_video'); setShowTemplateModal(true); }} className="p-3 bg-gray-100 rounded-xl hover:bg-gray-200" title="管理 AI 视频提示词模板"><Settings size={20}/></button>
                 </div>
               </div>
 
@@ -4229,12 +4433,12 @@ function MainApp() {
                 <label className="flex flex-col gap-1.5">
                   <span className="text-xs font-bold text-gray-500">画幅比例</span>
                   <select 
-                    value={activeAiVideoTask?.aspectRatio || '16:9'} 
+                    value={activeAiVideoTask?.aspectRatio || '9:16'} 
                     onChange={(e) => updateAiVideoTask({ aspectRatio: e.target.value as '16:9' | '9:16' })}
                     className="border border-gray-200 p-2.5 rounded-lg bg-white font-bold text-blue-600 outline-none focus:ring-2 focus:ring-blue-500"
                   >
-                    <option value="16:9">横屏 (16:9)</option>
                     <option value="9:16">竖屏 (9:16)</option>
+                    <option value="16:9">横屏 (16:9)</option>
                   </select>
                 </label>
 
@@ -4603,6 +4807,7 @@ function MainApp() {
           onBatchAction={handleBatchAction}
           onRefresh={fetchJobs}
           onViewImage={setViewingImage}
+          onSaveAsPrompt={handleOpenSaveRecordAsPrompt}
           onImportTask={(t) => {
             const newTask = { id: Date.now().toString(), prompt: t.prompt, images: t.images || [], count: 1, download: true };
             setTasks([...tasks, newTask]);
@@ -5941,6 +6146,7 @@ function MainApp() {
           onRefresh={fetchAiVideoJobs}
           onViewImage={setViewingImage}
           onViewVideo={setViewingVideo}
+          onSaveAsPrompt={handleOpenSaveRecordAsPrompt}
           onImportTask={(t) => {
             const newTask: Task = {
               id: Date.now().toString(),
@@ -5948,7 +6154,7 @@ function MainApp() {
               images: t.images || [],
               count: t.count || 1,
               download: true,
-              aspectRatio: t.aspectRatio || '16:9',
+              aspectRatio: t.aspectRatio || '9:16',
               resolution: t.resolution || '720p',
               downloadResolution: getFlowDownloadResolution(t.downloadResolution),
               duration: t.duration || 5
@@ -6047,7 +6253,7 @@ function MainApp() {
                         {job.tasks.map((t, idx) => (
                           <div key={idx} className="flex flex-col gap-1 rounded bg-gray-50 p-2 text-sm text-gray-500 sm:flex-row sm:items-baseline sm:gap-2">
                             <p className="min-w-0 truncate">任务 {idx + 1}: {t.prompt}</p>
-                            <span className="shrink-0 text-xs">{t.aspectRatio || '16:9'} · 下载 {getFlowDownloadResolution(t.downloadResolution)} · {t.duration || 5}秒</span>
+                            <span className="shrink-0 text-xs">{t.aspectRatio || '9:16'} · 下载 {getFlowDownloadResolution(t.downloadResolution)} · {t.duration || 5}秒</span>
                           </div>
                         ))}
                       </div>
@@ -6098,7 +6304,7 @@ function MainApp() {
                                 images: t.images || [],
                                 count: t.count || 1,
                                 download: true,
-                                aspectRatio: t.aspectRatio || '16:9',
+                                aspectRatio: t.aspectRatio || '9:16',
                                 resolution: t.resolution || '720p',
                                 downloadResolution: getFlowDownloadResolution(t.downloadResolution),
                                 duration: t.duration || 5
@@ -6143,7 +6349,7 @@ function MainApp() {
                         images: t.images || [],
                         count: t.count || 1,
                         download: true,
-                        aspectRatio: t.aspectRatio || '16:9',
+                        aspectRatio: t.aspectRatio || '9:16',
                         resolution: t.resolution || '720p',
                         downloadResolution: getFlowDownloadResolution(t.downloadResolution),
                         duration: t.duration || 5
@@ -7555,104 +7761,70 @@ function MainApp() {
         </div>
       )}
 
-      {showTemplateModal && (() => {
-        const isAiVideoScope = templateModalScope === 'ai_video';
-        const activeTemplateList = isAiVideoScope ? aiVideoTemplates : templates;
-        const saveActiveTemplates = isAiVideoScope ? saveAiVideoTemplates : saveTemplates;
-        return (
-          <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-            <div className="bg-white p-6 rounded-2xl shadow-xl w-full max-w-md">
-              <div className="flex justify-between items-center mb-3 pb-2 border-b">
-                <h2 className="text-lg font-bold text-gray-800">
-                  {isAiVideoScope ? 'AI 视频提示词模板管理' : '生图提示词模板管理'}
-                </h2>
-                <button type="button" onClick={() => setShowTemplateModal(false)} className="text-gray-400 hover:text-gray-600 cursor-pointer"><X size={20}/></button>
-              </div>
+      {activeTab === 'prompt_library' && (
+        <PromptLibrary
+          templates={allPromptTemplates}
+          isAdmin={user?.role === 'admin'}
+          isLoading={isPromptLibraryLoading}
+          onCreateNew={(defaultType, defaultScope) => {
+            setPromptEditorTitle(defaultScope === 'system' ? '新建系统默认提示词' : '新建提示词');
+            setPromptEditorDraft({
+              type: defaultType,
+              scope: user?.role === 'admin' ? defaultScope : 'personal',
+              name: '',
+              prompt: '',
+              media: [],
+            });
+          }}
+          onEditTemplate={(tpl) => {
+            setPromptEditorTitle(tpl.isSystem ? '编辑系统默认提示词' : '编辑提示词');
+            setPromptEditorDraft({
+              id: tpl.id,
+              type: tpl.type,
+              scope: tpl.scope,
+              previousType: tpl.type,
+              previousScope: tpl.scope,
+              name: tpl.name,
+              prompt: tpl.prompt,
+              media: tpl.media || [],
+            });
+          }}
+          onDeleteTemplate={handleDeletePromptTemplateItem}
+          onForkToPersonal={handleForkPromptToPersonal}
+          onUseTemplate={(tpl, includeRefImages) =>
+            handleApplyPromptTemplate(tpl, includeRefImages, 'from_library')
+          }
+          onViewImage={setViewingImage}
+          onViewVideo={setViewingVideo}
+        />
+      )}
 
-              <div className="flex gap-2 mb-4 bg-gray-100 p-1 rounded-xl">
-                <button
-                  type="button"
-                  onClick={() => setTemplateModalScope('image')}
-                  className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    !isAiVideoScope ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-600 hover:text-gray-800'
-                  }`}
-                >
-                  生图模板 ({templates.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTemplateModalScope('ai_video')}
-                  className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    isAiVideoScope ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-600 hover:text-gray-800'
-                  }`}
-                >
-                  AI 视频模板 ({aiVideoTemplates.length})
-                </button>
-              </div>
+      <PromptPickerModal
+        isOpen={promptPickerType !== null}
+        targetType={promptPickerType || 'image'}
+        templates={allPromptTemplates}
+        onClose={() => setPromptPickerType(null)}
+        onSelectPrompt={(tpl, includeRefImages) =>
+          handleApplyPromptTemplate(tpl, includeRefImages, 'active')
+        }
+        onOpenLibrary={() => setActiveTab('prompt_library')}
+      />
 
-              <div className="max-h-[35vh] overflow-y-auto pr-1 space-y-2 mb-4">
-                {activeTemplateList.length === 0 ? (
-                  <div className="text-center py-6 text-xs text-gray-400 bg-gray-50 rounded-xl border border-dashed border-gray-200">
-                    暂无{isAiVideoScope ? ' AI 视频' : '生图'}模板，请在下方添加
-                  </div>
-                ) : activeTemplateList.map(t => (
-                  <div key={t.id} className="flex flex-col p-3 bg-gray-50 rounded-xl border border-gray-100">
-                    <div className="flex justify-between items-center mb-1">
-                      <span className="font-semibold text-sm text-gray-700">{t.name}</span>
-                      <div className="flex gap-2">
-                        <button type="button" onClick={() => {
-                          const nameEl = document.getElementById('new-t-name') as HTMLInputElement;
-                          const promptEl = document.getElementById('new-t-prompt') as HTMLTextAreaElement;
-                          if (nameEl && promptEl) {
-                            nameEl.value = t.name;
-                            promptEl.value = t.prompt;
-                          }
-                          saveActiveTemplates(activeTemplateList.filter(x => x.id !== t.id));
-                        }} className="text-blue-500 hover:bg-blue-50 p-1 rounded-lg cursor-pointer"><Edit2 size={16}/></button>
-                        <button type="button" onClick={() => saveActiveTemplates(activeTemplateList.filter(x => x.id !== t.id))} className="text-red-500 hover:bg-red-50 p-1 rounded-lg cursor-pointer"><Trash2 size={16}/></button>
-                      </div>
-                    </div>
-                    <p className="text-xs text-gray-500 line-clamp-2">{t.prompt}</p>
-                  </div>
-                ))}
-              </div>
-
-              <div className="space-y-3 border-t pt-3">
-                <h3 className="text-xs font-bold text-gray-700">
-                  添加/修改{isAiVideoScope ? ' AI 视频' : '生图'}模板
-                </h3>
-                <input
-                  id="new-t-name"
-                  placeholder={isAiVideoScope ? '模板名称 (如: 灯具暖光推进镜头)' : '模板名称 (如: 小红书穿搭风)'}
-                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-blue-400"
-                />
-                <textarea
-                  id="new-t-prompt"
-                  placeholder={isAiVideoScope ? 'AI 视频提示词内容' : '生图提示词内容'}
-                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs h-20 outline-none focus:ring-2 focus:ring-blue-400 resize-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nameEl = document.getElementById('new-t-name') as HTMLInputElement;
-                    const promptEl = document.getElementById('new-t-prompt') as HTMLTextAreaElement;
-                    if (nameEl && promptEl && nameEl.value.trim() && promptEl.value.trim()) {
-                      saveActiveTemplates([...activeTemplateList, { id: Date.now().toString(), name: nameEl.value.trim(), prompt: promptEl.value.trim() }]);
-                      nameEl.value = '';
-                      promptEl.value = '';
-                    } else {
-                      alert('请完整填写名称和内容');
-                    }
-                  }}
-                  className="w-full py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-bold transition shadow-sm cursor-pointer"
-                >
-                  保存{isAiVideoScope ? ' AI 视频' : '生图'}模板
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+      <PromptEditorModal
+        isOpen={promptEditorDraft !== null}
+        isAdmin={user?.role === 'admin'}
+        initialDraft={promptEditorDraft}
+        modalTitle={promptEditorTitle}
+        galleryImages={galleryImages}
+        videoGallery={videoGallery}
+        onFetchGallery={fetchGallery}
+        onFetchVideoGallery={fetchVideoGallery}
+        onClose={() => {
+          setPromptEditorDraft(null);
+          setPromptEditorTitle(undefined);
+        }}
+        onSave={handleSavePromptTemplateItem}
+      />
 
       {editingXhsNote && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-[999]">
