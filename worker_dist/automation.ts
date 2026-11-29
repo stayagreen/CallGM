@@ -68,11 +68,37 @@ const getRandomTime = (min: number, max: number) => {
     return Math.floor(Math.random() * (max - min + 1) + min) * 1000;
 };
 
+function readJsonFileSafe(filePath: string): Record<string, any> {
+    if (!fs.existsSync(filePath)) return {};
+    try {
+        let raw = fs.readFileSync(filePath, 'utf-8');
+        let hadBom = false;
+        if (raw.charCodeAt(0) === 0xFEFF) {
+            raw = raw.slice(1);
+            hadBom = true;
+        }
+        if (raw.includes('\u0000')) {
+            raw = fs.readFileSync(filePath, 'utf16le').replace(/^\uFEFF/, '');
+            hadBom = true;
+        }
+        const parsed = JSON.parse(raw.trim() || '{}');
+        if (hadBom) {
+            try {
+                fs.writeFileSync(filePath, JSON.stringify(parsed, null, 2), 'utf-8');
+            } catch {}
+        }
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (e: any) {
+        console.warn(`[Config] ⚠️ 解析配置文件失败 (${filePath}): ${e?.message || e}`);
+        return {};
+    }
+}
+
 export async function getAutomationConfig() {
     const dataDir = path.join(__dirname, 'data');
     const configPath = path.join(dataDir, 'config.json');
     if (fs.existsSync(configPath)) {
-        const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        const config = readJsonFileSafe(configPath);
         console.log(`[Config] 📂 已加载本地配置文件: ${configPath}`);
         return config;
     }
@@ -80,10 +106,10 @@ export async function getAutomationConfig() {
     return {};
 }
 
-// 检查端口是否占用
+// 检查端口是否占用（优先检测 IPv4 127.0.0.1，避免 Windows 下 localhost 解析为 ::1 导致漏判）
 function isPortOpen(port: number): Promise<boolean> {
     return new Promise((resolve) => {
-        const server = net.createConnection({ port }, () => {
+        const server = net.createConnection({ host: '127.0.0.1', port }, () => {
             server.end();
             resolve(true);
         });
@@ -201,14 +227,14 @@ export async function ensureBrowserLaunched({ flow = false } = {}) {
     let isOpen = await isPortOpen(port);
 
     if (flow && isOpen) {
-        const response = await fetch(`http://localhost:${port}/json/version`).catch(() => null);
+        const response = await fetch(`http://127.0.0.1:${port}/json/version`).catch(() => null);
         return response?.ok === true;
     }
 
     // 1. 如果端口开了，先做健康检查和无头/有头模式兼容性自检
     if (isOpen) {
         try {
-            const response = await fetch(`http://localhost:${port}/json/version`).catch(() => null);
+            const response = await fetch(`http://127.0.0.1:${port}/json/version`).catch(() => null);
             if (response && response.ok) {
                 const versionData = await response.json().catch(() => null);
                 if (versionData) {
@@ -310,7 +336,7 @@ export async function ensureBrowserLaunched({ flow = false } = {}) {
         const check = await isPortOpen(port);
         if (check) {
             try {
-                const res = await fetch(`http://localhost:${port}/json/version`).catch(() => null);
+                const res = await fetch(`http://127.0.0.1:${port}/json/version`).catch(() => null);
                 if (res && res.ok) {
                     console.log(`✅ 浏览器已启动并通过健康检查。`);
                     return true;
@@ -1379,8 +1405,7 @@ async function executeWithPhysicalSimulation(tasks: any, filename: string, userI
 
   if (fs.existsSync(configPath)) {
       try {
-          const configContent = fs.readFileSync(configPath, 'utf-8');
-          config = { ...config, ...JSON.parse(configContent) };
+          config = { ...config, ...readJsonFileSafe(configPath) };
           const chosenDir = config.systemDownloadsDir || (tasks[0]?.systemConfig && tasks[0]?.systemConfig.systemDownloadsDir);
           if (chosenDir) {
               // 增强路径清理：移除所有不可见字符、控制字符，并统一路径分隔符

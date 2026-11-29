@@ -266,11 +266,12 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                     let currentLocalConfig = {};
                     if (fs.existsSync(localConfigPath)) {
                         try {
-                            currentLocalConfig = JSON.parse(fs.readFileSync(localConfigPath, "utf-8"));
+                            const rawLocal = fs.readFileSync(localConfigPath, "utf-8").replace(/^\uFEFF/, "");
+                            currentLocalConfig = JSON.parse(rawLocal || "{}");
                         } catch {}
                     }
                     const mergedConfig = { ...currentLocalConfig, ...parsedConfig };
-                    fs.writeFileSync(localConfigPath, JSON.stringify(mergedConfig, null, 2));
+                    fs.writeFileSync(localConfigPath, JSON.stringify(mergedConfig, null, 2), "utf-8");
                 }
             } catch (err: any) {
                 console.error("[配置] 写入本地参数失败:", err.message);
@@ -283,6 +284,10 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
 
     nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean }) => {
         void reportHealthToServer(Boolean(payload?.allowLaunch));
+    });
+
+    nextSocket.on("worker:open_flow", () => {
+        void openFlowBrowserTabs();
     });
 
     nextSocket.on("worker:capture_screenshot", async (payload?: { requestId?: string }) => {
@@ -698,26 +703,26 @@ async function openFlowBrowserTabs(enrollOrigin?: string): Promise<{ ok: boolean
         if (!launched) {
             return { ok: false, error: "未能启动受控 Chrome（端口 9223），请确认本机已安装 Google Chrome" };
         }
-        await new Promise((r) => setTimeout(r, 1200));
-        const targets = await CDP.List({ port: FLOW_CHROME_PORT });
+        await new Promise((r) => setTimeout(r, 1000));
+        const targets = await CDP.List({ host: "127.0.0.1", port: FLOW_CHROME_PORT });
         const pages = (targets || []).filter((t: any) => t && t.type === "page");
 
         let flowTab = pages.find((t: any) => /labs\.google\/fx\/.*tools\/flow/i.test(String(t.url || "")));
         if (!flowTab) {
-            flowTab = await CDP.New({ port: FLOW_CHROME_PORT, url: "https://labs.google/fx/tools/flow" });
+            flowTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: "https://labs.google/fx/tools/flow" });
         }
 
         if (enrollOrigin && /^https?:\/\//i.test(enrollOrigin)) {
             const enrollUrl = `${enrollOrigin.replace(/\/+$/, "")}/pool-enroll`;
             let enrollTab = pages.find((t: any) => String(t.url || "").includes("/pool-enroll"));
             if (!enrollTab) {
-                enrollTab = await CDP.New({ port: FLOW_CHROME_PORT, url: enrollUrl });
+                enrollTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: enrollUrl });
             }
             if (enrollTab?.id) {
-                await CDP.Activate({ port: FLOW_CHROME_PORT, id: enrollTab.id }).catch(() => {});
+                await CDP.Activate({ host: "127.0.0.1", port: FLOW_CHROME_PORT, id: enrollTab.id }).catch(() => {});
             }
         } else if (flowTab?.id) {
-            await CDP.Activate({ port: FLOW_CHROME_PORT, id: flowTab.id }).catch(() => {});
+            await CDP.Activate({ host: "127.0.0.1", port: FLOW_CHROME_PORT, id: flowTab.id }).catch(() => {});
         }
         return { ok: true };
     } catch (err: any) {

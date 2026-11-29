@@ -29,7 +29,7 @@ Set-Location $INSTALL_DIR
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   CallGM AI 视频虚拟机号池 · 全自动一键部署向导" -ForegroundColor Cyan
+Write-Host "   CallGM AI 视频账号池 · 任意电脑全自动一键部署向导" -ForegroundColor Cyan
 Write-Host "   主服务器: $SERVER_BASE_URL" -ForegroundColor DarkCyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
@@ -189,6 +189,15 @@ try {
     $remoteVersion = (Invoke-RestMethod -Uri "$SERVER_BASE_URL/api/worker/version" -TimeoutSec 5 -ErrorAction Stop).ToString().Trim()
 } catch {}
 
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
 $needsDownload = !(Test-Path (Join-Path $INSTALL_DIR "worker.ts")) -or ($remoteVersion -ne "" -and $remoteVersion -ne "missing" -and $remoteVersion -ne "error" -and $remoteVersion -ne $localVersion)
 if ($needsDownload) {
     try {
@@ -196,7 +205,7 @@ if ($needsDownload) {
         Expand-Archive -Path $ZIP_PATH -DestinationPath $INSTALL_DIR -Force
         Remove-Item $ZIP_PATH -Force -ErrorAction SilentlyContinue
         if ($remoteVersion -ne "" -and $remoteVersion -ne "missing" -and $remoteVersion -ne "error") {
-            Set-Content -LiteralPath $VERSION_FILE -Value $remoteVersion -Encoding ASCII -NoNewline
+            Write-Utf8NoBom -Path $VERSION_FILE -Content $remoteVersion
         }
         Write-Host "[3/5] 客户端程序包已同步完成！" -ForegroundColor Green
     } catch {
@@ -210,7 +219,7 @@ if ($needsDownload) {
     Write-Host "[3/5] 客户端已是最新版本 ($localVersion)" -ForegroundColor Green
 }
 
-# 自动写入基础配置（不覆盖已有的 WORKER_TOKEN）
+# 自动写入基础配置（不覆盖已有的 WORKER_TOKEN，严格无 BOM UTF-8）
 $CONFIG_FILE = Join-Path $INSTALL_DIR "config.json"
 $cfgObj = @{}
 if (Test-Path $CONFIG_FILE) {
@@ -228,9 +237,9 @@ if (-not $cfgObj.ContainsKey("WORKER_MODE") -or [string]::IsNullOrWhiteSpace($cf
 if (-not $cfgObj.ContainsKey("POOL_GROUP") -or [string]::IsNullOrWhiteSpace($cfgObj["POOL_GROUP"])) {
     $cfgObj["POOL_GROUP"] = "default"
 }
-($cfgObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $CONFIG_FILE -Encoding UTF8
+Write-Utf8NoBom -Path $CONFIG_FILE -Content ($cfgObj | ConvertTo-Json -Depth 4)
 
-# 如有检测到 Chrome 路径，写入 data/config.json 供客户端自动使用
+# 如有检测到 Chrome 路径，写入 data/config.json 供客户端自动使用（严格无 BOM UTF-8）
 if ($detectedChrome) {
     $dataDir = Join-Path $INSTALL_DIR "data"
     New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
@@ -243,7 +252,7 @@ if ($detectedChrome) {
         } catch {}
     }
     $dObj["chromePath"] = $detectedChrome
-    ($dObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $localDataCfg -Encoding UTF8
+    Write-Utf8NoBom -Path $localDataCfg -Content ($dObj | ConvertTo-Json -Depth 4)
 }
 
 # 4. 安装依赖
@@ -276,7 +285,7 @@ goto loop
 :stop
 pause
 "@
-Set-Content -LiteralPath $RUN_BAT -Value $batContent -Encoding ASCII
+Write-Utf8NoBom -Path $RUN_BAT -Content $batContent
 
 # 写入 Windows 开机自启快捷方式（最小化启动，重启虚拟机自动重连号池）
 try {

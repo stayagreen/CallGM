@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   Edit3,
+  ExternalLink,
   Pause,
   Play,
   Plus,
@@ -56,6 +57,7 @@ export interface PoolNode {
   last_seen: string | null;
   last_probe_at: string | null;
   connected: boolean;
+  is_local_server?: boolean;
 }
 
 interface PoolSummary {
@@ -434,14 +436,26 @@ export function AiVideoPoolMonitor() {
     }
   };
 
+  const handleOpenFlow = async (node: PoolNode) => {
+    setBusyActionId(node.id);
+    try {
+      await fetch(`/api/admin/pool/nodes/${encodeURIComponent(node.id)}/open-flow`, {
+        method: 'POST'
+      });
+      setTimeout(() => void fetchPoolData(), 2000);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-4">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">AI 视频虚拟机号池监控</h2>
+          <h2 className="text-lg font-bold text-slate-900">AI 视频账号池监控</h2>
           <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-            每 5 秒自动同步在线状态 · 支持智能调度、故障自动切换与远程画面诊断
+            不区分服务器、本地电脑或虚拟机，任意电脑均可接入统一调度与故障切换
             {lastUpdatedAt ? ` · 上次刷新 ${formatTimeShort(lastUpdatedAt)}` : ''}
           </p>
         </div>
@@ -463,21 +477,21 @@ export function AiVideoPoolMonitor() {
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition whitespace-nowrap cursor-pointer"
           >
             <Plus size={14} />
-            一键接入新虚拟机
+            一键接入新电脑
           </button>
         </div>
       </div>
 
-      {/* Pending VM Enrollment Approvals */}
+      {/* Pending Computer Enrollment Approvals */}
       {enrollments.length > 0 && (
         <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
               <Server size={15} className="text-amber-700" />
-              <span>待确认的虚拟机入池申请（{enrollments.length}）</span>
+              <span>待确认的新电脑入池申请（{enrollments.length}）</span>
             </div>
             <span className="text-[11px] text-amber-800">
-              点击「确认入池」后，系统将自动下发凭证至该虚拟机并立即上线接单
+              点击「确认入池」后，系统将自动下发凭证至该电脑并立即上线接单
             </span>
           </div>
 
@@ -617,7 +631,7 @@ export function AiVideoPoolMonitor() {
             )}
           </div>
           <div className="mt-1.5 text-xs text-slate-500">
-            低于阈值自动停派并切换其他虚拟机
+            低于阈值自动停派并切换其他在线电脑
           </div>
         </div>
 
@@ -651,7 +665,7 @@ export function AiVideoPoolMonitor() {
                 modeFilter === 'pool' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              号池虚拟机 ({poolModeNodes.length})
+              号池节点 ({poolModeNodes.length})
             </button>
             <button
               type="button"
@@ -660,7 +674,7 @@ export function AiVideoPoolMonitor() {
                 modeFilter === 'personal' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              个人电脑 ({personalModeCount})
+              未入池电脑 ({personalModeCount})
             </button>
             <button
               type="button"
@@ -739,21 +753,24 @@ export function AiVideoPoolMonitor() {
         <div className="bg-white border border-dashed border-slate-300 rounded-xl py-14 px-6 text-center">
           <Server size={32} className="mx-auto text-slate-300 mb-3" />
           <p className="text-sm font-semibold text-slate-700">
-            {nodes.length === 0 ? '尚未配置任何虚拟机号池节点' : '当前筛选条件下没有匹配的节点'}
+            {nodes.length === 0 ? '尚未配置任何号池节点' : '当前筛选条件下没有匹配的电脑节点'}
           </p>
           <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
             {nodes.length === 0
-              ? '点击下方按钮创建虚拟机节点，复制生成的 config.json 放入虚拟机的 worker_dist 目录并启动 start.bat 即可自动加入号池。'
-              : '您可以切换上方筛选条件，或在「个人电脑」列表中将已有在线机器一键切换为「号池模式」。'}
+              ? '本机服务器可直接参与号池调度；也可以点击下方按钮，将任意 Windows 电脑或虚拟机一键加入号池。'
+              : '您可以切换上方筛选条件，或在「未入池电脑」列表中将已有在线机器一键切换为「加入号池」。'}
           </p>
           <div className="mt-4 flex items-center justify-center gap-2">
             <button
               type="button"
-              onClick={() => setShowCreateModal(true)}
+              onClick={() => {
+                setDeployModalTab('auto');
+                setShowCreateModal(true);
+              }}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition cursor-pointer"
             >
               <Plus size={14} />
-              新增虚拟机节点
+              一键接入新电脑
             </button>
             {modeFilter === 'pool' && personalModeCount > 0 && (
               <button
@@ -761,7 +778,7 @@ export function AiVideoPoolMonitor() {
                 onClick={() => setModeFilter('personal')}
                 className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition cursor-pointer"
               >
-                查看已连接的 {personalModeCount} 台个人电脑
+                查看未入池的 {personalModeCount} 台电脑
               </button>
             )}
           </div>
@@ -792,9 +809,14 @@ export function AiVideoPoolMonitor() {
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <h3 className="text-sm font-bold text-slate-900 truncate">{node.name}</h3>
+                        {node.is_local_server && (
+                          <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                            本机服务器
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 text-xs text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
-                        <span>{node.worker_mode === 'pool' ? '号池节点' : '个人电脑'}</span>
+                        <span>{node.worker_mode === 'pool' ? '已入池' : '未入池'}</span>
                         <span>·</span>
                         <span>分组 {node.pool_group}</span>
                         <span>·</span>
@@ -974,6 +996,17 @@ export function AiVideoPoolMonitor() {
 
                     <button
                       type="button"
+                      disabled={!node.connected || isBusy}
+                      onClick={() => void handleOpenFlow(node)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                      title="在该电脑上打开 / 切换 Google Flow 浏览器窗口"
+                    >
+                      <ExternalLink size={12} />
+                      打开 Flow
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => {
                         setEditingNode(node);
                         setEditForm({
@@ -991,31 +1024,35 @@ export function AiVideoPoolMonitor() {
                       配置
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCreatedConfigNode({
-                          name: node.name,
-                          token: node.token,
-                          pool_group: node.pool_group,
-                          flow_concurrency: node.flow_concurrency,
-                          worker_mode: node.worker_mode
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 transition cursor-pointer"
-                      title="查看虚拟机 config.json 部署配置"
-                    >
-                      <Copy size={12} />
-                    </button>
+                    {!node.is_local_server && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCreatedConfigNode({
+                              name: node.name,
+                              token: node.token,
+                              pool_group: node.pool_group,
+                              flow_concurrency: node.flow_concurrency,
+                              worker_mode: node.worker_mode
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+                          title="查看节点 config.json 部署配置"
+                        >
+                          <Copy size={12} />
+                        </button>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteNode(node)}
-                      className="ml-auto inline-flex items-center p-1.5 text-slate-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition cursor-pointer"
-                      title="删除节点"
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteNode(node)}
+                          className="ml-auto inline-flex items-center p-1.5 text-slate-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition cursor-pointer"
+                          title="删除节点"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1098,7 +1135,7 @@ export function AiVideoPoolMonitor() {
           <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
             <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-lg p-6">
               <div className="flex items-center justify-between mb-4">
-                <h3 className="text-base font-bold text-slate-900">接入新的虚拟机号池节点</h3>
+                <h3 className="text-base font-bold text-slate-900">接入新的号池电脑节点</h3>
                 <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
                   <X size={18} />
                 </button>
@@ -1128,9 +1165,9 @@ export function AiVideoPoolMonitor() {
               {deployModalTab === 'auto' ? (
                 <div className="space-y-4 text-xs">
                   <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-slate-700">
-                    <div className="font-semibold text-slate-900">三步零配置完成虚拟机入池：</div>
-                    <div>1. 在新虚拟机打开 <strong>PowerShell</strong>，粘贴运行下方一键命令（自动装 Node、Chrome、客户端与开机自启）。</div>
-                    <div>2. 自动弹出浏览器后，在 Flow 页面<strong>登录该虚拟机专属的 Google 账号</strong>，然后切到向导页点<strong>「申请加入号池」</strong>。</div>
+                    <div className="font-semibold text-slate-900">任意 Windows 电脑（日常电脑 / 虚拟机 / 云服务器）三步接入：</div>
+                    <div>1. 在目标电脑打开 <strong>PowerShell</strong>，粘贴运行下方一键命令（自动装 Node、Chrome、客户端与开机自启；注：<strong>本机服务器已内置在列表中，无需运行此命令</strong>）。</div>
+                    <div>2. 自动弹出浏览器后，在 Flow 页面<strong>登录该电脑要使用的 Google 账号</strong>，然后切到向导页点<strong>「申请加入号池」</strong>。</div>
                     <div>3. 回到本监控页顶部，点击<strong>「确认入池」</strong>即可自动下发凭证并开始接单。</div>
                   </div>
 
@@ -1138,7 +1175,7 @@ export function AiVideoPoolMonitor() {
                     <div className="flex items-center justify-between mb-1.5">
                       <span className="font-semibold text-slate-700 inline-flex items-center gap-1.5">
                         <Terminal size={13} />
-                        虚拟机一键部署命令（PowerShell）
+                        电脑一键部署命令（PowerShell）
                       </span>
                       <button
                         type="button"
@@ -1155,7 +1192,7 @@ export function AiVideoPoolMonitor() {
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-100">
-                    <span>虚拟机免登录入池向导页：<code className="font-mono text-slate-700">{enrollUrl}</code></span>
+                    <span>免登录入池向导页：<code className="font-mono text-slate-700">{enrollUrl}</code></span>
                     <button
                       type="button"
                       onClick={() => void copyText(enrollUrl, 'enroll-url')}
@@ -1171,7 +1208,7 @@ export function AiVideoPoolMonitor() {
                       onClick={() => setShowCreateModal(false)}
                       className="px-4 py-2 font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
                     >
-                      知道了，等待虚拟机申请
+                      知道了，等待新电脑申请
                     </button>
                   </div>
                 </div>
@@ -1184,7 +1221,7 @@ export function AiVideoPoolMonitor() {
                       required
                       value={createForm.name}
                       onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
-                      placeholder="例如：VM-01（华东主力号）"
+                      placeholder="例如：账号机-01（华东主力号）"
                       className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none focus:border-slate-500"
                     />
                   </div>

@@ -3117,9 +3117,52 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 }
 
 let triggerScanNow: (() => void) | null = null;
+type ServerPoolTaskCallback = (
+  jobId: string,
+  outcome: 'completed' | 'failed',
+  errorMsg: string
+) => { finalStatus: 'completed' | 'failed' | 'requeued'; requeuedToPool: boolean } | void;
+let serverPoolTaskCallback: ServerPoolTaskCallback | null = null;
+
+export function registerServerPoolTaskCallback(cb: ServerPoolTaskCallback): void {
+  serverPoolTaskCallback = cb;
+}
 
 export function getRunningServerAiVideoCount(): number {
   return runningServerAiVideoJobs.size;
+}
+
+export function getRunningServerAiVideoSummary(): string {
+  const summaries: string[] = [];
+  for (const jobId of runningServerAiVideoJobs) {
+    const p = aiVideoJobProgress.get(jobId);
+    if (p) {
+      summaries.push(`${p.completed}/${p.total}${p.message ? ` ${p.message.slice(0, 40)}` : ''}`);
+    }
+  }
+  return summaries.join(' | ').slice(0, 240);
+}
+
+export async function openLocalFlowLoginPage(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const launched = await ensureBrowserLaunched({ flow: true });
+    if (!launched) {
+      return { ok: false, error: '未能启动本机受控 Chrome（端口 9223），请确认本机已安装 Google Chrome' };
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+    const targets = await CDP.List({ host: '127.0.0.1', port: FLOW_CHROME_PORT });
+    const pages = (targets || []).filter((t: any) => t && t.type === 'page');
+    let flowTab = pages.find((t: any) => /labs\.google\/fx\/.*tools\/flow/i.test(String(t.url || '')));
+    if (!flowTab) {
+      flowTab = await CDP.New({ host: '127.0.0.1', port: FLOW_CHROME_PORT, url: FLOW_HOME_URL });
+    }
+    if (flowTab?.id) {
+      await CDP.Activate({ host: '127.0.0.1', port: FLOW_CHROME_PORT, id: flowTab.id }).catch(() => {});
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || '拉起本机 Flow 浏览器失败' };
+  }
 }
 
 export function triggerAiVideoWatcherScan(): void {
@@ -3172,15 +3215,33 @@ export function startAiVideoAutomationWatcher() {
       }
 
       try {
-        const currentRow = db.prepare('SELECT status FROM tasks WHERE id = ?').get(jobId) as any;
+        const currentRow = db.prepare('SELECT status, worker_id FROM tasks WHERE id = ?').get(jobId) as any;
         const statusToSave = currentRow && currentRow.status === 'paused' ? 'paused' : finalStatus;
+        const isPoolTask = taskData?.executionTarget === 'pool' || currentRow?.worker_id === 'local-server-id';
+        const errorMsg = progress?.status === 'failed' ? (progress.message || '执行失败') : (finalStatus === 'failed' ? '未生成有效视频' : '');
+
+        if (isPoolTask && statusToSave === 'failed' && serverPoolTaskCallback) {
+          const outcome = serverPoolTaskCallback(jobId, 'failed', errorMsg);
+          if (outcome && outcome.requeuedToPool) {
+            // Task has been automatically re-queued to another computer in the pool; remove local task file
+            if (fs.existsSync(filePath)) {
+              try { fs.unlinkSync(filePath); } catch {}
+            }
+            setTimeout(() => { aiVideoJobProgress.delete(jobId); }, 1000);
+            return;
+          }
+        }
 
         const percent = statusToSave === 'completed' ? 100 : progress?.total
           ? Math.min(99, Math.round(progress.completed / progress.total * 100)) : 0;
         db.prepare(
           'UPDATE tasks SET status = ?, progress = ?, data = ?, result_files = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
         ).run(statusToSave, percent, JSON.stringify(updatedTaskData || taskData), JSON.stringify(resultFiles),
-          progress?.status === 'failed' ? progress.message : null, jobId);
+          statusToSave === 'failed' ? errorMsg : null, jobId);
+
+        if (isPoolTask && statusToSave === 'completed' && serverPoolTaskCallback) {
+          serverPoolTaskCallback(jobId, 'completed', '');
+        }
       } catch (e) {
         console.error(`[FlowAI] 更新任务 ${jobId} 数据库状态失败:`, e);
       }
@@ -3255,13 +3316,22 @@ export function startAiVideoAutomationWatcher() {
         if (runningServerAiVideoJobs.size >= maxConcurrency) break;
 
         const isExplicitServerTask = taskData?.executionTarget === 'server';
+        const isLocalPoolTask = taskData?.executionTarget === 'pool';
         const assignment = db.prepare(`SELECT tasks.status, tasks.worker_id, users.role, users.bound_worker_id
           FROM tasks JOIN users ON users.id = tasks.user_id WHERE tasks.id = ?`).get(jobId) as
           { status: string; worker_id?: string; role: string; bound_worker_id?: string } | undefined;
-        if (assignment && (assignment.role !== 'admin' ||
-            (assignment.worker_id && assignment.worker_id !== 'local-server-id') ||
-            (!isExplicitServerTask && assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id') ||
-            !['pending', 'running'].includes(assignment.status))) continue;
+        if (assignment) {
+          if (!['pending', 'running'].includes(assignment.status)) continue;
+          if (assignment.worker_id && assignment.worker_id !== 'local-server-id') continue;
+          if (isLocalPoolTask) {
+            if (assignment.worker_id !== 'local-server-id') continue;
+          } else if (
+            assignment.role !== 'admin' ||
+            (!isExplicitServerTask && assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id')
+          ) {
+            continue;
+          }
+        }
 
         runningServerAiVideoJobs.add(jobId);
         void processServerTaskFile(filePath, filename, jobId, taskData);

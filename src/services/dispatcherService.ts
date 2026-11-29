@@ -6,9 +6,15 @@ import fs from "fs";
 import {
   aiVideoJobProgress,
   aiVideoTaskDir,
+  cancelledAiVideoJobs,
+  captureFlowScreenshot,
   getRunningServerAiVideoCount,
+  getRunningServerAiVideoSummary,
   MAX_FLOW_CONCURRENCY,
   normalizeFlowConcurrency,
+  openLocalFlowLoginPage,
+  probeFlowAccountHealth,
+  registerServerPoolTaskCallback,
   triggerAiVideoWatcherScan
 } from "../../ai_video_automation.js";
 import {
@@ -45,6 +51,7 @@ export interface PoolNodeSnapshot {
   last_seen: string | null;
   last_probe_at: string | null;
   connected: boolean;
+  is_local_server?: boolean;
   capabilities: string[];
   config: Record<string, any>;
 }
@@ -69,6 +76,7 @@ export class DispatcherService {
   private io: Server | null = null;
   private connectedWorkers = new Map<string, string>(); // socket.id -> worker.token
   private pendingScreenshots = new Map<string, { resolve: (val: any) => void; timer: NodeJS.Timeout }>();
+  private isProbingLocalServer = false;
 
   private getServerUrl(socket: any): string {
     if (process.env.APP_URL && process.env.APP_URL !== "MY_APP_URL" && process.env.APP_URL.trim() !== "") {
@@ -308,60 +316,10 @@ export class DispatcherService {
         const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(token) as any;
         if (!workerRow) return;
 
-        const googleEmail = typeof report.googleEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(report.googleEmail.trim())
-          ? report.googleEmail.trim().slice(0, 120).toLowerCase()
-          : workerRow.google_email;
-
-        const reportedCredits = typeof report.credits === 'number' && Number.isFinite(report.credits) && report.credits >= 0 && report.credits <= 10_000_000
-          ? Math.floor(report.credits)
-          : (workerRow.credits !== null && workerRow.credits !== undefined ? Number(workerRow.credits) : null);
-
-        const threshold = Number.isFinite(Number(workerRow.low_credit_threshold))
-          ? Math.max(0, Number(workerRow.low_credit_threshold))
-          : 20;
-
         const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
         const liveActiveSlots = flowJobIds ? flowJobIds.size : (Number(report.activeSlots) || 0);
         const activeSummary = typeof report.activeSummary === 'string' ? report.activeSummary.slice(0, 240) : '';
-
-        let nextState: FlowPoolState = workerRow.pool_state || 'online';
-        let nextError: string | null = workerRow.last_error || null;
-
-        if (Number(workerRow.is_disabled) === 1) {
-          nextState = 'disabled';
-        } else if (report.needsAuth === true) {
-          nextState = 'need_auth';
-          nextError = typeof report.authReason === 'string' && report.authReason.trim()
-            ? report.authReason.trim().slice(0, 240)
-            : 'Google 账号需要重新登录或人机验证';
-        } else if (reportedCredits !== null && reportedCredits < threshold) {
-          nextState = 'low_credits';
-          nextError = `剩余积分不足 (${reportedCredits} < 阈值 ${threshold})`;
-        } else {
-          // Auto-recover from need_auth if workspace is now ready, or from low_credits if credits topped up
-          if (nextState === 'need_auth' && report.workspaceReady === true) {
-            nextState = 'online';
-            nextError = null;
-          }
-          if (nextState === 'low_credits' && reportedCredits !== null && reportedCredits >= threshold) {
-            nextState = 'online';
-            nextError = null;
-          }
-          const coolingSec = this.parseCoolingRemainingSec(workerRow.cooling_until);
-          if (coolingSec > 0) {
-            nextState = 'cooling';
-          } else if (nextState !== 'need_auth') {
-            const limit = normalizeFlowConcurrency(workerRow.flow_concurrency ?? 2);
-            nextState = liveActiveSlots >= limit ? 'busy' : 'online';
-          }
-        }
-
-        db.prepare(`
-          UPDATE workers
-          SET google_email = ?, credits = ?, pool_state = ?, last_error = ?,
-              active_slots = ?, active_summary = ?, last_probe_at = CURRENT_TIMESTAMP, last_seen = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `).run(googleEmail, reportedCredits, nextState, nextError, liveActiveSlots, activeSummary, workerRow.id);
+        this.applyHealthReportToWorker(workerRow, report, liveActiveSlots, activeSummary);
       });
 
       socket.on("worker:screenshot_result", (payload: {
@@ -527,8 +485,102 @@ export class DispatcherService {
       });
     });
 
+    // Register server-side pool outcome callback so local-server-id shares full stats & failover
+    registerServerPoolTaskCallback((jobId, outcome, errorMsg) => {
+      const res = this.handleAiVideoTaskOutcome(jobId, 'local-server-id', outcome, errorMsg);
+      if (outcome === 'completed') {
+        setTimeout(() => { void this.probeLocalServerHealth(false); }, 2500);
+      }
+      return res;
+    });
+
+    // Periodically probe the built-in local server's Flow browser (read-only, non-intrusive)
+    setTimeout(() => { void this.probeLocalServerHealth(false); }, 4000);
+    setInterval(() => { void this.probeLocalServerHealth(false); }, 90_000);
+
     // Background loop dispatching pending tasks & clearing expired cooldowns
     setInterval(() => this.dispatchLoop(), 2000);
+  }
+
+  private applyHealthReportToWorker(
+    workerRow: any,
+    report: {
+      browserConnected?: boolean;
+      workspaceReady?: boolean;
+      needsAuth?: boolean;
+      authReason?: string;
+      googleEmail?: string | null;
+      credits?: number | null;
+    },
+    liveActiveSlots: number,
+    activeSummary: string
+  ) {
+    const googleEmail = typeof report.googleEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(report.googleEmail.trim())
+      ? report.googleEmail.trim().slice(0, 120).toLowerCase()
+      : workerRow.google_email;
+
+    const reportedCredits = typeof report.credits === 'number' && Number.isFinite(report.credits) && report.credits >= 0 && report.credits <= 10_000_000
+      ? Math.floor(report.credits)
+      : (workerRow.credits !== null && workerRow.credits !== undefined ? Number(workerRow.credits) : null);
+
+    const threshold = Number.isFinite(Number(workerRow.low_credit_threshold))
+      ? Math.max(0, Number(workerRow.low_credit_threshold))
+      : 20;
+
+    let nextState: FlowPoolState = workerRow.pool_state || 'online';
+    let nextError: string | null = workerRow.last_error || null;
+
+    if (Number(workerRow.is_disabled) === 1) {
+      nextState = 'disabled';
+    } else if (report.needsAuth === true) {
+      nextState = 'need_auth';
+      nextError = typeof report.authReason === 'string' && report.authReason.trim()
+        ? report.authReason.trim().slice(0, 240)
+        : 'Google 账号需要重新登录或人机验证';
+    } else if (reportedCredits !== null && reportedCredits < threshold) {
+      nextState = 'low_credits';
+      nextError = `剩余积分不足 (${reportedCredits} < 阈值 ${threshold})`;
+    } else {
+      if (nextState === 'need_auth' && report.workspaceReady === true) {
+        nextState = 'online';
+        nextError = null;
+      }
+      if (nextState === 'low_credits' && reportedCredits !== null && reportedCredits >= threshold) {
+        nextState = 'online';
+        nextError = null;
+      }
+      const coolingSec = this.parseCoolingRemainingSec(workerRow.cooling_until);
+      if (coolingSec > 0) {
+        nextState = 'cooling';
+      } else if (nextState !== 'need_auth') {
+        const limit = normalizeFlowConcurrency(workerRow.flow_concurrency ?? 2);
+        nextState = liveActiveSlots >= limit ? 'busy' : 'online';
+      }
+    }
+
+    db.prepare(`
+      UPDATE workers
+      SET google_email = ?, credits = ?, pool_state = ?, last_error = ?,
+          active_slots = ?, active_summary = ?, last_probe_at = CURRENT_TIMESTAMP, last_seen = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(googleEmail, reportedCredits, nextState, nextError, liveActiveSlots, activeSummary, workerRow.id);
+  }
+
+  public async probeLocalServerHealth(allowLaunch = false): Promise<void> {
+    if (this.isProbingLocalServer) return;
+    this.isProbingLocalServer = true;
+    try {
+      const workerRow = db.prepare('SELECT * FROM workers WHERE id = ?').get('local-server-id') as any;
+      if (!workerRow) return;
+      const probe = await probeFlowAccountHealth({ allowLaunch });
+      const activeSlots = getRunningServerAiVideoCount();
+      const activeSummary = getRunningServerAiVideoSummary();
+      this.applyHealthReportToWorker(workerRow, probe, activeSlots, activeSummary);
+    } catch (err: any) {
+      console.warn('[号池探针] 本机服务器健康检测异常:', err?.message || err);
+    } finally {
+      this.isProbingLocalServer = false;
+    }
   }
 
   public poke() {
@@ -547,13 +599,34 @@ export class DispatcherService {
   }
 
   public triggerWorkerProbe(workerId: string, allowLaunch = false): boolean {
+    if (workerId === 'local-server-id') {
+      void this.probeLocalServerHealth(allowLaunch);
+      return true;
+    }
     const socket = this.getSocketByWorkerId(workerId);
     if (!socket) return false;
     socket.emit('worker:probe_now', { allowLaunch });
     return true;
   }
 
+  public async triggerOpenFlow(workerId: string): Promise<{ ok: boolean; error?: string }> {
+    if (workerId === 'local-server-id') {
+      const res = await openLocalFlowLoginPage();
+      if (res.ok) {
+        setTimeout(() => { void this.probeLocalServerHealth(false); }, 1800);
+      }
+      return res;
+    }
+    const socket = this.getSocketByWorkerId(workerId);
+    if (!socket || !socket.connected) {
+      return { ok: false, error: '该节点当前离线，无法远程打开 Flow 浏览器' };
+    }
+    socket.emit('worker:open_flow');
+    return { ok: true };
+  }
+
   public pushWorkerSettings(workerId: string): boolean {
+    if (workerId === 'local-server-id') return true;
     const row = db.prepare('SELECT token, flow_concurrency, pool_group, worker_mode FROM workers WHERE id = ?').get(workerId) as any;
     if (!row) return false;
     const socket = this.getSocketByToken(row.token);
@@ -574,6 +647,9 @@ export class DispatcherService {
     capturedAt?: number;
     error?: string;
   }> {
+    if (workerId === 'local-server-id') {
+      return captureFlowScreenshot();
+    }
     const socket = this.getSocketByWorkerId(workerId);
     if (!socket || !socket.connected) {
       return Promise.resolve({ ok: false, error: '该节点当前不在线，无法获取实时截屏' });
@@ -591,15 +667,23 @@ export class DispatcherService {
   }
 
   public getAdminPoolNodes(): PoolNodeSnapshot[] {
-    const rows = db.prepare(`SELECT * FROM workers WHERE id != 'local-server-id' ORDER BY created_at ASC`).all() as any[];
+    const rows = db.prepare(`
+      SELECT * FROM workers
+      ORDER BY CASE WHEN id = 'local-server-id' THEN 0 ELSE 1 END, created_at ASC
+    `).all() as any[];
     return rows.map((row) => {
-      const socket = this.getSocketByToken(row.token);
-      const connected = Boolean(socket && socket.connected);
+      const isLocalServer = row.id === 'local-server-id';
+      const socket = isLocalServer ? null : this.getSocketByToken(row.token);
+      const connected = isLocalServer ? true : Boolean(socket && socket.connected);
       const flowJobIds = socket?.data?.flowJobIds as Set<string> | undefined;
-      const activeSlots = connected && flowJobIds ? flowJobIds.size : 0;
-      const supportedConcurrency = connected && typeof socket?.data?.supportedFlowConcurrency === 'number'
-        ? socket.data.supportedFlowConcurrency
-        : normalizeFlowConcurrency(row.flow_concurrency ?? 2);
+      const activeSlots = isLocalServer
+        ? getRunningServerAiVideoCount()
+        : (connected && flowJobIds ? flowJobIds.size : 0);
+      const supportedConcurrency = isLocalServer
+        ? MAX_FLOW_CONCURRENCY
+        : (connected && typeof socket?.data?.supportedFlowConcurrency === 'number'
+            ? socket.data.supportedFlowConcurrency
+            : normalizeFlowConcurrency(row.flow_concurrency ?? 2));
       const poolState = this.computeEffectivePoolState(row, connected, activeSlots);
       const stats = this.ensureTodayStats(row);
 
@@ -612,7 +696,7 @@ export class DispatcherService {
         id: row.id,
         name: row.name,
         token: row.token,
-        ip_address: row.ip_address || null,
+        ip_address: row.ip_address || (isLocalServer ? '127.0.0.1' : null),
         status: connected ? (activeSlots > 0 ? 'running' : 'idle') : 'offline',
         worker_mode: row.worker_mode === 'personal' ? 'personal' : 'pool',
         pool_group: sanitizePoolGroup(row.pool_group),
@@ -621,7 +705,9 @@ export class DispatcherService {
         flow_concurrency: normalizeFlowConcurrency(row.flow_concurrency ?? 2),
         supported_concurrency: supportedConcurrency,
         active_slots: activeSlots,
-        active_summary: connected ? String(row.active_summary || '') : '',
+        active_summary: isLocalServer
+          ? (getRunningServerAiVideoSummary() || String(row.active_summary || ''))
+          : (connected ? String(row.active_summary || '') : ''),
         google_email: row.google_email || null,
         credits: row.credits !== null && row.credits !== undefined && Number.isFinite(Number(row.credits)) ? Number(row.credits) : null,
         low_credit_threshold: Number.isFinite(Number(row.low_credit_threshold)) ? Number(row.low_credit_threshold) : 20,
@@ -633,6 +719,7 @@ export class DispatcherService {
         last_seen: row.last_seen || null,
         last_probe_at: row.last_probe_at || null,
         connected,
+        is_local_server: isLocalServer,
         capabilities,
         config
       };
@@ -719,8 +806,10 @@ export class DispatcherService {
       if (effectiveGroup !== 'all' && node.pool_group !== effectiveGroup) continue;
       if (node.pool_state !== 'online' && node.pool_state !== 'busy') continue;
 
-      const socket = this.getSocketByToken(node.token);
-      if (!socket || !socket.data.flowVideo) continue;
+      if (node.id !== 'local-server-id') {
+        const socket = this.getSocketByToken(node.token);
+        if (!socket || !socket.data.flowVideo) continue;
+      }
 
       const limit = Math.max(1, Math.min(node.flow_concurrency, node.supported_concurrency));
       const freeSlots = limit - node.active_slots;
@@ -1005,9 +1094,35 @@ export class DispatcherService {
 
             const best = this.selectBestPoolWorker(requestedGroup, triedWorkers);
             if (best) {
-              this.dispatchAiVideoToWorker(best.workerId, task, taskData, best.maxConcurrency, true);
+              if (best.workerId === 'local-server-id') {
+                try {
+                  const userTaskDir = path.join(aiVideoTaskDir, String(task.user_id));
+                  if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
+                  const payloadForServer = {
+                    ...taskData,
+                    executionTarget: 'pool',
+                    flowConcurrency: best.maxConcurrency,
+                    userId: task.user_id
+                  };
+                  fs.writeFileSync(path.join(userTaskDir, `${task.id}.json`), JSON.stringify(payloadForServer, null, 2));
+                  db.prepare('UPDATE tasks SET status = ?, worker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+                    .run('running', 'local-server-id', task.id);
+                  runningServerAiVideoCount++;
+                  aiVideoJobProgress.set(task.id, {
+                    completed: 0,
+                    total: this.countAiVideoLoops(taskData),
+                    status: 'running',
+                    message: `已分配至号池节点「${best.workerName}」(${runningServerAiVideoCount}/${best.maxConcurrency})，正在启动...`
+                  });
+                  triggerAiVideoWatcherScan();
+                  console.log(`[Dispatcher] -> Dispatched POOL AI VIDEO ${task.id} to local-server-id (${best.workerName}).`);
+                } catch (err: any) {
+                  console.error(`[Dispatcher] Failed to dispatch pool task ${task.id} to local-server-id:`, err?.message || err);
+                }
+              } else {
+                this.dispatchAiVideoToWorker(best.workerId, task, taskData, best.maxConcurrency, true);
+              }
             }
-            // Pool tasks never fall back to local server automatically
             continue;
           } else if (executionTarget === 'server') {
             if (user?.role !== 'admin') continue;
@@ -1179,9 +1294,14 @@ export class DispatcherService {
   }
 
   public cancelTask(taskId: string) {
-    if (!this.io) return;
     try {
-      const task = db.prepare('SELECT worker_id FROM tasks WHERE id = ?').get(taskId) as any;
+      const task = db.prepare('SELECT worker_id, type FROM tasks WHERE id = ?').get(taskId) as any;
+      if (task && task.type === 'ai_video' && (!task.worker_id || task.worker_id === 'local-server-id')) {
+        cancelledAiVideoJobs.add(taskId);
+        console.log(`[Dispatcher] Added local server AI video task ${taskId} to cancel queue`);
+        return;
+      }
+      if (!this.io) return;
       if (task && task.worker_id) {
         const socket = this.getSocketByWorkerId(task.worker_id);
         if (socket) {

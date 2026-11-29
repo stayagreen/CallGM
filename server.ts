@@ -465,9 +465,6 @@ async function startServer() {
 
   app.patch('/api/admin/pool/nodes/:id', requireAdmin, (req: any, res) => {
     const { id } = req.params;
-    if (id === 'local-server-id') {
-      return res.status(403).json({ error: '系统内置节点不支持修改' });
-    }
     const existing = db.prepare('SELECT * FROM workers WHERE id = ?').get(id) as any;
     if (!existing) return res.status(404).json({ error: '节点不存在' });
 
@@ -533,6 +530,18 @@ async function startServer() {
   app.post('/api/admin/pool/nodes/:id/screenshot', requireAdmin, async (req: any, res) => {
     try {
       const result = await dispatcherService.requestWorkerScreenshot(req.params.id);
+      if (!result.ok) {
+        return res.status(409).json(result);
+      }
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  app.post('/api/admin/pool/nodes/:id/open-flow', requireAdmin, async (req: any, res) => {
+    try {
+      const result = await dispatcherService.triggerOpenFlow(req.params.id);
       if (!result.ok) {
         return res.status(409).json(result);
       }
@@ -5595,14 +5604,28 @@ ${content || '（暂无正文）'}${formattedTags}
     }
   });
 
-  // Register/Update Local Server node
+  // Register/Update Local Server node (preserve pool settings & stats across restarts!)
   try {
-    // 1. Delete potential corrupt/incomplete local records
-    db.prepare("DELETE FROM workers WHERE token = 'local-server' OR id IS NULL").run();
-    
-    db.prepare('INSERT INTO workers (id, name, token, status, capabilities, ip_address) VALUES (?, ?, ?, ?, ?, ?)')
-      .run('local-server-id', 'Local Server (Built-in)', 'local-server', 'idle', JSON.stringify(['gemini_image', 'gemini_video']), '127.0.0.1');
-    console.log('[Worker] Local Server node registered successfully.');
+    db.prepare("DELETE FROM workers WHERE id IS NULL OR (token = 'local-server' AND id != 'local-server-id')").run();
+    const existingLocal = db.prepare("SELECT id, name FROM workers WHERE id = 'local-server-id'").get() as { id: string; name: string } | undefined;
+    if (!existingLocal) {
+      db.prepare(`
+        INSERT INTO workers (
+          id, name, token, status, capabilities, ip_address,
+          worker_mode, pool_group, pool_state, is_disabled, flow_concurrency, low_credit_threshold
+        ) VALUES (?, ?, ?, 'idle', ?, '127.0.0.1', 'pool', 'default', 'online', 0, 2, 20)
+      `).run('local-server-id', '本机服务器', 'local-server', JSON.stringify(['gemini_image', 'gemini_video', 'flow_video']));
+    } else {
+      const upgradedName = existingLocal.name === 'Local Server (Built-in)' ? '本机服务器' : existingLocal.name;
+      db.prepare(`
+        UPDATE workers
+        SET name = ?, status = 'idle', active_slots = 0, capabilities = ?, last_seen = CURRENT_TIMESTAMP,
+            worker_mode = COALESCE(NULLIF(worker_mode, ''), 'pool'),
+            pool_group = COALESCE(NULLIF(pool_group, ''), 'default')
+        WHERE id = 'local-server-id'
+      `).run(upgradedName, JSON.stringify(['gemini_image', 'gemini_video', 'flow_video']));
+    }
+    console.log('[Worker] Local Server node ready in unified pool.');
 
     // 2. Reset stale local running tasks (tasks with running status but no worker_id)
     // This handles tasks that were interrupted by a server restart

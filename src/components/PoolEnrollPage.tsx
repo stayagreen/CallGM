@@ -45,6 +45,7 @@ export function PoolEnrollPage() {
   const [nameTouched, setNameTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [openingFlow, setOpeningFlow] = useState(false);
+  const [flowFeedback, setFlowFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const [actionError, setActionError] = useState('');
   const [copiedCmd, setCopiedCmd] = useState(false);
 
@@ -77,6 +78,7 @@ export function PoolEnrollPage() {
 
   const handleOpenFlow = async () => {
     setOpeningFlow(true);
+    setFlowFeedback(null);
     setActionError('');
     try {
       const res = await fetch(`${HANDSHAKE_BASE}/open-flow`, {
@@ -86,12 +88,22 @@ export function PoolEnrollPage() {
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
-        setActionError(data.error || '拉起 Flow 浏览器失败，请确认本机已安装 Google Chrome');
+        setFlowFeedback({
+          type: 'error',
+          text: data.error || '拉起 Flow 浏览器失败，请确认本机已安装 Google Chrome'
+        });
       } else {
+        setFlowFeedback({
+          type: 'ok',
+          text: '已拉起 / 切换至 9223 专用 Google Flow 浏览器窗口，请在该窗口中登录 Google 账号。'
+        });
         setTimeout(() => void pollLocalStatus(), 1500);
       }
     } catch {
-      setActionError('无法联系本机号池客户端，请先运行一键部署命令');
+      setFlowFeedback({
+        type: 'error',
+        text: '无法联系本机号池客户端，请先运行一键部署命令'
+      });
     } finally {
       setOpeningFlow(false);
     }
@@ -153,7 +165,7 @@ export function PoolEnrollPage() {
         {/* Header */}
         <div className="px-6 py-5 border-b border-slate-200 flex items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-bold text-slate-900">AI 视频虚拟机 · 一键入池向导</h1>
+            <h1 className="text-lg font-bold text-slate-900">AI 视频账号池 · 电脑一键接入向导</h1>
             <p className="text-xs text-slate-500 mt-0.5 font-mono truncate">
               主服务器：{serverOrigin}
             </p>
@@ -232,7 +244,7 @@ export function PoolEnrollPage() {
             {clientReachable === 'offline' && (
               <div className="space-y-2.5 text-xs text-slate-600">
                 <p>
-                  请在这台虚拟机上打开 <strong>PowerShell</strong>，粘贴运行以下一键部署命令（自动安装 Node、Chrome 与客户端）：
+                  请在这台电脑（本地电脑 / 虚拟机 / 云服务器均可）上打开 <strong>PowerShell</strong>，粘贴运行以下一键部署命令（自动安装 Node、Chrome 与客户端）：
                 </p>
                 <div className="flex items-center gap-2 bg-slate-900 text-slate-100 rounded-lg px-3 py-2.5 font-mono text-xs">
                   <code className="flex-1 overflow-x-auto whitespace-nowrap">{installCmd}</code>
@@ -318,6 +330,23 @@ export function PoolEnrollPage() {
                     刷新检测
                   </button>
                 </div>
+
+                {flowFeedback && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-xs flex items-start gap-1.5 ${
+                      flowFeedback.type === 'error'
+                        ? 'bg-red-50 border border-red-200 text-red-700'
+                        : 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                    }`}
+                  >
+                    {flowFeedback.type === 'error' ? (
+                      <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                    ) : (
+                      <CheckCircle2 size={13} className="shrink-0 mt-0.5" />
+                    )}
+                    <span>{flowFeedback.text}</span>
+                  </div>
+                )}
               </div>
             )}
           </div>
