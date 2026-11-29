@@ -87,11 +87,14 @@ let maxFlowConcurrency = normalizeFlowConcurrency(initialConfig.FLOW_CONCURRENCY
 let pendingConnectWaiters: Array<(connected: boolean) => void> = [];
 let isProbingHealth = false;
 
-async function reportHealthToServer(allowLaunch = false) {
+async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) {
     if (!socket || !socket.connected || !registeredWorkerId || isProbingHealth) return;
     isProbingHealth = true;
     try {
-        const probe = await probeFlowAccountHealth({ allowLaunch });
+        const probe = await probeFlowAccountHealth({
+            allowLaunch,
+            allowMenuPeek: allowMenuPeek && activeFlowJobIds.size === 0
+        });
         const summaries: string[] = [];
         for (const jobId of activeFlowJobIds) {
             const p = aiVideoJobProgress.get(jobId);
@@ -282,8 +285,8 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         setTimeout(() => { void reportHealthToServer(false); }, 1500);
     });
 
-    nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean }) => {
-        void reportHealthToServer(Boolean(payload?.allowLaunch));
+    nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean; allowMenuPeek?: boolean }) => {
+        void reportHealthToServer(Boolean(payload?.allowLaunch), payload?.allowMenuPeek !== false);
     });
 
     nextSocket.on("worker:open_flow", () => {
@@ -707,9 +710,9 @@ async function openFlowBrowserTabs(enrollOrigin?: string): Promise<{ ok: boolean
         const targets = await CDP.List({ host: "127.0.0.1", port: FLOW_CHROME_PORT });
         const pages = (targets || []).filter((t: any) => t && t.type === "page");
 
-        let flowTab = pages.find((t: any) => /labs\.google\/fx\/.*tools\/flow/i.test(String(t.url || "")));
+        let flowTab = pages.find((t: any) => /^https:\/\/(?:flow\.google(?:\.com)?|labs\.google\/(?:[^/?#]+\/)*flow)/i.test(String(t.url || "")));
         if (!flowTab) {
-            flowTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: "https://labs.google/fx/tools/flow" });
+            flowTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: "https://flow.google.com/" });
         }
 
         if (enrollOrigin && /^https?:\/\//i.test(enrollOrigin)) {

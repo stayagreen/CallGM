@@ -519,8 +519,12 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/pool/nodes/:id/probe', requireAdmin, (req: any, res) => {
-    const sent = dispatcherService.triggerWorkerProbe(req.params.id, Boolean(req.body?.allowLaunch));
+  app.post('/api/admin/pool/nodes/:id/probe', requireAdmin, async (req: any, res) => {
+    const sent = await dispatcherService.triggerWorkerProbe(
+      req.params.id,
+      Boolean(req.body?.allowLaunch),
+      req.body?.allowMenuPeek !== false
+    );
     if (!sent) {
       return res.status(409).json({ error: '该节点当前离线，无法触发实时检测' });
     }

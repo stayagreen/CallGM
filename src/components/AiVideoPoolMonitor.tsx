@@ -322,8 +322,9 @@ export function AiVideoPoolMonitor() {
       await fetch(`/api/admin/pool/nodes/${encodeURIComponent(id)}/probe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ allowLaunch })
+        body: JSON.stringify({ allowLaunch, allowMenuPeek: true })
       });
+      await fetchPoolData();
       setTimeout(() => {
         void fetchPoolData();
         setProbingIds((prev) => {
@@ -331,7 +332,7 @@ export function AiVideoPoolMonitor() {
           next.delete(id);
           return next;
         });
-      }, 1800);
+      }, 2200);
     } catch {
       setProbingIds((prev) => {
         const next = new Set(prev);

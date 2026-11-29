@@ -566,14 +566,18 @@ export class DispatcherService {
     `).run(googleEmail, reportedCredits, nextState, nextError, liveActiveSlots, activeSummary, workerRow.id);
   }
 
-  public async probeLocalServerHealth(allowLaunch = false): Promise<void> {
+  public async probeLocalServerHealth(allowLaunch = false, allowMenuPeek = false): Promise<void> {
     if (this.isProbingLocalServer) return;
     this.isProbingLocalServer = true;
     try {
       const workerRow = db.prepare('SELECT * FROM workers WHERE id = ?').get('local-server-id') as any;
       if (!workerRow) return;
-      const probe = await probeFlowAccountHealth({ allowLaunch });
       const activeSlots = getRunningServerAiVideoCount();
+      const probe = await probeFlowAccountHealth({
+        port: 9222,
+        allowLaunch,
+        allowMenuPeek: allowMenuPeek && activeSlots === 0
+      });
       const activeSummary = getRunningServerAiVideoSummary();
       this.applyHealthReportToWorker(workerRow, probe, activeSlots, activeSummary);
     } catch (err: any) {
@@ -598,20 +602,20 @@ export class DispatcherService {
     }
   }
 
-  public triggerWorkerProbe(workerId: string, allowLaunch = false): boolean {
+  public async triggerWorkerProbe(workerId: string, allowLaunch = false, allowMenuPeek = true): Promise<boolean> {
     if (workerId === 'local-server-id') {
-      void this.probeLocalServerHealth(allowLaunch);
+      await this.probeLocalServerHealth(allowLaunch, allowMenuPeek);
       return true;
     }
     const socket = this.getSocketByWorkerId(workerId);
     if (!socket) return false;
-    socket.emit('worker:probe_now', { allowLaunch });
+    socket.emit('worker:probe_now', { allowLaunch, allowMenuPeek });
     return true;
   }
 
   public async triggerOpenFlow(workerId: string): Promise<{ ok: boolean; error?: string }> {
     if (workerId === 'local-server-id') {
-      const res = await openLocalFlowLoginPage();
+      const res = await openLocalFlowLoginPage(9222);
       if (res.ok) {
         setTimeout(() => { void this.probeLocalServerHealth(false); }, 1800);
       }
@@ -648,7 +652,7 @@ export class DispatcherService {
     error?: string;
   }> {
     if (workerId === 'local-server-id') {
-      return captureFlowScreenshot();
+      return captureFlowScreenshot({ port: 9222 });
     }
     const socket = this.getSocketByWorkerId(workerId);
     if (!socket || !socket.connected) {

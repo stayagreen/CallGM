@@ -3143,21 +3143,21 @@ export function getRunningServerAiVideoSummary(): string {
   return summaries.join(' | ').slice(0, 240);
 }
 
-export async function openLocalFlowLoginPage(): Promise<{ ok: boolean; error?: string }> {
+export async function openLocalFlowLoginPage(port = 9222): Promise<{ ok: boolean; error?: string }> {
   try {
-    const launched = await ensureBrowserLaunched({ flow: true });
+    const launched = await ensureBrowserLaunched({ flow: port === FLOW_CHROME_PORT });
     if (!launched) {
-      return { ok: false, error: '未能启动本机受控 Chrome（端口 9223），请确认本机已安装 Google Chrome' };
+      return { ok: false, error: `未能启动本机受控 Chrome（端口 ${port}），请确认本机已安装 Google Chrome` };
     }
     await new Promise((r) => setTimeout(r, 1000));
-    const targets = await CDP.List({ host: '127.0.0.1', port: FLOW_CHROME_PORT });
+    const targets = await CDP.List({ host: '127.0.0.1', port });
     const pages = (targets || []).filter((t: any) => t && t.type === 'page');
-    let flowTab = pages.find((t: any) => /labs\.google\/fx\/.*tools\/flow/i.test(String(t.url || '')));
+    let flowTab = pages.find((t: any) => isFlowPage(String(t.url || '')));
     if (!flowTab) {
-      flowTab = await CDP.New({ host: '127.0.0.1', port: FLOW_CHROME_PORT, url: FLOW_HOME_URL });
+      flowTab = await CDP.New({ host: '127.0.0.1', port, url: FLOW_HOME_URL });
     }
     if (flowTab?.id) {
-      await CDP.Activate({ host: '127.0.0.1', port: FLOW_CHROME_PORT, id: flowTab.id }).catch(() => {});
+      await CDP.Activate({ host: '127.0.0.1', port, id: flowTab.id }).catch(() => {});
     }
     return { ok: true };
   } catch (err: any) {
@@ -3350,6 +3350,8 @@ export function startAiVideoAutomationWatcher() {
   }, 3000);
 }
 
+const lastObservedCreditsByPort = new Map<number, { credits: number; observedAt: number }>();
+
 export interface FlowAccountHealthProbe {
   browserConnected: boolean;
   workspaceReady: boolean;
@@ -3365,8 +3367,10 @@ export interface FlowAccountHealthProbe {
 export async function probeFlowAccountHealth(options?: {
   port?: number;
   allowLaunch?: boolean;
+  allowMenuPeek?: boolean;
 }): Promise<FlowAccountHealthProbe> {
   const port = options?.port ?? FLOW_CHROME_PORT;
+  const allowMenuPeek = Boolean(options?.allowMenuPeek);
   const now = Date.now();
   const fallback: FlowAccountHealthProbe = {
     browserConnected: false,
@@ -3382,13 +3386,13 @@ export async function probeFlowAccountHealth(options?: {
 
   let targets: any[] = [];
   try {
-    targets = await CDP.List({ port });
+    targets = await CDP.List({ host: '127.0.0.1', port });
   } catch {
     if (options?.allowLaunch) {
       try {
         const launched = await ensureBrowserLaunched({ flow: port === FLOW_CHROME_PORT });
         if (launched) {
-          targets = await CDP.List({ port });
+          targets = await CDP.List({ host: '127.0.0.1', port });
         }
       } catch {}
     }
@@ -3410,15 +3414,19 @@ export async function probeFlowAccountHealth(options?: {
 
   let client: any = null;
   try {
-    client = await CDP({ target: target.id, port });
+    client = await CDP({ host: '127.0.0.1', target: target.id, port });
     const evalRes = await client.Runtime.evaluate({
+      awaitPromise: true,
       returnByValue: true,
-      expression: `(() => {
+      expression: `(async () => {
+        const ALLOW_MENU_PEEK = ${allowMenuPeek ? 'true' : 'false'};
         const url = String(location.href || '');
         const title = String(document.title || '');
-        const bodyText = String(document.body?.innerText || '').slice(0, 12000);
+        const bodyText = String(document.body?.innerText || '').slice(0, 16000);
         const lowerUrl = url.toLowerCase();
         const lowerText = bodyText.toLowerCase();
+        const isFlow = /^https:\\/\\/(?:flow\\.google(?:\\.com)?(?:[/?#]|$)|labs\\.google\\/(?:[^/?#]+\\/)*flow(?:[/?#]|$))/i.test(url);
+        const isLabsOrigin = /labs\\.google/i.test(location.hostname || '');
 
         // 1. Auth / Captcha detection
         let needsAuth = false;
@@ -3434,22 +3442,177 @@ export async function probeFlowAccountHealth(options?: {
           authReason = '页面要求重新登录或身份验证';
         }
 
-        // 2. Extract Google email (avatar aria-label / title / account chip)
         const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/;
         let googleEmail = null;
-        const candidates = document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], img[alt*="@"], [title*="@"], [data-email], header button, header a');
-        for (const el of candidates) {
-          const raw = [
-            el.getAttribute('data-email') || '',
-            el.getAttribute('aria-label') || '',
-            el.getAttribute('title') || '',
-            el.getAttribute('alt') || '',
-            (el.textContent || '').slice(0, 120)
-          ].join(' ');
-          const m = raw.match(emailRegex);
-          if (m && !m[0].toLowerCase().endsWith('@example.com')) {
-            googleEmail = m[0].toLowerCase();
-            break;
+        let credits = null;
+        let creditSource = '';
+
+        const parseCreditValue = (rawNum, suffix) => {
+          const cleaned = String(rawNum || '').replace(/,/g, '').trim();
+          const f = parseFloat(cleaned);
+          if (!Number.isFinite(f) || f < 0) return null;
+          const mult = suffix && /k/i.test(suffix) ? 1000 : 1;
+          const n = Math.round(f * mult);
+          return n >= 0 && n <= 10000000 ? n : null;
+        };
+
+        const extractCreditsFromObj = (obj, depth = 0) => {
+          if (!obj || typeof obj !== 'object' || depth > 7) return null;
+          if (Array.isArray(obj)) {
+            for (const item of obj) {
+              const found = extractCreditsFromObj(item, depth + 1);
+              if (found !== null) return found;
+            }
+            return null;
+          }
+          const priorityKeys = [
+            'credits', 'remainingCredits', 'availableCredits', 'creditBalance',
+            'aiCredits', 'remaining_credits', 'available_credits', 'credit_balance',
+            'totalCredits', 'balance'
+          ];
+          for (const k of priorityKeys) {
+            if (Object.prototype.hasOwnProperty.call(obj, k)) {
+              const v = obj[k];
+              if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10000000) {
+                return Math.floor(v);
+              }
+              if (typeof v === 'string' && /^\\d[\\d,]*$/.test(v.trim())) {
+                const parsed = parseCreditValue(v, '');
+                if (parsed !== null) return parsed;
+              }
+            }
+          }
+          for (const k of Object.keys(obj)) {
+            const found = extractCreditsFromObj(obj[k], depth + 1);
+            if (found !== null) return found;
+          }
+          return null;
+        };
+
+        const extractCreditsFromText = (txt) => {
+          if (!txt) return null;
+          let m = txt.match(/(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k)?\\s*(?:ai\\s*)?(?:credits?|pts|积分|點數|点数|點|点)(?!\\s*\\/\\s*s)/i);
+          if (m) {
+            const val = parseCreditValue(m[1], m[2]);
+            if (val !== null) return val;
+          }
+          m = txt.match(/(?:ai\\s*)?(?:credits?|积分|點數|点数|余额|剩餘积分|剩余积分)\\s*[:：]?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k)?/i);
+          if (m) {
+            const val = parseCreditValue(m[1], m[2]);
+            if (val !== null) return val;
+          }
+          return null;
+        };
+
+        // 2. Layer 1: Same-origin Google Flow session & official credits APIs (zero UI clicks!)
+        if (isFlow && !needsAuth) {
+          let accessToken = null;
+          const sessionPaths = isLabsOrigin
+            ? ['/fx/api/auth/session', '/api/auth/session']
+            : ['/api/auth/session', '/fx/api/auth/session'];
+          for (const sPath of sessionPaths) {
+            try {
+              const sRes = await fetch(sPath, {
+                credentials: 'include',
+                signal: AbortSignal.timeout(3500)
+              });
+              if (sRes.ok) {
+                const session = await sRes.json().catch(() => null);
+                if (session && typeof session === 'object') {
+                  const sessEmail = session?.user?.email;
+                  if (typeof sessEmail === 'string' && emailRegex.test(sessEmail)) {
+                    googleEmail = sessEmail.trim().toLowerCase();
+                  }
+                  accessToken = session?.access_token || session?.accessToken || accessToken;
+                  const sessCredits = extractCreditsFromObj(session);
+                  if (sessCredits !== null) {
+                    credits = sessCredits;
+                    creditSource = 'auth-session';
+                  }
+                  if (googleEmail || accessToken) break;
+                }
+              }
+            } catch {}
+          }
+
+          // Official aisandbox credits endpoint using session Bearer token
+          if (credits === null && typeof accessToken === 'string' && accessToken.length > 20) {
+            const apiUrls = [
+              'https://aisandbox-pa.googleapis.com/v1/credits',
+              'https://aisandbox-pa.googleapis.com/v1/user:getCredits'
+            ];
+            for (const apiUrl of apiUrls) {
+              try {
+                const cRes = await fetch(apiUrl, {
+                  method: 'GET',
+                  headers: { Authorization: 'Bearer ' + accessToken },
+                  signal: AbortSignal.timeout(4500)
+                });
+                if (cRes.ok) {
+                  const data = await cRes.json().catch(() => null);
+                  const found = extractCreditsFromObj(data);
+                  if (found !== null) {
+                    credits = found;
+                    creditSource = 'aisandbox-api';
+                    break;
+                  }
+                }
+              } catch {}
+            }
+          }
+
+          // Fallback same-origin Flow tRPC endpoints
+          if (credits === null) {
+            const trpcUrls = [
+              '/fx/api/trpc/videoFx.getVideoCreditStatus?input=%7B%22json%22%3Anull%7D',
+              '/fx/api/trpc/credits.getCredits?input=%7B%22json%22%3Anull%7D',
+              '/fx/api/trpc/user.getCreditStatus?input=%7B%22json%22%3Anull%7D'
+            ];
+            for (const tUrl of trpcUrls) {
+              try {
+                const tRes = await fetch(tUrl, {
+                  credentials: 'include',
+                  signal: AbortSignal.timeout(3500)
+                });
+                if (tRes.ok) {
+                  const data = await tRes.json().catch(() => null);
+                  const found = extractCreditsFromObj(data);
+                  if (found !== null) {
+                    credits = found;
+                    creditSource = 'trpc';
+                    break;
+                  }
+                }
+              } catch {}
+            }
+          }
+
+          // Check Next.js hydrated page data if available
+          if (credits === null && window.__NEXT_DATA__) {
+            const found = extractCreditsFromObj(window.__NEXT_DATA__);
+            if (found !== null) {
+              credits = found;
+              creditSource = 'next-data';
+            }
+          }
+        }
+
+        // 3. Extract Google email from DOM if not found in session
+        if (!googleEmail) {
+          const candidates = document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], img[alt*="@"], [title*="@"], [data-email], header button, header a');
+          for (const el of candidates) {
+            const raw = [
+              el.getAttribute('data-email') || '',
+              el.getAttribute('aria-label') || '',
+              el.getAttribute('title') || '',
+              el.getAttribute('alt') || '',
+              (el.textContent || '').slice(0, 120)
+            ].join(' ');
+            const m = raw.match(emailRegex);
+            if (m && !m[0].toLowerCase().endsWith('@example.com')) {
+              googleEmail = m[0].toLowerCase();
+              break;
+            }
           }
         }
         if (!googleEmail) {
@@ -3459,32 +3622,75 @@ export async function probeFlowAccountHealth(options?: {
           }
         }
 
-        // 3. Extract Flow credits (inspect badges/buttons/header text)
-        let credits = null;
-        const parseNum = (s) => {
-          const n = parseInt(String(s || '').replace(/,/g, ''), 10);
-          return Number.isFinite(n) && n >= 0 && n <= 10000000 ? n : null;
-        };
-        const creditEls = document.querySelectorAll('button, a, span, div');
-        for (const el of creditEls) {
-          if (el.children.length > 3) continue;
-          const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
-          if (!label || label.length > 80) continue;
-          let m = label.match(/(\\d[\\d,]*)\\s*(?:ai\\s*)?(?:credits?|pts|积分|点数)/i);
-          if (m) {
-            const val = parseNum(m[1]);
-            if (val !== null) { credits = val; break; }
+        // 4. Layer 2: Silent DOM scan for visible credits
+        const scanDomForCredits = (root) => {
+          const els = root.querySelectorAll('button, a, span, div, p');
+          for (const el of els) {
+            if (el.children.length > 4) continue;
+            const label = [
+              el.getAttribute('aria-label') || '',
+              el.getAttribute('title') || '',
+              el.textContent || ''
+            ].join(' ').trim();
+            if (!label || label.length > 100) continue;
+            const found = extractCreditsFromText(label);
+            if (found !== null) return found;
           }
-          m = label.match(/(?:ai\\s*)?(?:credits?|积分|点数|余额)\\s*[:：]?\\s*(\\d[\\d,]*)/i);
-          if (m) {
-            const val = parseNum(m[1]);
-            if (val !== null) { credits = val; break; }
+          return extractCreditsFromText(String(root.innerText || '').slice(0, 16000));
+        };
+
+        if (credits === null) {
+          const domVal = scanDomForCredits(document.body || document.documentElement);
+          if (domVal !== null) {
+            credits = domVal;
+            creditSource = 'dom';
           }
         }
 
-        const isFlow = /labs\\.google\\/fx\\/.*tools\\/flow/i.test(url);
+        // 5. Layer 3: Safe profile avatar menu peek (only on explicit manual probe when idle)
+        if (credits === null && ALLOW_MENU_PEEK && isFlow && !needsAuth) {
+          try {
+            const vw = window.innerWidth || 1280;
+            const buttons = Array.from(document.querySelectorAll('button, [role="button"], a'));
+            let avatarBtn = null;
+            for (const btn of buttons) {
+              const rect = btn.getBoundingClientRect();
+              if (rect.width < 20 || rect.height < 20 || rect.top > 110 || rect.right < vw - 220) continue;
+              const aria = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.getAttribute('mattooltip') || '')).toLowerCase();
+              const hasImg = Boolean(btn.querySelector('img'));
+              if (hasImg || aria.includes('@') || aria.includes('account') || aria.includes('profile') || aria.includes('credit') || aria.includes('账号') || aria.includes('账户') || aria.includes('积分')) {
+                avatarBtn = btn;
+                break;
+              }
+            }
+            if (avatarBtn) {
+              avatarBtn.click();
+              await new Promise((r) => setTimeout(r, 800));
+              const popups = document.querySelectorAll('[role="menu"], [role="dialog"], .cdk-overlay-pane, [data-radix-popper-content-wrapper], [aria-modal="true"]');
+              for (const pop of popups) {
+                const val = scanDomForCredits(pop);
+                if (val !== null) {
+                  credits = val;
+                  creditSource = 'avatar-menu';
+                  break;
+                }
+              }
+              if (credits === null) {
+                const val = scanDomForCredits(document.body || document.documentElement);
+                if (val !== null) {
+                  credits = val;
+                  creditSource = 'avatar-menu-body';
+                }
+              }
+              // Close menu cleanly
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+              await new Promise((r) => setTimeout(r, 150));
+            }
+          } catch {}
+        }
+
         const hasComposer = Boolean(document.querySelector('[contenteditable="true"], textarea'));
-        const workspaceReady = isFlow && !needsAuth && (hasComposer || /new project|新建项目|project/i.test(lowerText));
+        const workspaceReady = isFlow && !needsAuth && (hasComposer || /new project|新建项目|project/i.test(lowerText) || Boolean(googleEmail));
 
         return {
           url,
@@ -3493,6 +3699,7 @@ export async function probeFlowAccountHealth(options?: {
           authReason,
           googleEmail,
           credits,
+          creditSource,
           workspaceReady
         };
       })()`
@@ -3500,13 +3707,30 @@ export async function probeFlowAccountHealth(options?: {
 
     const val = evalRes?.result?.value;
     if (val && typeof val === 'object') {
+      let resolvedCredits = typeof val.credits === 'number' && Number.isFinite(val.credits) ? val.credits : null;
+      let source = typeof val.creditSource === 'string' ? val.creditSource : '';
+
+      if (resolvedCredits !== null) {
+        lastObservedCreditsByPort.set(port, { credits: resolvedCredits, observedAt: Date.now() });
+      } else {
+        const cached = lastObservedCreditsByPort.get(port);
+        if (cached && Date.now() - cached.observedAt < 30 * 60 * 1000) {
+          resolvedCredits = cached.credits;
+          source = 'network-cache';
+        }
+      }
+
+      console.log(
+        `[号池探针] port=${port} email=${val.googleEmail || '-'} credits=${resolvedCredits !== null ? resolvedCredits : '未读取'}${source ? ` (${source})` : ''} auth=${val.needsAuth ? '需验证' : '正常'}`
+      );
+
       return {
         browserConnected: true,
         workspaceReady: Boolean(val.workspaceReady),
         needsAuth: Boolean(val.needsAuth),
         authReason: typeof val.authReason === 'string' ? val.authReason : '',
         googleEmail: typeof val.googleEmail === 'string' ? val.googleEmail : null,
-        credits: typeof val.credits === 'number' && Number.isFinite(val.credits) ? val.credits : null,
+        credits: resolvedCredits,
         currentUrl: typeof val.url === 'string' ? val.url : String(target.url || ''),
         pageTitle: typeof val.title === 'string' ? val.title : String(target.title || ''),
         probedAt: Date.now()
@@ -3547,12 +3771,12 @@ export async function captureFlowScreenshot(options?: {
   const quality = Math.max(30, Math.min(90, options?.quality ?? 68));
   let targets: any[] = [];
   try {
-    targets = await CDP.List({ port });
+    targets = await CDP.List({ host: '127.0.0.1', port });
   } catch {
     return {
       ok: false,
       capturedAt: Date.now(),
-      error: `未检测到受控 Chrome (端口 ${port})，请确认虚拟机已启动 Flow 浏览器`
+      error: `未检测到受控 Chrome (端口 ${port})，请确认已启动 Flow 浏览器`
     };
   }
 
@@ -3572,7 +3796,7 @@ export async function captureFlowScreenshot(options?: {
 
   let client: any = null;
   try {
-    client = await CDP({ target: target.id, port });
+    client = await CDP({ host: '127.0.0.1', target: target.id, port });
     await client.Page.enable();
     const shot = await client.Page.captureScreenshot({
       format: 'jpeg',
