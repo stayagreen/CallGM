@@ -1459,10 +1459,58 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         </div>
                       </div>
 
-                      {/* Full Prompt */}
-                      <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words bg-slate-50 rounded-xl p-3.5 border border-slate-100">
-                        {t.prompt || '（无提示词）'}
-                      </p>
+                      {/* For non-AI-video (image tasks), keep prompt above outputs; for AI video, move outputs & ref images up and put prompt at the bottom */}
+                      {!isAiVideo && (
+                        <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words bg-slate-50 rounded-xl p-3.5 border border-slate-100">
+                          {t.prompt || '（无提示词）'}
+                        </p>
+                      )}
+
+                      {/* AI Video: Generated Videos first so results are immediately visible */}
+                      {isAiVideo && itemFiles.length > 0 && (
+                        <div>
+                          <p className="text-xs font-medium text-emerald-700 mb-2">
+                            生成的视频 ({itemFiles.length}) · 已自动存入本地视频库
+                          </p>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
+                            {itemFiles.map((vid, i) => {
+                              const cleanVid = vid.replace(/^downloads\/videos\//, '');
+                              const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
+                              const videoUrl = `/downloads/videos/${cleanVid}`;
+                              return (
+                                <div key={i} className="space-y-1.5">
+                                  <div
+                                    onClick={() => onViewVideo?.(videoUrl)}
+                                    className="aspect-[9/16] rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition relative group cursor-pointer bg-slate-900 flex items-center justify-center"
+                                  >
+                                    <img
+                                      src={thumbUrl}
+                                      alt={`视频 ${i + 1}`}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition"
+                                      loading="lazy"
+                                      onError={(e) => {
+                                        e.currentTarget.style.display = 'none';
+                                      }}
+                                    />
+                                    <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition flex items-center justify-center">
+                                      <PlayCircle className="text-white drop-shadow" size={34} />
+                                    </div>
+                                  </div>
+                                  <a
+                                    href={videoUrl}
+                                    download
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="w-full py-1.5 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition flex items-center justify-center gap-1"
+                                  >
+                                    <Download size={12} /> 下载视频
+                                  </a>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Reference Images */}
                       {Array.isArray(t.images) && t.images.length > 0 && (
@@ -1484,78 +1532,48 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         </div>
                       )}
 
-                      {/* Generated Outputs */}
-                      {itemFiles.length > 0 && (
+                      {/* Non-AI-video Generated Images */}
+                      {!isAiVideo && itemFiles.length > 0 && (
                         <div>
                           <p className="text-xs font-medium text-emerald-700 mb-2">
-                            {isAiVideo ? `生成的视频 (${itemFiles.length}) · 已自动存入本地视频库` : `生成的图片 (${itemFiles.length})`}
+                            生成的图片 ({itemFiles.length})
                           </p>
-                          {isAiVideo ? (
-                            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
-                              {itemFiles.map((vid, i) => {
-                                const cleanVid = vid.replace(/^downloads\/videos\//, '');
-                                const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
-                                const videoUrl = `/downloads/videos/${cleanVid}`;
-                                return (
-                                  <div key={i} className="space-y-1.5">
-                                    <div
-                                      onClick={() => onViewVideo?.(videoUrl)}
-                                      className="aspect-[9/16] rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition relative group cursor-pointer bg-slate-900 flex items-center justify-center"
-                                    >
-                                      <img
-                                        src={thumbUrl}
-                                        alt={`视频 ${i + 1}`}
-                                        referrerPolicy="no-referrer"
-                                        className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition"
-                                        loading="lazy"
-                                        onError={(e) => {
-                                          e.currentTarget.style.display = 'none';
-                                        }}
-                                      />
-                                      <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition flex items-center justify-center">
-                                        <PlayCircle className="text-white drop-shadow" size={34} />
-                                      </div>
-                                    </div>
-                                    <a
-                                      href={videoUrl}
-                                      download
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="w-full py-1.5 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition flex items-center justify-center gap-1"
-                                    >
-                                      <Download size={12} /> 下载视频
-                                    </a>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-6 gap-2.5">
-                              {itemFiles.map((img, i) => (
-                                <div key={i} className="space-y-1">
-                                  <div
-                                    onClick={() => onViewImage(`/downloads/${img}`)}
-                                    className="aspect-[9/16] rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition cursor-pointer bg-slate-100"
-                                  >
-                                    <img
-                                      src={`/api/thumbnails/downloads/${img}?t=${galleryUpdateToken}`}
-                                      alt={`成品图片 ${i + 1}`}
-                                      referrerPolicy="no-referrer"
-                                      className="w-full h-full object-cover"
-                                      loading="lazy"
-                                    />
-                                  </div>
-                                  <a
-                                    href={`/downloads/${img}`}
-                                    download
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="w-full py-1 px-1.5 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md transition flex items-center justify-center gap-1"
-                                  >
-                                    <Download size={11} /> 下载
-                                  </a>
+                          <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-6 gap-2.5">
+                            {itemFiles.map((img, i) => (
+                              <div key={i} className="space-y-1">
+                                <div
+                                  onClick={() => onViewImage(`/downloads/${img}`)}
+                                  className="aspect-[9/16] rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition cursor-pointer bg-slate-100"
+                                >
+                                  <img
+                                    src={`/api/thumbnails/downloads/${img}?t=${galleryUpdateToken}`}
+                                    alt={`成品图片 ${i + 1}`}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                    loading="lazy"
+                                  />
                                 </div>
-                              ))}
-                            </div>
-                          )}
+                                <a
+                                  href={`/downloads/${img}`}
+                                  download
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="w-full py-1 px-1.5 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md transition flex items-center justify-center gap-1"
+                                >
+                                  <Download size={11} /> 下载
+                                </a>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* AI Video: Full Prompt placed cleanly at the bottom */}
+                      {isAiVideo && (
+                        <div>
+                          <p className="text-xs font-medium text-slate-500 mb-1.5">提示词</p>
+                          <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words bg-slate-50 rounded-xl p-3.5 border border-slate-100">
+                            {t.prompt || '（无提示词）'}
+                          </p>
                         </div>
                       )}
                     </div>

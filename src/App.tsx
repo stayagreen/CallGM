@@ -12,6 +12,7 @@ import { XhsPhonePreview } from './components/XhsPhonePreview';
 import { AiVideoPoolMonitor } from './components/AiVideoPoolMonitor';
 import { PoolEnrollPage } from './components/PoolEnrollPage';
 import { TaskRecordsGallery } from './components/TaskRecordsGallery';
+import { WorkspaceNavBar } from './components/WorkspaceNavBar';
 import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
 
 // Shared type interfaces
@@ -326,10 +327,10 @@ function AuthenticatedApp() {
 
   return (
     <>
-      <div className="p-6 max-w-4xl mx-auto bg-gray-50 min-h-screen">
-          <div className="flex justify-between items-center mb-4 bg-white p-4 rounded-xl shadow-sm border border-gray-200">
-            <h1 className="text-xl font-bold">欢迎, {user.username} ({user.role})</h1>
-            <button onClick={logout} className="bg-red-500 text-white px-4 py-2 rounded-lg hover:bg-red-600 transition">登出</button>
+      <div className="px-4 py-4 sm:px-6 max-w-6xl mx-auto bg-gray-50 min-h-screen">
+          <div className="flex justify-between items-center mb-3 bg-white px-4 py-2.5 rounded-xl border border-slate-200/90">
+            <h1 className="text-base font-bold text-slate-800">欢迎, {user.username} <span className="text-xs font-medium text-slate-400 ml-1">({user.role})</span></h1>
+            <button onClick={logout} className="bg-rose-500 text-white px-3.5 py-1.5 text-xs font-semibold rounded-lg hover:bg-rose-600 transition cursor-pointer">登出</button>
           </div>
           <MainApp />
       </div>
@@ -3850,208 +3851,34 @@ function MainApp() {
     }
   };
 
+  const runningImageCount =
+    submittingJobs.length +
+    jobs.filter((j) => j.status === 'running' || j.status === 'pending').length;
+  const runningVideoCount =
+    submittingVideoJobs.length +
+    videoJobs.filter((j) => j.status === 'running' || j.status === 'pending' || j.status === 'client_rendering').length;
+  const runningAiVideoCount =
+    submittingAiVideoJobs.length +
+    aiVideoJobs.filter((j) => j.status === 'running' || j.status === 'pending').length;
+
   return (
-    <div className="p-4 sm:p-6 max-w-4xl mx-auto bg-gray-50 min-h-screen">
-      <div className="flex flex-col md:flex-row md:justify-between md:items-end border-b border-gray-200 mb-6 pb-2 md:pb-0 gap-3 relative">
-        <div className="flex flex-wrap gap-x-2 gap-y-1.5 md:gap-6 items-center w-full md:w-auto">
-          {/* Tasks Dropdown */}
-          <div className="relative">
-            <button 
-              onClick={() => setShowNavDropdown(showNavDropdown === 'tasks' ? null : 'tasks')} 
-              className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-                ['tasks', 'video_tasks', 'ai_video_tasks'].includes(activeTab) 
-                  ? 'bg-blue-50 text-blue-600 md:bg-transparent md:border-b-2 md:border-blue-600 font-semibold' 
-                  : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
-              }`}
-            >
-              任务 <ChevronDown size={14}/>
-            </button>
-            {showNavDropdown === 'tasks' && (
-              <div className="absolute top-full left-0 mt-1 w-32 bg-white border border-gray-100 shadow-lg rounded-xl overflow-hidden z-50">
-                <button 
-                  onClick={() => { setActiveTab('tasks'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'tasks' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  生图任务
-                </button>
-                <button 
-                  onClick={() => { setActiveTab('video_tasks'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'video_tasks' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  视频任务
-                </button>
-                <button 
-                  onClick={() => { setActiveTab('ai_video_tasks'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'ai_video_tasks' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  AI视频
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Records Dropdown */}
-          <div className="relative">
-            <button 
-              onClick={() => setShowNavDropdown(showNavDropdown === 'records' ? null : 'records')} 
-              className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-                ['records', 'video_records', 'ai_video_records'].includes(activeTab) 
-                  ? 'bg-blue-50 text-blue-600 md:bg-transparent md:border-b-2 md:border-blue-600 font-semibold' 
-                  : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
-              }`}
-            >
-              任务记录 <ChevronDown size={14}/>
-            </button>
-            {showNavDropdown === 'records' && (
-              <div className="absolute top-full left-0 mt-1 w-32 bg-white border border-gray-100 shadow-lg rounded-xl overflow-hidden z-50">
-                <button 
-                  onClick={() => { setActiveTab('records'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'records' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  生图记录
-                </button>
-                <button 
-                  onClick={() => { setActiveTab('video_records'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'video_records' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  视频记录
-                </button>
-                <button 
-                  onClick={() => { setActiveTab('ai_video_records'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'ai_video_records' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  AI视频记录
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Gallery Dropdown */}
-          <div className="relative">
-            <button 
-              onClick={() => setShowNavDropdown(showNavDropdown === 'gallery' ? null : 'gallery')} 
-              className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-                ['gallery', 'video_gallery'].includes(activeTab) 
-                  ? 'bg-blue-50 text-blue-600 md:bg-transparent md:border-b-2 md:border-blue-600 font-semibold' 
-                  : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
-              }`}
-            >
-              素材库 <ChevronDown size={14}/>
-            </button>
-            {showNavDropdown === 'gallery' && (
-              <div className="absolute top-full left-0 mt-1 w-32 bg-white border border-gray-100 shadow-lg rounded-xl overflow-hidden z-50">
-                <button 
-                  onClick={() => { setActiveTab('gallery'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'gallery' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  本地图库
-                </button>
-                <button 
-                  onClick={() => { setActiveTab('video_gallery'); setShowNavDropdown(null); }}
-                  className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'video_gallery' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                >
-                  本地视频库
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Xiaohongshu Notes Publishing Summaries (小红书发布) */}
-          <button 
-            type="button"
-            onClick={() => { setActiveTab('xhs_notes'); setShowNavDropdown(null); }}
-            className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-              activeTab === 'xhs_notes' 
-                ? 'bg-red-50 text-red-600 md:bg-transparent md:border-b-2 md:border-red-500 md:text-red-500 font-semibold' 
-                : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
-            }`}
-          >
-            小红书发布
-          </button>
-
-          {/* Admin Dropdown */}
-          {user?.role === 'admin' && (
-            <div className="relative">
-              <button 
-                onClick={() => setShowNavDropdown(showNavDropdown === 'admin' ? null : 'admin')} 
-                className={`text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer rounded-lg md:rounded-none px-2.5 py-1.5 md:px-0 md:py-0 md:pb-3 ${
-                  ['users', 'proxy', 'workers'].includes(activeTab) 
-                    ? 'bg-blue-50 text-blue-600 md:bg-transparent md:border-b-2 md:border-blue-600 font-semibold' 
-                    : 'text-gray-500 hover:bg-gray-100 hover:text-gray-800 md:hover:bg-transparent'
-                }`}
-              >
-                管理员 <ChevronDown size={14}/>
-              </button>
-              {showNavDropdown === 'admin' && (
-                <div className="absolute top-full left-0 mt-1 w-32 bg-white border border-gray-100 shadow-lg rounded-xl overflow-hidden z-50">
-                  <button 
-                    onClick={() => { setActiveTab('users'); setShowNavDropdown(null); }}
-                    className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'users' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                  >
-                    用户管理
-                  </button>
-                  <button 
-                    onClick={() => { setActiveTab('workers'); setShowNavDropdown(null); }}
-                    className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'workers' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                  >
-                    号池监控
-                  </button>
-                  <button 
-                    onClick={() => { setActiveTab('proxy'); setShowNavDropdown(null); }}
-                    className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 ${activeTab === 'proxy' ? 'text-blue-600 font-bold' : 'text-gray-700'}`}
-                  >
-                    远程加速 (P2P)
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-        <div className="flex flex-wrap gap-1.5 items-center w-full md:w-auto justify-end md:justify-start">
-          {/* Chrome CDP 智能诊断状态组件 */}
-          <button
-            onClick={checkAndLaunchCDP}
-            disabled={cdpStatus === 'detecting' || cdpStatus === 'launching'}
-            className={`md:mb-2 px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer ${
-              cdpStatus === 'ready' 
-                ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
-                : cdpStatus === 'detecting' || cdpStatus === 'launching'
-                ? 'bg-amber-50 text-amber-700 animate-pulse border border-amber-200'
-                : 'bg-red-50 text-red-600 hover:bg-red-100 border border-red-200'
-            }`}
-            title={cdpMessage}
-          >
-            <Chrome size={14} className={cdpStatus === 'detecting' || cdpStatus === 'launching' ? 'animate-spin' : ''} />
-            <span className="hidden md:inline">
-              {cdpStatus === 'ready' && 'Chrome调试 (CDP) 就绪'}
-              {(cdpStatus === 'detecting' || cdpStatus === 'launching') && '配置/唤醒 Chrome 中...'}
-              {(cdpStatus === 'failed' || cdpStatus === 'not_running') && 'CDP 环境未就绪 (点击极速配置)'}
-            </span>
-            <span className="inline md:hidden">
-              {cdpStatus === 'ready' ? 'CDP就绪' : 'CDP错误/自检'}
-            </span>
-          </button>
-
-          <button 
-            onClick={() => setShowProfileModal(true)} 
-            className="md:mb-2 p-1.5 md:p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition flex items-center gap-1.5" 
-            title="个人设置"
-          >
-            <User size={18} />
-            <span className="text-sm font-medium hidden sm:inline">个人设置</span>
-          </button>
-          {user?.role === 'admin' && (
-            <button 
-              onClick={() => setShowConfigModal(true)} 
-              className="md:mb-2 p-1.5 md:p-2 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition flex items-center gap-1.5" 
-              title="系统设置"
-            >
-              <Settings size={18} />
-              <span className="text-sm font-medium hidden sm:inline">系统设置</span>
-            </button>
-          )}
-        </div>
-      </div>
+    <div className="w-full min-h-[calc(100vh-88px)]">
+      <WorkspaceNavBar
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          setShowNavDropdown(null);
+        }}
+        isAdmin={user?.role === 'admin'}
+        cdpStatus={cdpStatus}
+        cdpMessage={cdpMessage}
+        onCheckAndLaunchCDP={checkAndLaunchCDP}
+        onOpenProfile={() => setShowProfileModal(true)}
+        onOpenConfig={() => setShowConfigModal(true)}
+        runningImageCount={runningImageCount}
+        runningVideoCount={runningVideoCount}
+        runningAiVideoCount={runningAiVideoCount}
+      />
       
       {activeTab === 'tasks' && (
         <>
