@@ -2910,10 +2910,13 @@ async function startServer() {
         }
 
         // Strict server-side clamping for AI video self-healing config fields
+        // Automatically enforce Rec.709 color protection and single-channel video queue
         const sanitizedSelfHeal = normalizeSelfHealConfig(body);
         const sanitizedBody = {
             ...body,
-            ...sanitizedSelfHeal
+            ...sanitizedSelfHeal,
+            videoColorProtection: 'bt709',
+            videoConcurrency: 1
         };
         
         // 1. Save to File
@@ -2950,6 +2953,161 @@ async function startServer() {
     } catch (e: any) {
         console.error(`[Config] Route Error:`, e);
         res.status(500).json({ error: e.message || 'Internal Server Error' });
+    }
+  });
+
+  app.get('/api/admin/env-status', requireAdmin, async (req, res) => {
+    try {
+      let savedConfig: any = {};
+      if (fs.existsSync(configPath)) {
+        try {
+          savedConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        } catch {}
+      }
+
+      const platform = os.platform();
+      const homeDir = os.homedir();
+
+      // 1. Detect Chrome executable
+      const customChrome = typeof savedConfig.chromePath === 'string' ? savedConfig.chromePath.trim() : '';
+      let chromeFound = false;
+      let chromeResolvedPath = '';
+      let chromeSource: 'custom' | 'auto' | 'missing' = 'missing';
+
+      if (customChrome && fs.existsSync(customChrome)) {
+        chromeFound = true;
+        chromeResolvedPath = customChrome;
+        chromeSource = 'custom';
+      } else {
+        const candidates: string[] = [];
+        if (platform === 'win32') {
+          candidates.push(
+            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
+          );
+          if (process.env.LOCALAPPDATA) {
+            candidates.push(path.join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe'));
+          }
+          if (homeDir) {
+            candidates.push(path.join(homeDir, 'AppData\\Local\\Google\\Chrome\\Application\\chrome.exe'));
+          }
+        } else if (platform === 'darwin') {
+          candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+        } else {
+          candidates.push(
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/google-chrome-unstable',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser'
+          );
+        }
+        const autoChrome = candidates.find((p) => fs.existsSync(p));
+        if (autoChrome) {
+          chromeFound = true;
+          chromeResolvedPath = autoChrome;
+          chromeSource = 'auto';
+        } else {
+          chromeResolvedPath = customChrome || candidates[0] || '';
+          chromeSource = 'missing';
+        }
+      }
+
+      // 2. Detect Gemini Browser UserDataDir
+      const customUserData = typeof savedConfig.userDataDir === 'string' ? savedConfig.userDataDir.trim() : '';
+      const defaultUserData = platform === 'win32' ? 'C:\\ChromeDebug' : path.join(dataDir, 'gemini-chrome');
+      const resolvedUserData = customUserData || defaultUserData;
+
+      // 3. Detect System Downloads Dir
+      const customDownloads = typeof savedConfig.systemDownloadsDir === 'string' ? savedConfig.systemDownloadsDir.trim() : '';
+      const defaultDownloads = path.join(homeDir, 'Downloads');
+      const resolvedDownloads = customDownloads || defaultDownloads;
+      const downloadsExists = fs.existsSync(resolvedDownloads);
+
+      // 4. Detect Real-ESRGAN binary
+      const isWin = platform === 'win32';
+      const binName = isWin ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan';
+      const customEsrgan = typeof savedConfig.realesrganPath === 'string' ? savedConfig.realesrganPath.trim() : '';
+      let esrganFound = false;
+      let esrganResolvedPath = '';
+      let esrganSource: 'custom' | 'auto' | 'missing' = 'missing';
+
+      const checkCustomExists = (raw: string): string => {
+        if (!raw) return '';
+        if (fs.existsSync(raw)) return raw;
+        const abs = path.resolve(process.cwd(), raw);
+        if (fs.existsSync(abs)) return abs;
+        return '';
+      };
+
+      const customResolved = checkCustomExists(customEsrgan);
+      if (customResolved) {
+        esrganFound = true;
+        esrganResolvedPath = customResolved;
+        esrganSource = 'custom';
+      } else {
+        const autoCandidates = [
+          path.join(process.cwd(), binName),
+          path.join(process.cwd(), 'bin', binName),
+          path.join(process.cwd(), 'tools', binName),
+          path.join(process.cwd(), 'realesrgan', binName),
+          path.join(process.cwd(), 'realesrgan-ncnn-vulkan', binName),
+        ];
+        const autoHit = autoCandidates.find((p) => fs.existsSync(p));
+        if (autoHit) {
+          esrganFound = true;
+          esrganResolvedPath = autoHit;
+          esrganSource = 'auto';
+        } else {
+          // Check PATH non-blockingly via where / which
+          const locator = isWin ? 'where' : 'which';
+          const pathHit = await new Promise<string>((resolve) => {
+            execFile(locator, [binName], { timeout: 2000 }, (err, stdout) => {
+              if (err || !stdout) return resolve('');
+              const firstLine = stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+              resolve(firstLine);
+            });
+          });
+          if (pathHit) {
+            esrganFound = true;
+            esrganResolvedPath = pathHit;
+            esrganSource = 'auto';
+          } else {
+            esrganFound = false;
+            esrganResolvedPath = customEsrgan || '';
+            esrganSource = 'missing';
+          }
+        }
+      }
+
+      res.json({
+        platform,
+        chrome: {
+          found: chromeFound,
+          path: chromeResolvedPath,
+          source: chromeSource,
+        },
+        userDataDir: {
+          path: resolvedUserData,
+          exists: fs.existsSync(resolvedUserData),
+          source: customUserData ? 'custom' : 'auto',
+          defaultPath: defaultUserData,
+        },
+        systemDownloadsDir: {
+          path: resolvedDownloads,
+          exists: downloadsExists,
+          source: customDownloads ? 'custom' : 'auto',
+          defaultPath: defaultDownloads,
+        },
+        realesrgan: {
+          found: esrganFound,
+          path: esrganResolvedPath,
+          source: esrganSource,
+        },
+      });
+    } catch (e: any) {
+      console.error('[EnvStatus] Detection error:', e);
+      res.status(500).json({ error: e.message || 'Failed to detect environment' });
     }
   });
 

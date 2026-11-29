@@ -16,6 +16,7 @@ import { WorkspaceNavBar, type WorkspaceTab } from './components/WorkspaceNavBar
 import { PromptLibrary } from './components/PromptLibrary';
 import { PromptEditorModal } from './components/PromptEditorModal';
 import { PromptPickerModal } from './components/PromptPickerModal';
+import { SystemSettingsModal } from './components/SystemSettingsModal';
 import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
 import type { PromptDraftInput, PromptMediaItem, PromptTemplate, PromptTemplateScope, PromptTemplateType } from './types/promptLibrary';
 
@@ -1768,27 +1769,33 @@ function MainApp() {
 
   const [isSettingUpESRGAN, setIsSettingUpESRGAN] = useState(false);
 
-  const handleDownloadRealESRGAN = async () => {
-    if (window.confirm('确认要一键部署/下载 Real-ESRGAN Windows 离线包吗？\n后台将直接从 GitHub 下载官方发布的 Windows 离线版本（约 25MB）并自动解压配置，无需您手动操作，这可以彻底解决“命令或文件未找到”的报错！')) {
-      setIsSettingUpESRGAN(true);
-      try {
-        const res = await fetch('/api/admin/realesrgan/setup', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' }
-        });
-        const data = await res.json();
-        if (res.ok && data.success) {
-          alert('部署成功！\n\nReal-ESRGAN Windows 离线环境已配置完成！\n超分执行路径已自动更新为: ' + data.path + '\n\n现在您可以随时使用超分功能了。若本地部署到其他机器，GitHub 更新后此路径及依赖也将一并保留！');
-          setSystemConfig(prev => ({ ...prev, realesrganPath: data.path }));
-        } else {
-          alert('部署失败：' + (data.error || '未知错误'));
-        }
-      } catch (err) {
-        console.error('Real-ESRGAN automatic setup failed:', err);
-        alert('自动部署请求失败，请检查网络是否通畅（GitHub 连接状况）。');
-      } finally {
-        setIsSettingUpESRGAN(false);
+  const handleDownloadRealESRGAN = async (): Promise<{ ok: boolean; message: string }> => {
+    setIsSettingUpESRGAN(true);
+    try {
+      const res = await fetch('/api/admin/realesrgan/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setSystemConfig((prev: any) => ({ ...prev, realesrganPath: data.path }));
+        return {
+          ok: true,
+          message: `部署成功，超分执行路径已自动配置为：${data.path}`
+        };
       }
+      return {
+        ok: false,
+        message: '部署失败：' + (data.error || '未知错误')
+      };
+    } catch (err) {
+      console.error('Real-ESRGAN automatic setup failed:', err);
+      return {
+        ok: false,
+        message: '自动部署请求失败，请检查网络连接（GitHub 访问状况）。'
+      };
+    } finally {
+      setIsSettingUpESRGAN(false);
     }
   };
 
@@ -3940,47 +3947,41 @@ function MainApp() {
     }
   };
 
-  const saveConfig = async () => {
+  const saveConfig = async (): Promise<{ ok: boolean; error?: string; focusTab?: 'xhs_llm' }> => {
     if (!systemConfig.xhsPrompt || !systemConfig.xhsPrompt.trim()) {
-      alert('小红书笔记提示词不能为空！');
-      return;
+      return { ok: false, error: '小红书笔记提示词不能为空！', focusTab: 'xhs_llm' };
     }
     setIsSavingConfig(true);
     try {
-      console.log('Original config:', systemConfig);
-      // Clean up systemDownloadsDir to remove invisible characters (like LRM from Windows Explorer) and trim whitespace
+      // Clean up paths to remove invisible characters (like LRM from Windows Explorer) and trim whitespace
       const cleanedConfig = {
         ...systemConfig,
         systemDownloadsDir: systemConfig.systemDownloadsDir ? systemConfig.systemDownloadsDir.replace(/[\u200B-\u200D\uFEFF\u200E\u200F]/g, '').trim() : '',
         chromePath: systemConfig.chromePath?.trim() || '',
-        userDataDir: systemConfig.userDataDir?.trim() || ''
+        userDataDir: systemConfig.userDataDir?.trim() || '',
+        realesrganPath: systemConfig.realesrganPath?.trim() || '',
+        videoColorProtection: 'bt709',
+        videoConcurrency: 1
       };
-      
-      console.log('Sending config to server:', cleanedConfig);
-      
+
       const response = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(cleanedConfig)
       });
-      
+
       if (!response.ok) {
-          throw new Error('Server responded with ' + response.status);
+        const errData = await response.json().catch(() => null);
+        throw new Error(errData?.error || ('Server responded with ' + response.status));
       }
-      
-      const result = await response.json();
-      console.log('Server response:', result);
 
       setSystemConfig(cleanedConfig);
-      
-      // Artificial delay so the loading UI is actually visible to users indicating that work was done.
-      await new Promise(resolve => setTimeout(resolve, 800));
-      
+      await new Promise(resolve => setTimeout(resolve, 450));
       setShowConfigModal(false);
-      alert('系统设置已保存！');
+      return { ok: true };
     } catch (e: any) {
       console.error(e);
-      alert('保存失败: ' + e.message);
+      return { ok: false, error: '保存失败：' + (e?.message || '未知错误') };
     } finally {
       setIsSavingConfig(false);
     }
@@ -8149,460 +8150,19 @@ function MainApp() {
       )}
 
       {showConfigModal && user?.role === 'admin' && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-[999]">
-          <div className="relative bg-white p-8 rounded-2xl shadow-xl w-full max-w-lg">
-            {isSavingConfig && (
-              <div className="absolute inset-0 bg-white/80 backdrop-blur-[2px] flex flex-col items-center justify-center z-50 rounded-2xl">
-                <div className="animate-spin rounded-full h-12 w-12 border-4 border-blue-500 border-t-transparent mb-4"></div>
-                <p className="text-blue-600 font-medium text-lg shadow-sm">正在保存设置...</p>
-              </div>
-            )}
-            
-            <div className="flex justify-between items-center mb-6">
-              <h2 className="text-2xl font-bold text-gray-800">系统设置</h2>
-              <button disabled={isSavingConfig} onClick={() => setShowConfigModal(false)} className="text-gray-400 hover:text-gray-600 disabled:opacity-50"><X size={24}/></button>
-            </div>
-            <div className="mb-6 space-y-4 max-h-[60vh] overflow-y-auto pr-2 custom-scrollbar">
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm" open>
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Settings size={18} className="text-blue-500"/> 基础环境与路径配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4">
-                  <div className="grid grid-cols-1 gap-4">
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">Chrome 程序路径 (.exe)：</label>
-                      <input
-                        type="text"
-                        className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
-                        value={systemConfig.chromePath}
-                        onChange={(e) => setSystemConfig({...systemConfig, chromePath: e.target.value})}
-                        placeholder="例如: C:\Program Files\Google\Chrome\Application\chrome.exe"
-                      />
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">浏览器用户数据目录 (UserData)：</label>
-                      <input
-                        type="text"
-                        className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
-                        value={systemConfig.userDataDir}
-                        onChange={(e) => setSystemConfig({...systemConfig, userDataDir: e.target.value})}
-                        placeholder="例如: C:\ChromeDebug"
-                      />
-                      <p className="text-xs text-gray-400 mt-1">※ 重要：请确保此目录未被其它浏览器窗口占用。若出现崩溃，请尝试更换此路径。</p>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">浏览器默认下载目录 (绝对路径)：</label>
-                    <input
-                      type="text"
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
-                      value={systemConfig.systemDownloadsDir}
-                      onChange={(e) => setSystemConfig({...systemConfig, systemDownloadsDir: e.target.value})}
-                      placeholder="例如: C:\Users\YourName\Downloads"
-                    />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">Real-ESRGAN 超分执行文件路径 (.exe / Command)：</label>
-                    <input
-                      type="text"
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
-                      value={systemConfig.realesrganPath || ''}
-                      onChange={(e) => setSystemConfig({...systemConfig, realesrganPath: e.target.value})}
-                      placeholder="例如: realesrgan-ncnn-vulkan.exe 或 F:\tools\realesrgan-ncnn-vulkan.exe"
-                    />
-                    <p className="text-xs text-gray-400 mt-1">※ 若留空，将默认在项目根目录、bin、tools、realesrgan目录内寻找，或读取系统 PATH 环境。推荐在此配置您的本地绝对路径。</p>
-                    <div className="mt-2 flex items-center gap-3">
-                      <button
-                        type="button"
-                        disabled={isSettingUpESRGAN}
-                        onClick={handleDownloadRealESRGAN}
-                        className={`px-4 py-2 text-xs font-semibold rounded-lg shadow-sm transition flex items-center gap-1.5 ${
-                          isSettingUpESRGAN 
-                            ? 'bg-gray-100 text-gray-400 cursor-not-allowed animate-pulse' 
-                            : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
-                        }`}
-                      >
-                        <Sparkles size={14} className={isSettingUpESRGAN ? "animate-spin text-indigo-400" : "text-indigo-600"} />
-                        {isSettingUpESRGAN ? '正在下载部署，请勿关闭页面(耗时约15-30秒)...' : '📦 一键从 GitHub 下载并自动部署 Real-ESRGAN Windows 离线环境'}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 pt-1">
-                    <input
-                      type="checkbox"
-                      id="headless"
-                      className="w-4 h-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500 cursor-pointer"
-                      checked={systemConfig.headless !== false}
-                      onChange={(e) => setSystemConfig({...systemConfig, headless: e.target.checked})}
-                    />
-                    <label htmlFor="headless" className="font-semibold text-gray-700 cursor-pointer text-sm select-none">
-                      无头模式 (后台运行浏览器，取消勾选可在虚拟机/执行端显示浏览器界面)
-                    </label>
-                  </div>
-                </div>
-              </details>
-
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm">
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Settings size={18} className="text-blue-500"/> 任务分配与并发配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4">
-                  <div className="grid grid-cols-2 gap-4 bg-white">
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">全局任务分配方式:</label>
-                      <select 
-                        className="w-full p-2 border border-gray-200 rounded-lg outline-none bg-white font-medium text-blue-700"
-                        value={systemConfig.dispatchStrategy || 'server'}
-                        onChange={(e) => setSystemConfig({...systemConfig, dispatchStrategy: e.target.value})}
-                      >
-                        <option value="server">本地服务器执行</option>
-                        <option value="worker">仅节点虚拟机执行</option>
-                        <option value="all">所有设备通过抢单执行</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">全局任务最大并发数:</label>
-                      <input type="number" min="1" className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800" value={systemConfig.globalConcurrency || 3} onChange={(e) => setSystemConfig({...systemConfig, globalConcurrency: parseInt(e.target.value) || 1})} />
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700 flex items-center gap-1.5">
-                        视频渲染并发数:
-                        <span className="text-[10px] font-medium text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-100">排队单通道</span>
-                      </label>
-                      <input 
-                        type="number" 
-                        disabled 
-                        className="w-full p-2 border border-gray-200 rounded-lg bg-gray-50 text-gray-400 cursor-not-allowed font-medium" 
-                        value={1} 
-                      />
-                      <p className="text-[10px] text-gray-400 mt-1">※ 已锁定为“单任务排队执行”机制，一个完成再接下一个，保障服务器/电脑性能与稳定。</p>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">图片质量模式:</label>
-                      <select 
-                        className="w-full p-2 border border-gray-200 rounded-lg bg-white" 
-                        value={systemConfig.imageQuality || 'performance'} 
-                        onChange={(e) => setSystemConfig({...systemConfig, imageQuality: e.target.value as any})}
-                      >
-                        <option value="fastSpeed">极速</option>
-                        <option value="performance">平衡</option>
-                        <option value="highQuality">保真</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">去水印探测区域宽度占比 (%):</label>
-                      <input 
-                        type="number" 
-                        min="1" 
-                        max="100" 
-                        className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800" 
-                        value={systemConfig.watermarkRoiWPercent !== undefined ? systemConfig.watermarkRoiWPercent : 15} 
-                        onChange={(e) => setSystemConfig({...systemConfig, watermarkRoiWPercent: parseInt(e.target.value) || 0})} 
-                      />
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">去水印探测区域高度占比 (%):</label>
-                      <input 
-                        type="number" 
-                        min="1" 
-                        max="100" 
-                        className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800" 
-                        value={systemConfig.watermarkRoiHPercent !== undefined ? systemConfig.watermarkRoiHPercent : 10} 
-                        onChange={(e) => setSystemConfig({...systemConfig, watermarkRoiHPercent: parseInt(e.target.value) || 0})} 
-                      />
-                    </div>
-                  </div>
-                </div>
-              </details>
-
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm">
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Clock size={18} className="text-blue-500"/> 自动化时间与重试配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4">
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">粘贴图后等待(秒):</label>
-                      <div className="flex gap-1">
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.pasteMin || 5} onChange={(e) => setSystemConfig({...systemConfig, pasteMin: parseInt(e.target.value)})} />
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.pasteMax || 5} onChange={(e) => setSystemConfig({...systemConfig, pasteMax: parseInt(e.target.value)})} />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">图片出现后等待(秒):</label>
-                      <div className="flex gap-1">
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.clickMin || 8} onChange={(e) => setSystemConfig({...systemConfig, clickMin: parseInt(e.target.value)})} />
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.clickMax || 8} onChange={(e) => setSystemConfig({...systemConfig, clickMax: parseInt(e.target.value)})} />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">下载超时等待(秒):</label>
-                      <div className="flex gap-1">
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.downloadMin || 120} onChange={(e) => setSystemConfig({...systemConfig, downloadMin: parseInt(e.target.value)})} />
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.downloadMax || 120} onChange={(e) => setSystemConfig({...systemConfig, downloadMax: parseInt(e.target.value)})} />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">任务间隔等待(秒):</label>
-                      <div className="flex gap-1">
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.taskMin || 5} onChange={(e) => setSystemConfig({...systemConfig, taskMin: parseInt(e.target.value)})} />
-                        <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.taskMax || 5} onChange={(e) => setSystemConfig({...systemConfig, taskMax: parseInt(e.target.value)})} />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">点击下载后等待(秒):</label>
-                      <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.downloadCheckDelay || 1} onChange={(e) => setSystemConfig({...systemConfig, downloadCheckDelay: parseInt(e.target.value)})} />
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">图片下载重试次数:</label>
-                      <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.downloadRetries || 3} onChange={(e) => setSystemConfig({...systemConfig, downloadRetries: parseInt(e.target.value)})} />
-                    </div>
-                  </div>
-
-                  <div className="pt-4 mt-2 border-t border-gray-100 space-y-3">
-                    <div className="text-xs font-bold text-slate-800">AI 视频自愈与安全重启策略（单机 & 多节点号池通用）</div>
-                    <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block mb-1 font-semibold text-gray-700">AI 视频自动重试上限 (次):</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={5}
-                          className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800"
-                          value={systemConfig.aiVideoMaxAutoRetries ?? 2}
-                          onChange={(e) => {
-                            const v = parseInt(e.target.value, 10);
-                            setSystemConfig({
-                              ...systemConfig,
-                              aiVideoMaxAutoRetries: Number.isFinite(v) ? Math.max(0, Math.min(5, v)) : 0
-                            });
-                          }}
-                        />
-                        <p className="text-[11px] text-gray-400 mt-1">推荐 2 次：先页内刷新重试，仍失败则排空重启受控浏览器或秒切健康节点。</p>
-                      </div>
-                      <div>
-                        <label className="block mb-1 font-semibold text-gray-700">空闲定期重启浏览器阈值 (条):</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={500}
-                          className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800"
-                          value={systemConfig.aiVideoIdleRestartThreshold ?? 40}
-                          onChange={(e) => {
-                            const v = parseInt(e.target.value, 10);
-                            setSystemConfig({
-                              ...systemConfig,
-                              aiVideoIdleRestartThreshold: Number.isFinite(v) ? Math.max(0, Math.min(500, v)) : 0
-                            });
-                          }}
-                        />
-                        <p className="text-[11px] text-gray-400 mt-1">节点每累计完成该条数且完全空闲时，自动静默重启受控浏览器释放内存（填 0 关闭）。</p>
-                      </div>
-                    </div>
-                    <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                        checked={systemConfig.aiVideoAutoRestartBrowser !== false}
-                        onChange={(e) => setSystemConfig({ ...systemConfig, aiVideoAutoRestartBrowser: e.target.checked })}
-                      />
-                      <span className="text-xs text-slate-700 leading-relaxed">
-                        <strong className="font-semibold text-slate-900">允许异常时自动安全重启受控 Chrome</strong>
-                        <span className="block text-[11px] text-slate-500 mt-0.5">
-                          仅重启受控端口（9223 / 9222）对应的浏览器，绝不影响日常 Chrome；自动等待同机并发渲染结束后再重启，并启用阶段防重机制避免重复扣积分。
-                        </span>
-                      </span>
-                    </label>
-                  </div>
-                </div>
-              </details>
-
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm" open>
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Sparkles size={18} className="text-purple-500"/> AI 大模型配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4">
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">OpenCode API Base URL（API 接口地址）：</label>
-                    <input
-                      type="text"
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-purple-500 outline-none text-sm"
-                      value={systemConfig.openCodeApiUrl || ''}
-                      onChange={(e) => setSystemConfig({...systemConfig, openCodeApiUrl: e.target.value})}
-                      placeholder="https://opencode.ai/zen/go/v1"
-                    />
-                    <p className="text-xs text-gray-400 mt-2">※ 默认为 https://opencode.ai/zen/go/v1。系统会自动识别您的模型分类（如 MiniMax、Qwen 等）来兼容 /messages 端点或 /chat/completions 格式。</p>
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">OpenCode API Key（API 密钥）：</label>
-                    <input
-                      type="password"
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-purple-500 outline-none text-sm"
-                      value={systemConfig.openCodeApiKey || ''}
-                      onChange={(e) => setSystemConfig({...systemConfig, openCodeApiKey: e.target.value})}
-                      placeholder="sk-..."
-                    />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">大模型 Model Name（模型名称）：</label>
-                    <input
-                      type="text"
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-purple-500 outline-none text-sm"
-                      value={systemConfig.openCodeModel || ''}
-                      onChange={(e) => setSystemConfig({...systemConfig, openCodeModel: e.target.value})}
-                      placeholder="opencode-go/minimax-m3"
-                    />
-                    <p className="text-xs text-indigo-500 mt-2 font-medium">※ 默认模型为 opencode-go/minimax-m3，同时支持各种 MiniMax、OpenCode 等兼容的模型名称（如 minimax-m3，abab6.5s-chat ）。</p>
-                  </div>
-                </div>
-              </details>
-
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm" open>
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Film size={18} className="text-orange-500"/> 视频渲染与音视频质量配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4 bg-white">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">视频渲染核心引擎方案：</label>
-                      <select 
-                        className="w-full p-2.5 border border-gray-200 rounded-lg outline-none bg-white font-medium text-orange-700"
-                        value={systemConfig.videoRenderScheme || 'server'}
-                        onChange={(e) => setSystemConfig({...systemConfig, videoRenderScheme: e.target.value})}
-                      >
-                        <option value="server">服务端 FFmpeg 引擎 (排队单通道)</option>
-                        <option value="client">客户端 WebCodecs 引擎 (显卡GPU本地极限压制 · 极力推荐)</option>
-                      </select>
-                      <p className="text-xs text-gray-400 mt-1">
-                        ※ <strong>客户端 WebCodecs</strong> 方案使用您本机的显卡和 GPU 硬解码和编码，秒级完成 1080P 渲染。服务器零压力，稳定度 100%。
-                      </p>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">合成视频帧率 (FPS)：</label>
-                      <select 
-                        className="w-full p-2.5 border border-gray-200 rounded-lg outline-none bg-white font-medium text-orange-700 animate-fade-in"
-                        value={systemConfig.videoFps !== undefined ? systemConfig.videoFps : 60}
-                        onChange={(e) => setSystemConfig({...systemConfig, videoFps: parseInt(e.target.value) || 60})}
-                      >
-                        <option value={60}>60 FPS (德味超丝滑 · 默认)</option>
-                        <option value={30}>30 FPS (常规流畅)</option>
-                      </select>
-                      <p className="text-xs text-gray-400 mt-1">※ 60 帧会让平移、缩放（Pan/Zoom）及视频切片转场流畅度提升一倍，适合精致细节展示。</p>
-                    </div>
-                    <div>
-                      <label className="block mb-1 font-semibold text-gray-700">1080P/2K 视频压缩与码率：</label>
-                      <select 
-                        className="w-full p-2.5 border border-gray-200 rounded-lg outline-none bg-white font-medium text-orange-700"
-                        value={systemConfig.videoQualityMode || 'highSharpen'}
-                        onChange={(e) => setSystemConfig({...systemConfig, videoQualityMode: e.target.value})}
-                      >
-                        <option value="highSharpen">强制高清晰度 (CRF 17 + 15M~25M高码率 · 默认)</option>
-                        <option value="standard">标准清晰度 (常规 CRF + 8M~18M码率)</option>
-                      </select>
-                      <p className="text-xs text-gray-400 mt-1">※ 开启高清晰度会强制将 CRF 压缩参数设定为 17 并提高码率，即使经过小红书压缩依旧保持超高锐度。</p>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">Rec.709 (BT.709) 色彩空间与色域保护：</label>
-                    <select 
-                      className="w-full p-2.5 border border-gray-200 rounded-lg outline-none bg-white font-medium text-orange-700"
-                      value={systemConfig.videoColorProtection || 'bt709'}
-                      onChange={(e) => setSystemConfig({...systemConfig, videoColorProtection: e.target.value})}
-                    >
-                      <option value="bt709">开启保护 (锁定 Rec. 709 与 YUV420P 色域 · 默认)</option>
-                      <option value="none">关闭保护 (使用默认色彩空间)</option>
-                    </select>
-                    <p className="text-xs text-gray-400 mt-1">※ 开启后，在 FFmpeg 合成滤镜中自动应用 BT.709 色彩映射和格式转换，能确保 HDR/10-bit 等素材在手机端/小红书里看到的亮度和色彩质感与您在电脑上看到的一致，防止饱和度下降和色彩断层。</p>
-                  </div>
-                </div>
-              </details>
-
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm" open>
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Folder size={18} className="text-emerald-500"/> 背景音乐 (BGM) 目录配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-emerald-50/50 p-4 rounded-xl border border-emerald-100 gap-3">
-                    <div>
-                      <h4 className="font-semibold text-emerald-900 text-sm flex items-center gap-1">打开音频资源存放目录</h4>
-                      <p className="text-xs text-emerald-700/80 mt-1 leading-relaxed">
-                        点击右侧/下方按钮将调用所在主机的默认资源管理器打开背景音乐存放文件夹（`bgm`）。您可以将 `.mp3` 或 `.wav` 音频文件直接放入该文件夹中。
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          const res = await fetch('/api/config/open-bgm', { method: 'POST' });
-                          const data = await res.json();
-                          if (res.ok) {
-                            alert(`📂 成功打开背景音乐目录!\n路径: ${data.path || ''}`);
-                          } else {
-                            alert(`❌ 无法打开目录: ${data.error || '未知错误'}`);
-                          }
-                        } catch (err: any) {
-                          alert(`❌ 请求失败: ${err.message}`);
-                        }
-                      }}
-                      className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-bold rounded-xl transition-colors shadow-sm flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-                    >
-                      <Folder size={14} /> 一键打开 BGM 目录
-                    </button>
-                  </div>
-                </div>
-              </details>
-
-              <details className="group border border-gray-200 rounded-xl bg-white overflow-hidden shadow-sm" open>
-                <summary className="font-bold text-gray-800 bg-gray-50 p-4 cursor-pointer list-none flex justify-between items-center hover:bg-gray-100 transition-colors">
-                  <div className="flex items-center gap-2"><Share2 size={18} className="text-red-500"/> 小红书平台配置</div>
-                  <ChevronDown className="w-5 h-5 text-gray-400 group-open:rotate-180 transition-transform" />
-                </summary>
-                <div className="p-5 border-t border-gray-200 space-y-4">
-                  <div>
-                    <label className="block mb-1 font-semibold text-gray-700">小红书作者主页链接 (Homepage URL)：</label>
-                    <input
-                      type="text"
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-red-500 outline-none text-sm font-sans"
-                      value={systemConfig.xhsHomepageUrl || ''}
-                      onChange={(e) => setSystemConfig({...systemConfig, xhsHomepageUrl: e.target.value})}
-                      placeholder="例如: https://www.xiaohongshu.com/user/profile/xxxxxxxxxxxx"
-                    />
-                    <p className="text-xs text-gray-400 mt-2">※ 用于在视频发布成功或发布异常时，一键跳转到您对应的小红书主页，以便手动/自动提取并回填最新发布的笔记链接。</p>
-                  </div>
-                  
-                  <div className="pt-2 border-t border-dashed border-gray-200">
-                    <label className="block mb-1 font-semibold text-gray-700 flex items-center justify-between">
-                      <span>小红书AI文案提示词模板：</span>
-                      <span className="text-xs font-normal text-red-500 font-mono">* 必填且不能为空</span>
-                    </label>
-                    <textarea
-                      rows={8}
-                      className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-red-500 outline-none text-xs font-sans leading-relaxed bg-zinc-50"
-                      value={systemConfig.xhsPrompt || ''}
-                      onChange={(e) => setSystemConfig({...systemConfig, xhsPrompt: e.target.value})}
-                      placeholder="输入生成小红书笔记文案的提示词模板..."
-                    />
-                    <p className="text-xs text-gray-500 mt-1.5 leading-relaxed bg-zinc-50 p-2.5 rounded-lg border border-zinc-150">
-                      💡 默认值已预设。您可以在您的自定义模版中使用 <span className="bg-amber-100 text-amber-800 px-1 py-0.5 rounded border border-amber-200 font-semibold font-mono text-[11px]">{'{storyboardTexts}'}</span> 作为分镜占位。生成时系统会用真实的分镜脚本或视频大纲文本自动替换此部分。
-                    </p>
-                  </div>
-                </div>
-              </details>
-            </div>
-            <div className="flex gap-3">
-              <button disabled={isSavingConfig} onClick={() => setShowConfigModal(false)} className="flex-1 py-3 rounded-xl font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 transition disabled:opacity-50">取消</button>
-              <button disabled={isSavingConfig} onClick={saveConfig} className="flex-1 py-3 rounded-xl font-medium text-white bg-blue-600 hover:bg-blue-700 transition disabled:opacity-50 disabled:cursor-not-allowed">
-                {isSavingConfig ? '保存中...' : '保存设置'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <SystemSettingsModal
+          systemConfig={systemConfig}
+          setSystemConfig={setSystemConfig}
+          isSavingConfig={isSavingConfig}
+          onSave={saveConfig}
+          onClose={() => setShowConfigModal(false)}
+          isSettingUpESRGAN={isSettingUpESRGAN}
+          onSetupRealESRGAN={handleDownloadRealESRGAN}
+          onNavigateToPool={() => {
+            setActiveTab('workers');
+            setWorkersViewTab('pool');
+          }}
+        />
       )}
       {showGalleryPicker && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
