@@ -3434,12 +3434,29 @@ export async function probeFlowAccountHealth(options?: {
         if (lowerUrl.includes('accounts.google.com') || lowerUrl.includes('/signin') || lowerUrl.includes('/servicelogin')) {
           needsAuth = true;
           authReason = 'Google 账号未登录或登录已过期';
-        } else if (lowerUrl.includes('/sorry/') || document.querySelector('iframe[src*="recaptcha"], iframe[title*="reCAPTCHA"], #captcha-form')) {
-          needsAuth = true;
-          authReason = '触发 Google 人机验证 (reCAPTCHA)';
-        } else if (/verify it'?s you|confirm you'?re not a robot|sign in to continue|登录以继续/i.test(bodyText) && !document.querySelector('[contenteditable="true"], textarea')) {
-          needsAuth = true;
-          authReason = '页面要求重新登录或身份验证';
+        } else {
+          const hasVisibleCaptchaChallenge = (() => {
+            if (lowerUrl.includes('/sorry/') || document.querySelector('#captcha-form')) return true;
+            const challengeFrames = Array.from(document.querySelectorAll('iframe[src*="recaptcha"][src*="bframe"], iframe[title*="recaptcha challenge" i], iframe[title*="人机验证"]'));
+            for (const f of challengeFrames) {
+              const style = window.getComputedStyle(f);
+              const parentStyle = f.parentElement ? window.getComputedStyle(f.parentElement) : null;
+              if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.1) continue;
+              if (parentStyle && (parentStyle.display === 'none' || parentStyle.visibility === 'hidden' || parseFloat(parentStyle.opacity || '1') < 0.1)) continue;
+              const rect = f.getBoundingClientRect();
+              if (rect.width >= 200 && rect.height >= 200 && rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth) {
+                return true;
+              }
+            }
+            return false;
+          })();
+          if (hasVisibleCaptchaChallenge) {
+            needsAuth = true;
+            authReason = '触发 Google 人机验证 (reCAPTCHA)';
+          } else if (/verify it'?s you|confirm you'?re not a robot|sign in to continue|登录以继续/i.test(bodyText) && !document.querySelector('[contenteditable="true"], textarea')) {
+            needsAuth = true;
+            authReason = '页面要求重新登录或身份验证';
+          }
         }
 
         const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/;
