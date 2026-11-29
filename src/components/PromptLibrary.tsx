@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookMarked,
@@ -38,9 +38,29 @@ interface PromptLibraryProps {
   onViewVideo: (url: string) => void;
 }
 
-const CardCoverPreview: React.FC<{ template: PromptTemplate }> = ({ template }) => {
+const CardCoverPreview: React.FC<{ template: PromptTemplate; isHovered: boolean }> = ({
+  template,
+  isHovered,
+}) => {
   const cover = template.media[0];
+  const previewVideo = useMemo(
+    () => template.media.find((m) => m.kind === 'video') || null,
+    [template.media]
+  );
   const [thumbFailed, setThumbFailed] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (isHovered) {
+      el.currentTime = 0;
+      el.play().catch(() => {});
+    } else {
+      el.pause();
+      el.currentTime = 0;
+    }
+  }, [isHovered]);
 
   if (!cover) {
     return (
@@ -56,34 +76,34 @@ const CardCoverPreview: React.FC<{ template: PromptTemplate }> = ({ template }) 
     );
   }
 
-  const thumb = resolvePromptMediaThumbnail(cover);
+  const coverThumb = resolvePromptMediaThumbnail(cover);
 
-  if (cover.kind === 'video') {
+  if (cover.kind === 'video' || (previewVideo && isHovered)) {
+    const activeVideo = cover.kind === 'video' ? cover : previewVideo!;
+    const posterUrl = resolvePromptMediaThumbnail(activeVideo) || coverThumb;
+
     return (
       <div className="relative w-full h-full bg-slate-950">
-        <video
-          src={cover.url}
-          poster={thumb && !thumbFailed ? thumb : undefined}
-          muted
-          loop
-          playsInline
-          preload="metadata"
-          onMouseEnter={(e) => {
-            e.currentTarget.play().catch(() => {});
-          }}
-          onMouseLeave={(e) => {
-            e.currentTarget.pause();
-            e.currentTarget.currentTime = 0;
-          }}
-          className="w-full h-full object-cover"
-        />
-        {thumb && !thumbFailed && (
+        {!isHovered && posterUrl && !thumbFailed ? (
           <img
-            src={thumb}
-            alt=""
+            src={posterUrl}
+            alt={template.name}
             referrerPolicy="no-referrer"
-            className="hidden"
+            loading="lazy"
+            className="w-full h-full object-cover opacity-90"
             onError={() => setThumbFailed(true)}
+          />
+        ) : (
+          <video
+            ref={videoRef}
+            src={activeVideo.url}
+            poster={posterUrl && !thumbFailed ? posterUrl : undefined}
+            muted
+            loop
+            autoPlay={isHovered}
+            playsInline
+            preload={isHovered ? 'auto' : 'metadata'}
+            className="w-full h-full object-cover"
           />
         )}
         <span className="absolute top-2 left-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/70 text-[10px] font-medium text-white pointer-events-none">
@@ -96,7 +116,7 @@ const CardCoverPreview: React.FC<{ template: PromptTemplate }> = ({ template }) 
   return (
     <div className="relative w-full h-full bg-slate-100">
       <img
-        src={thumb || cover.url}
+        src={coverThumb || cover.url}
         alt={template.name}
         referrerPolicy="no-referrer"
         loading="lazy"
@@ -126,6 +146,17 @@ export const PromptLibrary: React.FC<PromptLibraryProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [forkingKey, setForkingKey] = useState<string | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const cardClickTimerRef = useRef<number | null>(null);
+
+  const clearCardClickTimer = () => {
+    if (cardClickTimerRef.current !== null) {
+      window.clearTimeout(cardClickTimerRef.current);
+      cardClickTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearCardClickTimer(), []);
 
   const personalCount = useMemo(() => templates.filter((t) => !t.isSystem).length, [templates]);
   const systemCount = useMemo(() => templates.filter((t) => t.isSystem).length, [templates]);
@@ -347,12 +378,35 @@ export const PromptLibrary: React.FC<PromptLibraryProps> = ({
             return (
               <article
                 key={key}
-                onClick={() => openDetail(tpl)}
+                onMouseEnter={() => setHoveredKey(key)}
+                onMouseLeave={() => setHoveredKey((prev) => (prev === key ? null : prev))}
+                onClick={() => {
+                  clearCardClickTimer();
+                  if (tpl.media.length > 0) {
+                    cardClickTimerRef.current = window.setTimeout(() => {
+                      cardClickTimerRef.current = null;
+                      openDetail(tpl);
+                    }, 210);
+                  } else {
+                    openDetail(tpl);
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  clearCardClickTimer();
+                  const firstVideo = tpl.media.find((m) => m.kind === 'video');
+                  if (firstVideo) {
+                    e.stopPropagation();
+                    onViewVideo(firstVideo.url);
+                  } else if (tpl.media[0]?.kind === 'image') {
+                    e.stopPropagation();
+                    onViewImage(tpl.media[0].url);
+                  }
+                }}
                 className="group bg-white border border-slate-200/90 hover:border-amber-400 rounded-2xl overflow-hidden transition-all duration-150 cursor-pointer flex flex-col hover:shadow-md"
               >
                 {/* 9:16 Cover */}
                 <div className="relative aspect-[9/16] overflow-hidden border-b border-slate-100">
-                  <CardCoverPreview template={tpl} />
+                  <CardCoverPreview template={tpl} isHovered={hoveredKey === key} />
 
                   {/* Media Count Indicator */}
                   {tpl.media.length > 0 && (
