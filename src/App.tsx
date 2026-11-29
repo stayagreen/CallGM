@@ -11,6 +11,7 @@ import { VideoBgmChanger } from './components/VideoBgmChanger';
 import { XhsPhonePreview } from './components/XhsPhonePreview';
 import { AiVideoPoolMonitor } from './components/AiVideoPoolMonitor';
 import { PoolEnrollPage } from './components/PoolEnrollPage';
+import { TaskRecordsGallery } from './components/TaskRecordsGallery';
 import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
 
 // Shared type interfaces
@@ -42,7 +43,7 @@ interface Job {
   id: string;
   timestamp: number;
   tasks: Task[];
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'paused';
+  status: 'pending' | 'running' | 'client_rendering' | 'completed' | 'failed' | 'error' | 'paused';
   progress: number;
   statusMessage?: string;
   resultFiles?: string[];
@@ -1166,6 +1167,7 @@ function MainApp() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [videoJobs, setVideoJobs] = useState<Job[]>([]);
   const [aiVideoJobs, setAiVideoJobs] = useState<Job[]>([]);
+  const [selectedVideoJobs, setSelectedVideoJobs] = useState<Set<string>>(new Set());
   const [selectedAiVideoJobs, setSelectedAiVideoJobs] = useState<Set<string>>(new Set());
   const [showAiVideoBatchDropdown, setShowAiVideoBatchDropdown] = useState(false);
   const sortedVideoJobs = [...videoJobs].sort((a, b) => {
@@ -1932,27 +1934,51 @@ function MainApp() {
   }, []);
 
   useEffect(() => {
-    fetch('/api/config').then(res => res.json()).then(data => setSystemConfig(data));
-    fetch('/api/templates').then(res => res.json()).then(data => setTemplates(Array.isArray(data) ? data : []));
-    fetch('/api/templates?type=ai_video').then(res => res.json()).then(data => setAiVideoTemplates(Array.isArray(data) ? data : []));
+    fetch('/api/config').then(res => res.json()).then(data => setSystemConfig(data)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setTemplates([]);
+      setAiVideoTemplates([]);
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/templates')
+      .then(res => (res.ok ? res.json() : []))
+      .then(data => { if (!cancelled) setTemplates(Array.isArray(data) ? data : []); })
+      .catch(() => { if (!cancelled) setTemplates([]); });
+    fetch('/api/templates?type=ai_video')
+      .then(res => (res.ok ? res.json() : []))
+      .then(data => { if (!cancelled) setAiVideoTemplates(Array.isArray(data) ? data : []); })
+      .catch(() => { if (!cancelled) setAiVideoTemplates([]); });
+    return () => { cancelled = true; };
+  }, [user?.id]);
 
   const saveTemplates = async (newTemplates: Template[]) => {
     setTemplates(newTemplates);
-    await fetch('/api/templates', {
+    const res = await fetch('/api/templates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newTemplates)
     });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.templates)) setTemplates(data.templates);
+    }
   };
 
   const saveAiVideoTemplates = async (newTemplates: Template[]) => {
     setAiVideoTemplates(newTemplates);
-    await fetch('/api/templates?type=ai_video', {
+    const res = await fetch('/api/templates?type=ai_video', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newTemplates)
     });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.templates)) setAiVideoTemplates(data.templates);
+    }
   };
 
   const fetchJobs = async () => {
@@ -2805,19 +2831,22 @@ function MainApp() {
     };
   }, [publishingXhsNoteId]);
 
-  const handleBatchAction = async (action: 'pause' | 'pause_delete' | 'delete') => {
-    if (selectedJobs.size === 0) return;
+  const handleBatchAction = async (action: 'pause' | 'pause_delete' | 'delete', overrideIds?: string[]): Promise<boolean> => {
+    const rawIds = overrideIds && overrideIds.length > 0 ? overrideIds : Array.from(selectedJobs);
+    if (rawIds.length === 0) return false;
     
-    const taskIds = Array.from(selectedJobs).map((f: string) => f.replace('.json', ''));
+    const taskIds = rawIds.map((f: string) => f.replace('.json', ''));
     
-    let actionName = action === 'pause' ? '批量暂停' : action === 'delete' ? '批量删除' : '批量暂停并删除';
-    let confirmMsg = `确定要执行 ${actionName} (${selectedJobs.size} 条记录) 吗？`;
+    let actionName = action === 'pause' ? '暂停' : action === 'delete' ? '删除' : '暂停并删除';
+    let confirmMsg = rawIds.length === 1
+      ? `确定要${actionName}这条任务记录吗？`
+      : `确定要执行 批量${actionName} (${rawIds.length} 条记录) 吗？`;
     
     if (action === 'delete' || action === 'pause_delete') {
       confirmMsg += '\n注意：记录删除后将无法恢复。';
     }
 
-    if (!window.confirm(confirmMsg)) return;
+    if (!window.confirm(confirmMsg)) return false;
 
     try {
       await fetch('/api/jobs/batch-action', {
@@ -2825,13 +2854,23 @@ function MainApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ taskIds, action })
       });
-      setSelectedJobs(new Set());
+      if (!overrideIds) {
+        setSelectedJobs(new Set());
+      } else {
+        setSelectedJobs(prev => {
+          const next = new Set(prev);
+          rawIds.forEach(id => next.delete(id));
+          return next;
+        });
+      }
       fetchJobs();
       if (activeTab === 'video_tasks') fetchVideoJobs();
       setShowBatchDropdown(false);
+      return true;
     } catch (error) {
       console.error('Batch action failed:', error);
       alert('批量操作失败，请重试');
+      return false;
     }
   };
 
@@ -2957,15 +2996,18 @@ function MainApp() {
     }
   };
 
-  const handleAiVideoBatchAction = async (action: 'pause' | 'pause_delete' | 'delete') => {
-    if (selectedAiVideoJobs.size === 0) return;
-    const taskIds = Array.from(selectedAiVideoJobs).map((f: string) => f.replace('.json', ''));
-    const actionName = action === 'pause' ? '批量暂停' : action === 'delete' ? '批量删除' : '批量暂停并删除';
-    let confirmMsg = `确定要对选中的 AI 视频记录执行 ${actionName} (${selectedAiVideoJobs.size} 条记录) 吗？`;
+  const handleAiVideoBatchAction = async (action: 'pause' | 'pause_delete' | 'delete', overrideIds?: string[]): Promise<boolean> => {
+    const rawIds = overrideIds && overrideIds.length > 0 ? overrideIds : Array.from(selectedAiVideoJobs);
+    if (rawIds.length === 0) return false;
+    const taskIds = rawIds.map((f: string) => f.replace('.json', ''));
+    const actionName = action === 'pause' ? '暂停' : action === 'delete' ? '删除' : '暂停并删除';
+    let confirmMsg = rawIds.length === 1
+      ? `确定要${actionName}这条 AI 视频记录吗？`
+      : `确定要对选中的 AI 视频记录执行 批量${actionName} (${rawIds.length} 条记录) 吗？`;
     if (action === 'delete' || action === 'pause_delete') {
       confirmMsg += '\n注意：记录删除后将无法恢复（已生成的视频仍保留在视频库中）。';
     }
-    if (!window.confirm(confirmMsg)) return;
+    if (!window.confirm(confirmMsg)) return false;
 
     try {
       await fetch('/api/jobs/batch-action', {
@@ -2973,12 +3015,58 @@ function MainApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ taskIds, action })
       });
-      setSelectedAiVideoJobs(new Set());
+      if (!overrideIds) {
+        setSelectedAiVideoJobs(new Set());
+      } else {
+        setSelectedAiVideoJobs(prev => {
+          const next = new Set(prev);
+          rawIds.forEach(id => next.delete(id));
+          return next;
+        });
+      }
       fetchAiVideoJobs();
       setShowAiVideoBatchDropdown(false);
+      return true;
     } catch (error) {
       console.error('AI Video batch action failed:', error);
       alert('批量操作失败，请重试');
+      return false;
+    }
+  };
+
+  const handleVideoRenderBatchAction = async (
+    _action: 'pause' | 'pause_delete' | 'delete',
+    overrideIds?: string[]
+  ): Promise<boolean> => {
+    const rawIds: string[] = overrideIds && overrideIds.length > 0 ? overrideIds : Array.from(selectedVideoJobs);
+    if (rawIds.length === 0) return false;
+    const confirmMsg =
+      rawIds.length === 1
+        ? '确定要删除这条视频渲染记录吗？'
+        : `确定要批量删除选中的 ${rawIds.length} 条视频渲染记录吗？\n注意：记录删除后将无法恢复。`;
+    if (!window.confirm(confirmMsg)) return false;
+
+    try {
+      const idSet = new Set(rawIds);
+      setVideoJobs((prev) => prev.filter((j) => !idSet.has(j.id)));
+      await Promise.all(
+        rawIds.map((id: string) => fetch(`/api/video/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null))
+      );
+      if (!overrideIds) {
+        setSelectedVideoJobs(new Set());
+      } else {
+        setSelectedVideoJobs((prev) => {
+          const next = new Set(prev);
+          rawIds.forEach((id) => next.delete(id));
+          return next;
+        });
+      }
+      fetchVideoJobs();
+      return true;
+    } catch (error) {
+      console.error('Failed to delete video render jobs:', error);
+      alert('删除失败，请重试');
+      return false;
     }
   };
 
@@ -4675,6 +4763,26 @@ function MainApp() {
       )}
 
       {activeTab === 'records' && (
+        <TaskRecordsGallery
+          scopeKey="image"
+          title="执行进度与记录"
+          isAiVideo={false}
+          jobs={jobs}
+          submittingJobs={submittingJobs}
+          isAdmin={user?.role === 'admin'}
+          galleryUpdateToken={galleryUpdateToken}
+          selectedIds={selectedJobs}
+          onSelectedIdsChange={setSelectedJobs}
+          onBatchAction={handleBatchAction}
+          onRefresh={fetchJobs}
+          onViewImage={setViewingImage}
+          onImportTask={(t) => {
+            const newTask = { id: Date.now().toString(), prompt: t.prompt, images: t.images || [], count: 1, download: true };
+            setTasks([...tasks, newTask]);
+            setActiveTaskId(newTask.id);
+            setActiveTab('tasks');
+          }}
+          renderLegacyList={() => (
         <div className="space-y-4">
           <div className="flex justify-between items-center mb-4">
             <h2 className="text-xl font-bold text-gray-800">执行进度与记录</h2>
@@ -4845,6 +4953,8 @@ function MainApp() {
             </>
           )}
         </div>
+          )}
+        />
       )}
 
       {activeTab === 'gallery' && (
@@ -5570,6 +5680,47 @@ function MainApp() {
       )}
 
       {activeTab === 'video_records' && (
+        <TaskRecordsGallery
+          scopeKey="video_render"
+          title="视频渲染记录"
+          isAiVideo={false}
+          isVideoRender={true}
+          disablePause={true}
+          jobs={sortedVideoJobs}
+          submittingJobs={submittingVideoJobs}
+          isAdmin={user?.role === 'admin'}
+          galleryUpdateToken={galleryUpdateToken}
+          selectedIds={selectedVideoJobs}
+          onSelectedIdsChange={setSelectedVideoJobs}
+          onBatchAction={handleVideoRenderBatchAction}
+          onRefresh={fetchVideoJobs}
+          onViewImage={setViewingImage}
+          onViewVideo={setViewingVideo}
+          getCustomCoverSrc={getJobCoverSrc}
+          onThumbError={(jobId) => setVideoThumbErrors((prev) => ({ ...prev, [jobId]: true }))}
+          onImportVideoRenderJob={(job) => {
+            const newTask: VideoTask = {
+              id: Date.now().toString(),
+              storyboards: job.data?.storyboards || [],
+              bgm: job.data?.bgm || '',
+              introAnimation: job.data?.introAnimation || 'none',
+              outroAnimation: job.data?.outroAnimation || 'none',
+              xhsTitle: job.data?.xhsTitle || '',
+              xhsBody: job.data?.xhsBody || '',
+              xhsTags: job.data?.xhsTags || '',
+              xhsCoverAspectRatio: job.data?.xhsCoverAspectRatio || '3:4'
+            };
+            setVideoTasks([...videoTasks, newTask]);
+            setActiveVideoTaskId(newTask.id);
+            setActiveTab('video_tasks');
+          }}
+          onBatch4GridImport={(job) => {
+            setViewingVideoJobDetails(job as Job);
+            setSelectedBatch4GridImages(new Set());
+            setShowBatch4GridPicker(true);
+            fetchGallery();
+          }}
+          renderLegacyList={() => (
         <div className="space-y-4">
           <div className="flex justify-between items-center mb-6">
             <h2 className="text-2xl font-bold text-gray-800 flex items-center gap-2"><Film className="text-blue-600"/> 视频渲染记录</h2>
@@ -5944,9 +6095,42 @@ function MainApp() {
             </div>
           )}
         </div>
+          )}
+        />
       )}
 
       {activeTab === 'ai_video_records' && (
+        <TaskRecordsGallery
+          scopeKey="ai_video"
+          title="AI视频生成进度与记录"
+          isAiVideo={true}
+          jobs={aiVideoJobs}
+          submittingJobs={submittingAiVideoJobs}
+          isAdmin={user?.role === 'admin'}
+          galleryUpdateToken={galleryUpdateToken}
+          selectedIds={selectedAiVideoJobs}
+          onSelectedIdsChange={setSelectedAiVideoJobs}
+          onBatchAction={handleAiVideoBatchAction}
+          onRefresh={fetchAiVideoJobs}
+          onViewImage={setViewingImage}
+          onViewVideo={setViewingVideo}
+          onImportTask={(t) => {
+            const newTask: Task = {
+              id: Date.now().toString(),
+              prompt: t.prompt,
+              images: t.images || [],
+              count: t.count || 1,
+              download: true,
+              aspectRatio: t.aspectRatio || '16:9',
+              resolution: t.resolution || '720p',
+              downloadResolution: getFlowDownloadResolution(t.downloadResolution),
+              duration: t.duration || 5
+            };
+            setAiVideoTasks([...aiVideoTasks, newTask]);
+            setActiveAiVideoTaskId(newTask.id);
+            setActiveTab('ai_video_tasks');
+          }}
+          renderLegacyList={() => (
         <div className="space-y-4">
           <div className="flex justify-between items-center mb-4">
             <h2 className="text-xl font-bold text-gray-800">AI视频生成进度与记录</h2>
@@ -6148,6 +6332,8 @@ function MainApp() {
             </>
           )}
         </div>
+          )}
+        />
       )}
 
       {activeTab === 'video_gallery' && (

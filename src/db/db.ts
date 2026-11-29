@@ -193,11 +193,74 @@ try {
   `);
 } catch (e) {}
 
+// Per-account prompt templates (isolated per user_id + type: 'image' | 'ai_video')
+db.exec(`
+  CREATE TABLE IF NOT EXISTS prompt_templates (
+    id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    type TEXT NOT NULL DEFAULT 'image',
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    sort_order INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, type, id),
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_prompt_templates_user_type ON prompt_templates(user_id, type, sort_order);
+`);
+
 // Bootstrap admin user
 const adminExists = db.prepare('SELECT * FROM users WHERE username = ?').get('administrator');
 if (!adminExists) {
   const hashedPassword = bcrypt.hashSync('19871128', 10);
   db.prepare('INSERT INTO users (username, password, role) VALUES (?, ?, ?)').run('administrator', hashedPassword, 'admin');
+}
+
+// One-time migration of legacy shared JSON templates into administrator's private templates
+const templatesMigrated = db.prepare('SELECT value FROM system_config WHERE key = ?').get('prompt_templates_migrated_v1');
+if (!templatesMigrated) {
+  try {
+    const ownerRow = (
+      db.prepare('SELECT id FROM users WHERE username = ?').get('administrator') ||
+      db.prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get()
+    ) as { id: number } | undefined;
+
+    if (ownerRow && ownerRow.id) {
+      const legacySources: Array<{ file: string; type: 'image' | 'ai_video' }> = [
+        { file: path.join(dataDir, 'templates.json'), type: 'image' },
+        { file: path.join(dataDir, 'ai_video_templates.json'), type: 'ai_video' }
+      ];
+      const insertTpl = db.prepare(`
+        INSERT OR IGNORE INTO prompt_templates (id, user_id, type, name, prompt, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      const migrateTx = db.transaction(() => {
+        for (const src of legacySources) {
+          if (!fs.existsSync(src.file)) continue;
+          try {
+            const raw = fs.readFileSync(src.file, 'utf-8').replace(/^\uFEFF/, '');
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) continue;
+            parsed.forEach((item: any, idx: number) => {
+              const name = typeof item?.name === 'string' ? item.name.trim() : '';
+              const prompt = typeof item?.prompt === 'string' ? item.prompt.trim() : '';
+              if (!name || !prompt) return;
+              const id = typeof item?.id === 'string' && item.id.trim()
+                ? item.id.trim()
+                : `${Date.now()}_${idx}`;
+              insertTpl.run(id, ownerRow.id, src.type, name.slice(0, 200), prompt.slice(0, 20000), idx);
+            });
+          } catch {}
+        }
+        db.prepare('INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)')
+          .run('prompt_templates_migrated_v1', '1');
+      });
+      migrateTx();
+    }
+  } catch (err) {
+    console.warn('[DB] Failed to migrate legacy prompt templates:', err);
+  }
 }
 
 export default db;

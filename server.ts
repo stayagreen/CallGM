@@ -209,6 +209,7 @@ async function startServer() {
       return res.status(400).json({ error: 'Cannot delete current user' });
     }
     try {
+      db.prepare('DELETE FROM prompt_templates WHERE user_id = ?').run(id);
       db.prepare('DELETE FROM users WHERE id = ?').run(id);
       res.json({ message: 'User deleted' });
     } catch (e) {
@@ -2378,34 +2379,70 @@ async function startServer() {
   });
 
   const dataDir = path.join(__dirname, "data");
-  const templatesPath = path.join(dataDir, "templates.json");
-  const aiVideoTemplatesPath = path.join(dataDir, "ai_video_templates.json");
   const configPath = path.join(dataDir, 'config.json');
   if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 
-  const resolveTemplatesPath = (typeParam: unknown) =>
-    String(typeParam || '').trim() === 'ai_video' ? aiVideoTemplatesPath : templatesPath;
+  const resolveTemplateType = (typeParam: unknown): 'image' | 'ai_video' =>
+    String(typeParam || '').trim() === 'ai_video' ? 'ai_video' : 'image';
 
-  // API route for templates (supports ?type=image | ai_video)
-  app.get('/api/templates', (req, res) => {
-    const targetPath = resolveTemplatesPath(req.query.type);
-    if (fs.existsSync(targetPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(targetPath, 'utf-8'));
-        res.json(Array.isArray(parsed) ? parsed : []);
-      } catch (e) {
-        res.json([]);
+  // Per-account prompt templates API (isolated strictly by authenticated user_id + type)
+  app.get('/api/templates', requireAuth, (req: any, res) => {
+    try {
+      const userId = Number(req.session.user?.id);
+      if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(401).json({ error: 'Unauthorized' });
       }
-    } else {
-      res.json([]);
+      const templateType = resolveTemplateType(req.query.type);
+      const rows = db.prepare(
+        'SELECT id, name, prompt FROM prompt_templates WHERE user_id = ? AND type = ? ORDER BY sort_order ASC, rowid ASC'
+      ).all(userId, templateType);
+      res.json(rows);
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Failed to load templates' });
     }
   });
 
-  app.post('/api/templates', (req, res) => {
-    const targetPath = resolveTemplatesPath(req.query.type);
-    const list = Array.isArray(req.body) ? req.body : [];
-    fs.writeFileSync(targetPath, JSON.stringify(list, null, 2));
-    res.json({ success: true });
+  app.post('/api/templates', requireAuth, (req: any, res) => {
+    try {
+      const userId = Number(req.session.user?.id);
+      if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+      if (!Array.isArray(req.body)) {
+        return res.status(400).json({ error: 'Templates payload must be an array' });
+      }
+      const templateType = resolveTemplateType(req.query.type);
+      const seenIds = new Set<string>();
+      const sanitized: Array<{ id: string; name: string; prompt: string }> = [];
+      for (let i = 0; i < Math.min(req.body.length, 500); i++) {
+        const raw = req.body[i];
+        const name = typeof raw?.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+        const prompt = typeof raw?.prompt === 'string' ? raw.prompt.trim().slice(0, 20000) : '';
+        if (!name || !prompt) continue;
+        let id = typeof raw?.id === 'string' && raw.id.trim()
+          ? raw.id.trim().slice(0, 100)
+          : `${Date.now()}_${i}`;
+        if (seenIds.has(id)) {
+          id = `${id}_${i}`;
+        }
+        seenIds.add(id);
+        sanitized.push({ id, name, prompt });
+      }
+
+      const replaceUserTemplates = db.transaction((items: Array<{ id: string; name: string; prompt: string }>) => {
+        db.prepare('DELETE FROM prompt_templates WHERE user_id = ? AND type = ?').run(userId, templateType);
+        const insertStmt = db.prepare(
+          'INSERT INTO prompt_templates (id, user_id, type, name, prompt, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
+        );
+        items.forEach((item, index) => {
+          insertStmt.run(item.id, userId, templateType, item.name, item.prompt, index);
+        });
+      });
+      replaceUserTemplates(sanitized);
+      res.json({ success: true, templates: sanitized });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Failed to save templates' });
+    }
   });
 
   // API route for gallery images (with DB permission check)
