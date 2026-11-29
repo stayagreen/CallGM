@@ -212,8 +212,11 @@ const JobItem = React.memo(({
                           <span className="text-xs font-medium text-purple-700 bg-purple-100 px-2 py-1 rounded">
                             {t.aspectRatio === '9:16' ? '竖屏 9:16' : '横屏 16:9'}
                           </span>
+                          <span className="text-xs font-medium text-slate-700 bg-slate-200 px-2 py-1 rounded">
+                            生成 {t.resolution || '720p'}
+                          </span>
                           <span className="text-xs font-medium text-indigo-700 bg-indigo-100 px-2 py-1 rounded">
-                            下载 {t.downloadResolution || t.resolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}
+                            下载 {t.downloadResolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}
                           </span>
                           <span className="text-xs font-medium text-blue-700 bg-blue-100 px-2 py-1 rounded">
                             {t.duration || 5} 秒
@@ -282,7 +285,7 @@ const JobItem = React.memo(({
                                       </div>
                                     </div>
                                     <a
-                                      href={videoUrl}
+                                      href={`/api/video/download-apple?videoPath=${encodeURIComponent(cleanVid)}`}
                                       download
                                       onClick={(e) => e.stopPropagation()}
                                       className="text-[11px] font-bold text-center text-blue-600 bg-blue-50 hover:bg-blue-100 py-1 px-2 rounded-md transition flex items-center justify-center gap-1"
@@ -1676,14 +1679,41 @@ function MainApp() {
       recognitionRef.current.onend = () => {
         setIsRecording(false);
       };
+
+      const instance = recognitionRef.current;
+      return () => {
+        try {
+          instance.onresult = null;
+          instance.onerror = null;
+          instance.onend = null;
+          instance.stop();
+        } catch {}
+        setIsRecording(false);
+      };
     }
   }, [activeTaskId, activeAiVideoTaskId, activeTab]);
+
+  useEffect(() => {
+    if (!viewingVideo && !viewingImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (viewingVideo) {
+        setViewingVideo(null);
+      } else if (viewingImage) {
+        setViewingImage(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewingVideo, viewingImage]);
 
   const startRecording = (e?: React.MouseEvent | React.TouchEvent) => {
     e?.preventDefault();
     if (isRecording) return;
     if (!recognitionRef.current) {
-      alert('您的浏览器不支持语音输入 (请尝试使用 Chrome 浏览器)');
+      const msg = '当前浏览器不支持语音输入，请尝试使用 Chrome 浏览器。';
+      if (activeTab === 'ai_video_tasks') setAiVideoComposerError(msg);
+      else setImageComposerError(msg);
       return;
     }
     try {
@@ -1697,7 +1727,9 @@ function MainApp() {
   const stopRecording = (e?: React.MouseEvent | React.TouchEvent) => {
     e?.preventDefault();
     if (isRecording) {
-      recognitionRef.current?.stop();
+      try {
+        recognitionRef.current?.stop();
+      } catch {}
       setIsRecording(false);
     }
   };
@@ -2045,6 +2077,7 @@ function MainApp() {
           prompt: tpl.prompt,
           ...(refImageUrls.length > 0 ? { images: mergedImages } : {}),
         });
+        setAiVideoComposerExpandToken((n) => n + 1);
         return;
       }
 
@@ -2086,6 +2119,7 @@ function MainApp() {
         prompt: tpl.prompt,
         ...(refImageUrls.length > 0 ? { images: mergedImages } : {}),
       });
+      setImageComposerExpandToken((n) => n + 1);
       return;
     }
 
@@ -3214,7 +3248,10 @@ function MainApp() {
   const aiVideoCameraInputRef = useRef<HTMLInputElement>(null);
 
   const handleAiVideoImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []) as File[];
+    const inputEl = e.target;
+    const files = Array.from(inputEl.files || []) as File[];
+    inputEl.value = '';
+    if (files.length === 0) return;
     const promises = files.map(f => {
       return new Promise<string>((resolve) => {
         const reader = new FileReader();
@@ -3325,7 +3362,10 @@ function MainApp() {
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []) as File[];
+    const inputEl = e.target;
+    const files = Array.from(inputEl.files || []) as File[];
+    inputEl.value = '';
+    if (files.length === 0) return;
     const promises = files.map(f => {
       return new Promise<string>((resolve) => {
         const reader = new FileReader();
@@ -4088,6 +4128,7 @@ function MainApp() {
       progress: 0
     };
 
+    const remainingDrafts = aiVideoTasks.filter(t => t.prompt.trim() === '' && t.images.length > 0);
     const nextBlankTask: Task = {
       id: `${Date.now()}_next`,
       prompt: '',
@@ -4100,9 +4141,13 @@ function MainApp() {
       duration: preservedDuration
     };
 
+    const nextQueue = remainingDrafts.length > 0 ? remainingDrafts : [nextBlankTask];
     setSubmittingAiVideoJobs(prev => [optimisticJob, ...prev]);
-    setAiVideoTasks([nextBlankTask]);
-    setActiveAiVideoTaskId(nextBlankTask.id);
+    setAiVideoTasks(nextQueue);
+    setActiveAiVideoTaskId(nextQueue[0].id);
+    if (remainingDrafts.length > 0) {
+      setAiVideoComposerError(`已提交 ${validTasks.length} 条任务；其余 ${remainingDrafts.length} 条仅含参考图、尚未填写提示词的草稿已为你保留。`);
+    }
     if (window.scrollY > 220) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -4303,6 +4348,7 @@ function MainApp() {
               onViewImage={setViewingImage}
               onSaveAsPrompt={handleOpenSaveRecordAsPrompt}
               onImportTask={importImageTaskToComposer}
+              isMediaPreviewOpen={Boolean(viewingVideo || viewingImage)}
               renderLegacyList={() => (
                 <div className="space-y-4">
                   <div className="flex justify-between items-center mb-4">
@@ -4532,6 +4578,7 @@ function MainApp() {
               onViewVideo={setViewingVideo}
               onSaveAsPrompt={handleOpenSaveRecordAsPrompt}
               onImportTask={importAiVideoTaskToComposer}
+              isMediaPreviewOpen={Boolean(viewingVideo || viewingImage)}
               renderLegacyList={() => (
                 <div className="space-y-4">
                   <div className="flex justify-between items-center mb-4">

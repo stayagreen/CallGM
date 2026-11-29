@@ -158,6 +158,58 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
   const activeTask = tasks.find((t) => t.id === activeTaskId) || tasks[0];
   const validTasksCount = tasks.filter((t) => t.prompt.trim().length > 0).length;
   const isAiVideo = mode === 'ai_video';
+  const effectiveAiTarget: 'pool' | 'local' | 'server' =
+    aiVideoExecutionTarget === 'server' && isAdmin
+      ? 'server'
+      : aiVideoExecutionTarget === 'local'
+        ? 'local'
+        : 'pool';
+
+  const [countDraft, setCountDraft] = useState<string>(String(activeTask?.count || 1));
+
+  useEffect(() => {
+    setCountDraft(String(activeTask?.count || 1));
+  }, [activeTask?.id, activeTask?.count]);
+
+  const handleCountDraftChange = (raw: string) => {
+    if (raw === '') {
+      setCountDraft('');
+      return;
+    }
+    const digitsOnly = raw.replace(/[^\d]/g, '');
+    if (digitsOnly === '') {
+      setCountDraft('');
+      return;
+    }
+    const parsed = Math.max(1, Math.min(20, parseInt(digitsOnly, 10)));
+    setCountDraft(String(parsed));
+    onUpdateTask({ count: parsed });
+  };
+
+  const handleCountDraftBlur = () => {
+    const parsed = parseInt(countDraft, 10);
+    const normalized = Number.isFinite(parsed) ? Math.max(1, Math.min(20, parsed)) : 1;
+    setCountDraft(String(normalized));
+    if (normalized !== (activeTask?.count || 1)) {
+      onUpdateTask({ count: normalized });
+    }
+  };
+
+  // Ensure hold-to-record ends cleanly when pointer is released anywhere on window
+  useEffect(() => {
+    if (!isRecording) return;
+    const stop = () => onStopRecording();
+    window.addEventListener('mouseup', stop);
+    window.addEventListener('touchend', stop);
+    window.addEventListener('touchcancel', stop);
+    window.addEventListener('blur', stop);
+    return () => {
+      window.removeEventListener('mouseup', stop);
+      window.removeEventListener('touchend', stop);
+      window.removeEventListener('touchcancel', stop);
+      window.removeEventListener('blur', stop);
+    };
+  }, [isRecording, onStopRecording]);
 
   // Auto-expand & focus prompt input when external reuse/import happens
   useEffect(() => {
@@ -192,13 +244,6 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
   // Compute live compact dispatch status summary for the bottom status strip
   const renderDispatchSummary = () => {
     if (isAiVideo) {
-      const effectiveAiTarget: 'pool' | 'local' | 'server' =
-        aiVideoExecutionTarget === 'server' && isAdmin
-          ? 'server'
-          : aiVideoExecutionTarget === 'local'
-            ? 'local'
-            : 'pool';
-
       if (effectiveAiTarget === 'pool') {
         if (!poolSummary) {
           return <span className="text-slate-400">号池自动调度 · 同步中...</span>;
@@ -434,26 +479,39 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                 暂无提示词模板
               </div>
             ) : (
-              templates.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() => {
-                    onUpdateTask({ prompt: tpl.prompt });
-                    setOpenPopover(null);
-                    textareaRef.current?.focus();
-                  }}
-                  className="w-full text-left px-3.5 py-2 hover:bg-slate-50 transition cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-slate-800 truncate">{tpl.name}</span>
-                    <span className="text-[10px] text-slate-400 shrink-0">
-                      {tpl.isSystem ? '系统' : '我的'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 truncate mt-0.5">{tpl.prompt}</p>
-                </button>
-              ))
+              templates.map((tpl) => {
+                const refImageUrls = (tpl.media || [])
+                  .filter((m) => m.kind === 'image' && m.role === 'reference' && m.url)
+                  .map((m) => m.url);
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      const nextImages =
+                        refImageUrls.length > 0
+                          ? Array.from(new Set([...(activeTask?.images || []), ...refImageUrls])).slice(0, 10)
+                          : undefined;
+                      onUpdateTask({
+                        prompt: tpl.prompt,
+                        ...(nextImages ? { images: nextImages } : {}),
+                      });
+                      setOpenPopover(null);
+                      textareaRef.current?.focus();
+                    }}
+                    className="w-full text-left px-3.5 py-2 hover:bg-slate-50 transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-800 truncate">{tpl.name}</span>
+                      <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                        {refImageUrls.length > 0 ? `含 ${refImageUrls.length} 图 · ` : ''}
+                        {tpl.isSystem ? '系统' : '我的'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 truncate mt-0.5">{tpl.prompt}</p>
+                  </button>
+                );
+              })
             )}
           </div>
           <div className="p-2 border-t border-slate-100 bg-slate-50/70">
@@ -520,10 +578,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                   )
                     .filter((i) => i.show)
                     .map((opt) => {
-                      const active =
-                        (aiVideoExecutionTarget === 'server' && !isAdmin
-                          ? 'pool'
-                          : aiVideoExecutionTarget) === opt.id;
+                      const active = effectiveAiTarget === opt.id;
                       return (
                         <button
                           key={opt.id}
@@ -543,7 +598,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
               </div>
 
               {/* Pool Group (when pool & admin) */}
-              {aiVideoExecutionTarget === 'pool' &&
+              {effectiveAiTarget === 'pool' &&
                 isAdmin &&
                 poolSummary &&
                 poolSummary.poolGroups.length > 0 && (
@@ -565,7 +620,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                 )}
 
               {/* Local/Server Concurrency */}
-              {aiVideoExecutionTarget !== 'pool' && (
+              {effectiveAiTarget !== 'pool' && (
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs text-slate-600 font-medium">同项目并发</span>
                   <div className="inline-flex p-0.5 bg-slate-100 rounded-lg gap-0.5">
@@ -590,7 +645,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
               {/* Bottom Quick Links inside Popover */}
               <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
                 <div className="text-slate-500">{renderDispatchSummary()}</div>
-                {aiVideoExecutionTarget === 'pool' && isAdmin && onOpenPoolMonitor && (
+                {effectiveAiTarget === 'pool' && isAdmin && onOpenPoolMonitor && (
                   <button
                     type="button"
                     onClick={() => {
@@ -602,7 +657,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                     号池监控
                   </button>
                 )}
-                {aiVideoExecutionTarget === 'local' && localClientStatus !== 'connected' && (
+                {effectiveAiTarget === 'local' && localClientStatus !== 'connected' && (
                   <button
                     type="button"
                     onClick={onRetryLocalClient}
@@ -864,7 +919,6 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
               type="button"
               onMouseDown={onStartRecording}
               onMouseUp={onStopRecording}
-              onMouseLeave={onStopRecording}
               onTouchStart={onStartRecording}
               onTouchEnd={onStopRecording}
               onTouchCancel={onStopRecording}
@@ -874,7 +928,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                   ? 'bg-rose-600 text-white border-rose-600'
                   : 'bg-white text-slate-500 border-slate-200 hover:text-blue-600 hover:bg-slate-50'
               }`}
-              title="按住说话输入提示词"
+              title="按住说话输入提示词（松开即停止）"
               aria-label="按住语音输入"
             >
               {isRecording ? <Mic size={14} /> : <MicOff size={14} />}
@@ -940,13 +994,11 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                 >
                   <span>×</span>
                   <input
-                    type="number"
-                    min={1}
-                    max={20}
-                    value={activeTask?.count || 1}
-                    onChange={(e) =>
-                      onUpdateTask({ count: Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)) })
-                    }
+                    type="text"
+                    inputMode="numeric"
+                    value={countDraft}
+                    onChange={(e) => handleCountDraftChange(e.target.value)}
+                    onBlur={handleCountDraftBlur}
                     className="w-8 text-center font-mono font-semibold text-slate-800 outline-none tabular-nums"
                   />
                 </label>
@@ -959,13 +1011,11 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                 >
                   <span>×</span>
                   <input
-                    type="number"
-                    min={1}
-                    max={20}
-                    value={activeTask?.count || 1}
-                    onChange={(e) =>
-                      onUpdateTask({ count: Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)) })
-                    }
+                    type="text"
+                    inputMode="numeric"
+                    value={countDraft}
+                    onChange={(e) => handleCountDraftChange(e.target.value)}
+                    onBlur={handleCountDraftBlur}
                     className="w-8 text-center font-mono font-semibold text-slate-800 outline-none tabular-nums"
                   />
                 </label>

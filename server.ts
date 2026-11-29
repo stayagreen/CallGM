@@ -38,7 +38,7 @@ declare module 'express-session' {
 import { startAutomationWatcher, jobProgress, handleBrowserDebug, processingImages, cancelledJobs, ensureBrowserLaunched } from "./automation.js";
 import { videoJobProgress, cancelledVideoJobs, startVideoAutomationWatcher, generateXhsCopyBackground } from "./video_automation.js";
 import { executeXhsPublish, startXhsAutomationWatcher, xhsProgressMap } from "./xhs_automation.js";
-import { startAiVideoAutomationWatcher, aiVideoJobProgress, cancelledAiVideoJobs, aiVideoTaskDir, aiVideoHistoryDir, normalizeFlowConcurrency } from "./ai_video_automation.js";
+import { startAiVideoAutomationWatcher, aiVideoJobProgress, cancelledAiVideoJobs, clearServerAiVideoDispatched, aiVideoTaskDir, aiVideoHistoryDir, normalizeFlowConcurrency } from "./ai_video_automation.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const localFfmpegDir = path.join(__dirname, "node_modules", "@ffmpeg-installer", "win32-x64");
@@ -848,54 +848,77 @@ async function startServer() {
   });
 
   // Media endpoint so workers can download the required video / cover images
-  app.get('/api/worker/media', (req, res) => {
-    const { path: relativePath } = req.query as { path: string };
-    if (!relativePath) {
+  app.get('/api/worker/media', (req: any, res) => {
+    const authHeader = typeof req.get('authorization') === 'string' ? req.get('authorization') : '';
+    const bearerToken = authHeader.match(/^Bearer (.+)$/i)?.[1]?.trim();
+    const isAuthenticatedWorker = Boolean(
+      bearerToken &&
+        db.prepare('SELECT id FROM workers WHERE token = ? AND id != ?').get(bearerToken, 'local-server-id')
+    );
+    const isAuthenticatedSession = Boolean(req.session?.user?.id);
+    if (!isAuthenticatedWorker && !isAuthenticatedSession) {
+      return res.status(401).send('Worker authentication required');
+    }
+
+    const { path: relativePath } = req.query as { path?: string };
+    if (typeof relativePath !== 'string' || !relativePath.trim() || relativePath.includes('\0')) {
       return res.status(400).send('Missing path');
     }
 
-    // Resolve candidates
-    const cleanPath = relativePath.replace(/^\//, ''); // remove leading slash
+    const cleanPath = relativePath.trim().replace(/^\/+/, '');
     const normalizedPath = cleanPath.replace(/\\/g, '/');
+    const pathSegments = normalizedPath.split('/').filter(Boolean);
+    if (pathSegments.length === 0 || pathSegments.some((seg) => seg === '.' || seg === '..')) {
+      return res.status(400).send('Invalid path');
+    }
 
-    // Convert 'downloads/' web routing prefix to local 'download/' filesystem directory representation
+    const allowedBaseDirs = Array.from(
+      new Set([
+        path.resolve(__dirname, 'download'),
+        path.resolve(__dirname, 'uploads'),
+        path.resolve(process.cwd(), 'download'),
+        path.resolve(process.cwd(), 'uploads'),
+      ])
+    );
+
+    const isInsideAllowedBase = (candidatePath: string): boolean => {
+      const resolved = path.resolve(candidatePath);
+      return allowedBaseDirs.some(
+        (baseDir) => resolved === baseDir || resolved.startsWith(baseDir + path.sep)
+      );
+    };
+
     const localDirMappedPath = normalizedPath.startsWith('downloads/')
       ? normalizedPath.replace(/^downloads\//, 'download/')
       : normalizedPath;
 
     const candidates = [
-      path.join(__dirname, normalizedPath),
-      path.join(process.cwd(), normalizedPath),
-      path.join(__dirname, localDirMappedPath),
-      path.join(process.cwd(), localDirMappedPath),
-      path.join(__dirname, 'download', 'videos', normalizedPath),
-      path.join(process.cwd(), 'download', 'videos', normalizedPath),
-      path.join(__dirname, 'download', normalizedPath),
-      path.join(__dirname, 'uploads', normalizedPath),
-      path.join(process.cwd(), 'download', normalizedPath),
-      path.join(process.cwd(), 'uploads', normalizedPath)
+      path.resolve(__dirname, normalizedPath),
+      path.resolve(process.cwd(), normalizedPath),
+      path.resolve(__dirname, localDirMappedPath),
+      path.resolve(process.cwd(), localDirMappedPath),
+      path.resolve(__dirname, 'download', 'videos', normalizedPath),
+      path.resolve(process.cwd(), 'download', 'videos', normalizedPath),
+      path.resolve(__dirname, 'download', normalizedPath),
+      path.resolve(__dirname, 'uploads', normalizedPath),
+      path.resolve(process.cwd(), 'download', normalizedPath),
+      path.resolve(process.cwd(), 'uploads', normalizedPath),
     ];
 
     for (const candidate of candidates) {
+      if (!isInsideAllowedBase(candidate)) continue;
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         return res.sendFile(candidate);
       }
     }
-
-    // Deep recursive fallback matching to prevent 404s for any moved or nested media files
-    const baseDirs = [
-      path.join(__dirname, 'download'),
-      path.join(__dirname, 'uploads'),
-      path.join(process.cwd(), 'download'),
-      path.join(process.cwd(), 'uploads')
-    ];
 
     const searchFileRecursively = (dir: string, suffix: string): string | null => {
       if (!fs.existsSync(dir)) return null;
       try {
         const files = fs.readdirSync(dir);
         for (const file of files) {
-          const fullPath = path.join(dir, file);
+          const fullPath = path.resolve(dir, file);
+          if (!isInsideAllowedBase(fullPath)) continue;
           const stat = fs.statSync(fullPath);
           if (stat.isDirectory()) {
             const found = searchFileRecursively(fullPath, suffix);
@@ -911,22 +934,23 @@ async function startServer() {
       return null;
     };
 
-    // Try matching using full relative path first
-    for (const base of baseDirs) {
-      const found = searchFileRecursively(base, normalizedPath);
+    const suffixToMatch = '/' + normalizedPath;
+    for (const base of allowedBaseDirs) {
+      const found = searchFileRecursively(base, suffixToMatch);
       if (found) {
         console.log(`[Media API] Deep match found (path suffix): ${found}`);
         return res.sendFile(found);
       }
     }
 
-    // Try matching using just the basename as absolute fallback
     const baseName = path.basename(normalizedPath);
-    for (const base of baseDirs) {
-      const found = searchFileRecursively(base, baseName);
-      if (found) {
-        console.log(`[Media API] Deep match found (basename suffix): ${found}`);
-        return res.sendFile(found);
+    if (baseName && baseName !== '.' && baseName !== '..') {
+      for (const base of allowedBaseDirs) {
+        const found = searchFileRecursively(base, '/' + baseName);
+        if (found) {
+          console.log(`[Media API] Deep match found (basename suffix): ${found}`);
+          return res.sendFile(found);
+        }
       }
     }
 
@@ -1593,13 +1617,20 @@ async function startServer() {
     const user = req.session.user;
     const { videoPath } = req.query;
 
-    if (!videoPath) {
+    if (typeof videoPath !== 'string' || !videoPath.trim() || videoPath.includes('\0')) {
       return res.status(400).json({ error: "缺少参数 videoPath！" });
+    }
+
+    const cleanVideoPath = videoPath.replace(/^\/+/, '').replace(/\\/g, '/');
+    const resolvedVideoRoot = path.resolve(videoDownloadDir);
+    const fullPath = path.resolve(resolvedVideoRoot, cleanVideoPath);
+    if (!fullPath.startsWith(resolvedVideoRoot + path.sep)) {
+      return res.status(400).json({ error: "非法的视频路径！" });
     }
 
     // Security check: ensure users only download their own videos unless they are an admin
     if (user.role !== 'admin') {
-      const pathParts = videoPath.split('/');
+      const pathParts = cleanVideoPath.split('/');
       if (pathParts[0] !== user.id.toString()) {
         return res.status(403).json({ error: "越权访问：您无权下载此视频！" });
       }
@@ -1607,8 +1638,6 @@ async function startServer() {
 
     const { execa } = await import('execa');
     const os = await import('os');
-
-    const fullPath = path.join(videoDownloadDir, videoPath);
 
     if (!fs.existsSync(fullPath)) {
       return res.status(404).json({ error: "视频文件不存在！" });
@@ -2349,6 +2378,34 @@ async function startServer() {
           });
       };
 
+      const removeTaskFiles = (id: string, taskType: string) => {
+          const baseName = taskType === 'video' ? 'task_video' : (taskType === 'ai_video' ? 'task_ai_video' : 'task');
+          const historyBase = taskType === 'video' ? 'task_video/history' : (taskType === 'ai_video' ? 'task_ai_video/history' : 'task/history');
+          const filename = `${id}.json`;
+
+          const doRemove = (dir: string) => {
+              const fullPath = path.join(dir, filename);
+              const pausedPath = fullPath + '.paused';
+              try { if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath); } catch {}
+              try { if (fs.existsSync(pausedPath)) fs.unlinkSync(pausedPath); } catch {}
+          };
+
+          const searchDirs = [path.join(process.cwd(), baseName), path.join(process.cwd(), historyBase)];
+          searchDirs.forEach(sd => {
+              doRemove(sd);
+              if (fs.existsSync(sd)) {
+                  fs.readdirSync(sd).forEach(sub => {
+                      const subPath = path.join(sd, sub);
+                      try {
+                          if (fs.statSync(subPath).isDirectory()) {
+                              doRemove(subPath);
+                          }
+                      } catch {}
+                  });
+              }
+          });
+      };
+
       for (const id of taskIds) {
         if (typeof id !== 'string') continue;
         const task = db.prepare('SELECT type, worker_id, user_id FROM tasks WHERE id = ?').get(id) as any;
@@ -2359,8 +2416,15 @@ async function startServer() {
             dispatcherService.cancelTask(id);
             cancelledJobs.add(id);
             cancelledVideoJobs.add(id);
-            if (!remoteAiVideo) cancelledAiVideoJobs.add(id);
-            renameFile(id, task.type, true);
+            if (!remoteAiVideo) {
+                cancelledAiVideoJobs.add(id);
+                clearServerAiVideoDispatched(id);
+            }
+            if (action === 'pause') {
+                renameFile(id, task.type, true);
+            } else {
+                removeTaskFiles(id, task.type);
+            }
 
             // Release worker
             if (task.worker_id && !remoteAiVideo) {
@@ -2372,7 +2436,16 @@ async function startServer() {
         }
 
         if (action === 'delete' || action === 'pause_delete') {
-            if (action === 'delete' && remoteAiVideo) dispatcherService.cancelTask(id);
+            if (action === 'delete') {
+                dispatcherService.cancelTask(id);
+                cancelledJobs.add(id);
+                cancelledVideoJobs.add(id);
+                if (!remoteAiVideo) {
+                    cancelledAiVideoJobs.add(id);
+                    clearServerAiVideoDispatched(id);
+                }
+                removeTaskFiles(id, task.type);
+            }
             db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
 
             // Release worker

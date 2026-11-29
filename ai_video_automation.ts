@@ -9,7 +9,7 @@ import { randomUUID } from 'crypto';
 import CDP from 'chrome-remote-interface';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import db from './src/db/db.js';
-import { ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig, restartControlledFlowBrowser } from './automation.js';
+import { ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig, jobProgress, restartControlledFlowBrowser } from './automation.js';
 import { getFlowDownloadResolution, matchesFlowDownloadOption, type FlowDownloadResolution } from './src/lib/flowVideoDownload.js';
 import {
   classifyFlowError,
@@ -44,7 +44,16 @@ export const aiVideoJobProgress = new Map<string, { completed: number; total: nu
 export const cancelledAiVideoJobs = new Set<string>();
 
 const runningServerAiVideoJobs = new Set<string>();
+const dispatchedServerAiVideoJobs = new Set<string>();
 let lastHeartbeat = Date.now();
+
+export function markServerAiVideoDispatched(jobId: string): void {
+  if (jobId) dispatchedServerAiVideoJobs.add(jobId);
+}
+
+export function clearServerAiVideoDispatched(jobId: string): void {
+  if (jobId) dispatchedServerAiVideoJobs.delete(jobId);
+}
 
 function randomInt(min: number, max: number): number {
   return min + Math.floor(Math.random() * (max - min + 1));
@@ -60,7 +69,7 @@ interface RectBox {
 interface WorkerFlowOptions {
   serverUrl: string;
   downloadDirectory: string;
-  onVideo: (file: string) => Promise<void>;
+  onVideo: (file: string, taskIndex?: number) => Promise<void>;
 }
 
 async function moveTo(Input: any, rect: RectBox) {
@@ -1243,13 +1252,26 @@ async function pasteFlowReferenceImages(
     }
 
     const baseName = path.basename(localPath);
+    const isTempRefFile =
+      (Boolean(worker?.downloadDirectory) &&
+        path.resolve(localPath).startsWith(path.resolve(worker!.downloadDirectory) + path.sep) &&
+        baseName.startsWith('ref_')) ||
+      (path.resolve(localPath).startsWith(path.resolve(os.tmpdir()) + path.sep) &&
+        baseName.startsWith('flow_ref_'));
     const ext = path.extname(localPath).toLowerCase();
     let mimeType = 'image/jpeg';
     if (ext === '.png') mimeType = 'image/png';
     else if (ext === '.webp') mimeType = 'image/webp';
     else if (ext === '.gif') mimeType = 'image/gif';
 
-    const base64Data = fs.readFileSync(localPath, 'base64');
+    let base64Data = '';
+    try {
+      base64Data = fs.readFileSync(localPath, 'base64');
+    } finally {
+      if (isTempRefFile) {
+        await fs.promises.rm(localPath, { force: true }).catch(() => {});
+      }
+    }
     console.log(`[FlowAI] 📋 正在直接粘贴参考图至提示框: ${baseName}`);
 
     // 在闭包内直接构造 File 并向 .ProseMirror 派发 paste 事件（不向 window 挂载任何全局变量）
@@ -2397,17 +2419,48 @@ class FlowSessionCoordinator {
       const startTs = Date.now();
 
       try {
+        const hasActiveLocalServerImageJobs = (): number => {
+          if (this.port === FLOW_CHROME_PORT) return 0;
+          let count = 0;
+          try {
+            const row = db
+              .prepare(
+                "SELECT COUNT(*) as count FROM tasks WHERE type = 'image' AND status = 'running' AND (worker_id IS NULL OR worker_id = 'local-server-id')"
+              )
+              .get() as { count?: number } | undefined;
+            count = Math.max(count, Number(row?.count || 0));
+          } catch {}
+          if (count === 0) {
+            for (const p of jobProgress.values()) {
+              if (p?.status === 'running') {
+                count++;
+                break;
+              }
+            }
+          }
+          return count;
+        };
+
         while (true) {
           let otherActiveCount = 0;
           for (const id of this.activeSlotIds) {
             if (id !== options.excludeSlotId) otherActiveCount++;
           }
-          if (otherActiveCount === 0) break;
+          const activeImageCount = hasActiveLocalServerImageJobs();
+          if (otherActiveCount === 0 && activeImageCount === 0) break;
           if (Date.now() - startTs > maxWaitMs) {
+            if (activeImageCount > 0) {
+              console.warn(`[FlowAI-自愈] 端口 ${this.port} 上仍有 ${activeImageCount} 个本机生图任务在执行，跳过强制重启受控 Chrome 以免误杀生图`);
+              return { ok: false, error: '当前有本机 AI 生图任务共用该浏览器端口，已跳过重启以保护生图任务' };
+            }
             console.warn(`[FlowAI-自愈] 等待同机其他 ${otherActiveCount} 个并发槽位排空超时，继续执行安全重启`);
             break;
           }
-          options.onStatus?.(`⏳ 等待同机其他 ${otherActiveCount} 个并发任务结束后安全重启浏览器...`);
+          if (activeImageCount > 0) {
+            options.onStatus?.(`⏳ 等待同机 ${activeImageCount} 个 AI 生图任务结束后安全重启浏览器...`);
+          } else {
+            options.onStatus?.(`⏳ 等待同机其他 ${otherActiveCount} 个并发任务结束后安全重启浏览器...`);
+          }
           await new Promise(r => setTimeout(r, 1200));
         }
 
@@ -3274,7 +3327,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           task.downloadedFiles.push(relativePath);
 
           if (worker) {
-            await worker.onVideo(relativePath);
+            await worker.onVideo(relativePath, tIdx);
           } else {
             try {
               db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
@@ -3495,7 +3548,11 @@ export function registerServerPoolTaskCallback(cb: ServerPoolTaskCallback): void
 }
 
 export function getRunningServerAiVideoCount(): number {
-  return runningServerAiVideoJobs.size;
+  const combined = new Set<string>(runningServerAiVideoJobs);
+  for (const jobId of dispatchedServerAiVideoJobs) {
+    combined.add(jobId);
+  }
+  return combined.size;
 }
 
 export function getRunningServerAiVideoSummary(): string {
@@ -3639,6 +3696,7 @@ export function startAiVideoAutomationWatcher() {
       console.error(`❌ [FlowAI] 处理任务 ${jobId} 异常:`, err);
     } finally {
       runningServerAiVideoJobs.delete(jobId);
+      dispatchedServerAiVideoJobs.delete(jobId);
       triggerScanNow?.();
     }
   };
@@ -3663,6 +3721,13 @@ export function startAiVideoAutomationWatcher() {
           .forEach(f => {
             taskFiles.push({ path: path.join(dir, f), filename: f });
           });
+      }
+
+      const presentJobIds = new Set(taskFiles.map(item => item.filename.replace('.json', '')));
+      for (const dispatchedId of Array.from(dispatchedServerAiVideoJobs)) {
+        if (!presentJobIds.has(dispatchedId) && !runningServerAiVideoJobs.has(dispatchedId)) {
+          dispatchedServerAiVideoJobs.delete(dispatchedId);
+        }
       }
 
       if (taskFiles.length === 0) {
@@ -3692,19 +3757,30 @@ export function startAiVideoAutomationWatcher() {
           FROM tasks JOIN users ON users.id = tasks.user_id WHERE tasks.id = ?`).get(jobId) as
           { status: string; worker_id?: string; role: string; bound_worker_id?: string } | undefined;
         if (assignment) {
-          if (!['pending', 'running'].includes(assignment.status)) continue;
-          if (assignment.worker_id && assignment.worker_id !== 'local-server-id') continue;
+          if (!['pending', 'running'].includes(assignment.status)) {
+            dispatchedServerAiVideoJobs.delete(jobId);
+            continue;
+          }
+          if (assignment.worker_id && assignment.worker_id !== 'local-server-id') {
+            dispatchedServerAiVideoJobs.delete(jobId);
+            continue;
+          }
           if (isLocalPoolTask) {
-            if (assignment.worker_id !== 'local-server-id') continue;
+            if (assignment.worker_id !== 'local-server-id') {
+              dispatchedServerAiVideoJobs.delete(jobId);
+              continue;
+            }
           } else if (
             assignment.role !== 'admin' ||
             (!isExplicitServerTask && assignment.bound_worker_id && assignment.bound_worker_id !== 'local-server-id')
           ) {
+            dispatchedServerAiVideoJobs.delete(jobId);
             continue;
           }
         }
 
         runningServerAiVideoJobs.add(jobId);
+        dispatchedServerAiVideoJobs.delete(jobId);
         void processServerTaskFile(filePath, filename, jobId, taskData);
       }
     } catch (err) {

@@ -96,6 +96,7 @@ interface TaskRecordsGalleryProps {
   onThumbError?: (jobId: string) => void;
   emptyHint?: string;
   importButtonLabel?: string;
+  isMediaPreviewOpen?: boolean;
   renderLegacyList: () => React.ReactNode;
 }
 
@@ -242,6 +243,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
   onThumbError,
   emptyHint,
   importButtonLabel,
+  isMediaPreviewOpen = false,
   renderLegacyList,
 }) => {
   const viewStorageKey = `records_view_mode_${scopeKey}`;
@@ -377,9 +379,9 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
 
   const activeJob = activeJobIndex >= 0 ? navigableJobs[activeJobIndex] : null;
 
-  // Keyboard navigation inside detail modal
+  // Keyboard navigation inside detail modal (paused while upper video/image lightbox is open)
   useEffect(() => {
-    if (!activeJobId) return;
+    if (!activeJobId || isMediaPreviewOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setActiveJobId(null);
@@ -391,7 +393,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeJobId, activeJobIndex, navigableJobs]);
+  }, [activeJobId, activeJobIndex, navigableJobs, isMediaPreviewOpen]);
 
   // Exit multi-select cleanly clears selections
   const exitSelectMode = () => {
@@ -1423,7 +1425,9 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               <span aria-hidden="true">·</span>
                               <span>{t.aspectRatio === '9:16' ? '竖屏 9:16' : '横屏 16:9'}</span>
                               <span aria-hidden="true">·</span>
-                              <span>下载 {t.downloadResolution || t.resolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}</span>
+                              <span>生成 {t.resolution || '720p'}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>下载 {t.downloadResolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}</span>
                               <span aria-hidden="true">·</span>
                               <span>{t.duration || 5} 秒</span>
                             </>
@@ -1576,7 +1580,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                     </div>
                                   </div>
                                   <a
-                                    href={videoUrl}
+                                    href={`/api/video/download-apple?videoPath=${encodeURIComponent(cleanVid)}`}
                                     download
                                     onClick={(e) => e.stopPropagation()}
                                     className="w-full py-1.5 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition flex items-center justify-center gap-1"

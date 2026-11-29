@@ -74,14 +74,57 @@ export function registerAiVideoWorkerRoutes(app: Express, videoDir: string, thum
       if (files.includes(relativePath) && fs.existsSync(targetPath)) return res.json({ file: relativePath });
       if (current.status !== 'running') return res.status(409).json({ error: 'AI video task is no longer running' });
 
+      const rawTaskIndex = req.query?.taskIndex;
+      const parsedTaskIndex =
+        typeof rawTaskIndex === 'string' && /^\d+$/.test(rawTaskIndex) ? Number(rawTaskIndex) : -1;
+
       fs.renameSync(temporaryPath, targetPath);
       moved = true;
       db.transaction(() => {
         db.prepare(`INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path)
           VALUES (?, ?, 'video', ?)`).run(task.user_id, jobId, relativePath);
         if (!files.includes(relativePath)) files.push(relativePath);
-        db.prepare('UPDATE tasks SET result_files = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(JSON.stringify(files), jobId);
+
+        let updatedDataStr = current.data;
+        try {
+          const parsedData = JSON.parse(current.data || '{}');
+          const subtaskList = Array.isArray(parsedData)
+            ? parsedData
+            : Array.isArray(parsedData?.tasks)
+              ? parsedData.tasks
+              : null;
+          if (subtaskList && subtaskList.length > 0) {
+            let targetIdx = parsedTaskIndex >= 0 && parsedTaskIndex < subtaskList.length ? parsedTaskIndex : -1;
+            if (targetIdx < 0) {
+              targetIdx = subtaskList.findIndex((item: any) => {
+                const expected = Math.max(1, parseInt(String(item?.count)) || 1);
+                const existing = Array.isArray(item?.downloadedFiles) ? item.downloadedFiles.length : 0;
+                return existing < expected;
+              });
+              if (targetIdx < 0) targetIdx = 0;
+            }
+            const targetSubtask = subtaskList[targetIdx];
+            if (targetSubtask && typeof targetSubtask === 'object') {
+              const prevList: string[] = Array.isArray(targetSubtask.downloadedFiles)
+                ? targetSubtask.downloadedFiles.filter((f: any) => typeof f === 'string' && f.trim().length > 0)
+                : [];
+              if (!prevList.includes(relativePath)) {
+                prevList.push(relativePath);
+              }
+              targetSubtask.downloadedFiles = prevList;
+              const expected = Math.max(1, parseInt(String(targetSubtask.count)) || 1);
+              if (prevList.length >= expected) {
+                targetSubtask.status = 'completed';
+              }
+              updatedDataStr = JSON.stringify(parsedData);
+            }
+          }
+        } catch (syncErr) {
+          console.warn('[FlowAI] 同步子任务 downloadedFiles 警告:', syncErr);
+        }
+
+        db.prepare('UPDATE tasks SET result_files = ?, data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(JSON.stringify(files), updatedDataStr, jobId);
       })();
 
       const thumbnailPath = path.join(thumbnailDir, relativePath.replace(/\.[^.]+$/, '.jpg'));

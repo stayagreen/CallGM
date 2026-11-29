@@ -8,9 +8,11 @@ import {
   aiVideoTaskDir,
   cancelledAiVideoJobs,
   captureFlowScreenshot,
+  clearServerAiVideoDispatched,
   drainAndRestartFlowBrowser,
   getRunningServerAiVideoCount,
   getRunningServerAiVideoSummary,
+  markServerAiVideoDispatched,
   MAX_FLOW_CONCURRENCY,
   normalizeFlowConcurrency,
   openLocalFlowLoginPage,
@@ -1167,7 +1169,7 @@ export class DispatcherService {
     try { taskData = JSON.parse(taskRow.data || '{}'); } catch {}
 
     const isPoolTask = taskData.executionTarget === 'pool';
-    const maxAttempts = Math.max(2, selfHeal.aiVideoMaxAutoRetries + 1);
+    const maxAttempts = Math.max(1, selfHeal.aiVideoMaxAutoRetries + 1);
 
     if (isPoolTask && shouldFailover && triedWorkers.length < maxAttempts) {
       const userRow = db.prepare('SELECT pool_group FROM users WHERE id = ?').get(taskRow.user_id) as { pool_group?: string } | undefined;
@@ -1194,9 +1196,10 @@ export class DispatcherService {
           ? meta.resultFiles
           : (() => { try { return JSON.parse(taskRow.result_files || '[]'); } catch { return []; } })();
         const hasPartialSaved = savedResultFiles.length > 0;
+        const maxRetriesLabel = Math.max(1, maxAttempts - 1);
         const failoverMessage = hasPartialSaved
-          ? `节点 ${workerName}（${shortLabel}），已保留 ${savedResultFiles.length} 条成品并切换至健康节点补跑剩余子任务 (${triedWorkers.length}/${maxAttempts - 1})`
-          : `节点 ${workerName}（${shortLabel}），已自动切换至其他健康节点重试 (${triedWorkers.length}/${maxAttempts - 1})`;
+          ? `节点 ${workerName}（${shortLabel}），已保留 ${savedResultFiles.length} 条成品并切换至健康节点补跑剩余子任务 (${triedWorkers.length}/${maxRetriesLabel})`
+          : `节点 ${workerName}（${shortLabel}），已自动切换至其他健康节点重试 (${triedWorkers.length}/${maxRetriesLabel})`;
 
         db.prepare(`
           UPDATE tasks
@@ -1408,6 +1411,7 @@ export class DispatcherService {
                     preferPoolFailover
                   };
                   fs.writeFileSync(path.join(userTaskDir, `${task.id}.json`), JSON.stringify(payloadForServer, null, 2));
+                  markServerAiVideoDispatched(task.id);
                   db.prepare('UPDATE tasks SET status = ?, worker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
                     .run('running', 'local-server-id', task.id);
                   runningServerAiVideoCount++;
@@ -1570,6 +1574,9 @@ export class DispatcherService {
               ? { ...taskData, selfHealConfig: this.getSelfHealConfig(), preferPoolFailover: false }
               : taskData;
             fs.writeFileSync(path.join(userTaskDir, filename), JSON.stringify(payloadToWrite, null, 2));
+            if (task.type === 'ai_video') {
+              markServerAiVideoDispatched(task.id);
+            }
 
             db.prepare('UPDATE tasks SET status = ?, worker_id = NULL WHERE id = ?').run('running', task.id);
             console.log(`[Dispatcher] -> Dispatched task ${task.id} to LOCAL SERVER (${baseDirName}).`);
@@ -1604,6 +1611,7 @@ export class DispatcherService {
       const task = db.prepare('SELECT worker_id, type FROM tasks WHERE id = ?').get(taskId) as any;
       if (task && task.type === 'ai_video' && (!task.worker_id || task.worker_id === 'local-server-id')) {
         cancelledAiVideoJobs.add(taskId);
+        clearServerAiVideoDispatched(taskId);
         console.log(`[Dispatcher] Added local server AI video task ${taskId} to cancel queue`);
         return;
       }

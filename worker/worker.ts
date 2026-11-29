@@ -241,7 +241,9 @@ async function downloadMedia(serverUrl: string, relativePath: string): Promise<s
         }
 
         console.log(`[媒体下载] 正在下载: ${relativePath} -> ${localPath}`);
-        const res = await fetch(`${serverUrl.replace(/\/+$/, "")}/api/worker/media?path=${encodeURIComponent(relativePath)}`);
+        const res = await fetch(`${serverUrl.replace(/\/+$/, "")}/api/worker/media?path=${encodeURIComponent(relativePath)}`, {
+            headers: currentWorkerToken ? { Authorization: `Bearer ${currentWorkerToken}` } : undefined
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
         const buffer = await res.arrayBuffer();
@@ -600,16 +602,20 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                 {
                     serverUrl: currentServerUrl,
                     downloadDirectory,
-                    onVideo: async (file) => {
+                    onVideo: async (file, taskIndex) => {
                         if (cancelledFlowJobIds.has(jobId)) return;
                         const progress = aiVideoJobProgress.get(jobId);
                         if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: "正在将电脑上的视频回传服务器…" });
                         const filename = path.basename(file);
                         const localPath = path.join(videoDownloadDir, String(userId), filename);
+                        const taskIndexQuery =
+                            typeof taskIndex === "number" && Number.isInteger(taskIndex) && taskIndex >= 0
+                                ? `?taskIndex=${encodeURIComponent(String(taskIndex))}`
+                                : "";
                         try {
                             const { size } = await fs.promises.stat(localPath);
                             const response = await postFlowResult(
-                                `/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}`,
+                                `/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}${taskIndexQuery}`,
                                 () => ({
                                     method: "POST",
                                     headers: { ...headers, "Content-Type": "application/octet-stream", "Content-Length": String(size) },
