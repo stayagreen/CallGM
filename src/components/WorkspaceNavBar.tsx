@@ -6,11 +6,9 @@ import {
   Clapperboard,
   Film,
   FolderOpen,
-  History,
   Image as ImageIcon,
   Loader2,
   Paintbrush,
-  PlayCircle,
   Send,
   Server,
   Settings,
@@ -35,7 +33,7 @@ export type WorkspaceTab =
   | 'workers'
   | 'xhs_notes';
 
-type NavGroupKey = 'creation' | 'records' | 'library';
+type NavGroupKey = 'studio' | 'library';
 
 interface NavMenuItem {
   tab: WorkspaceTab;
@@ -116,7 +114,6 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
 
   const handleTriggerClick = (group: NavGroupKey) => {
     clearCloseTimer();
-    // If hover just opened this exact group a moment ago, keep it open instead of closing on reflexive click
     if (
       openGroup === group &&
       openedByHoverRef.current.group === group &&
@@ -157,26 +154,23 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
 
   const totalRunningCount = runningImageCount + runningVideoCount + runningAiVideoCount;
 
-  const isCreationActive = ['tasks', 'video_tasks', 'ai_video_tasks'].includes(activeTab);
-  const isRecordsActive = ['records', 'video_records', 'ai_video_records'].includes(activeTab);
+  const isStudioActive = [
+    'tasks',
+    'video_tasks',
+    'ai_video_tasks',
+    'records',
+    'video_records',
+    'ai_video_records',
+  ].includes(activeTab);
   const isLibraryActive = ['gallery', 'video_gallery', 'prompt_library'].includes(activeTab);
   const isXhsActive = activeTab === 'xhs_notes';
 
-  const activeCreationLabel =
-    activeTab === 'tasks'
-      ? '生图'
-      : activeTab === 'video_tasks'
-        ? '视频'
-        : activeTab === 'ai_video_tasks'
-          ? 'AI视频'
-          : null;
-
-  const activeRecordsLabel =
-    activeTab === 'records'
-      ? '生图'
-      : activeTab === 'video_records'
-        ? '视频'
-        : activeTab === 'ai_video_records'
+  const activeStudioLabel =
+    activeTab === 'tasks' || activeTab === 'records'
+      ? 'AI生图'
+      : activeTab === 'video_tasks' || activeTab === 'video_records'
+        ? '分镜视频'
+        : activeTab === 'ai_video_tasks' || activeTab === 'ai_video_records'
           ? 'AI视频'
           : null;
 
@@ -189,54 +183,30 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
           ? '提示词库'
           : null;
 
-  const creationItems: NavMenuItem[] = [
+  const studioItems: NavMenuItem[] = [
     {
       tab: 'tasks',
-      label: '生图任务',
-      desc: '提示词与垫图批量生成图片',
-      icon: <ImageIcon size={16} />,
+      label: 'AI 生图工作台',
+      desc: '创作生图与实时成品画廊同屏联动',
+      icon: runningImageCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <ImageIcon size={16} />,
       iconBg: 'bg-blue-50 text-blue-600 group-hover/item:bg-blue-600 group-hover/item:text-white',
-    },
-    {
-      tab: 'video_tasks',
-      label: '视频任务',
-      desc: '分镜排版与配乐合成渲染',
-      icon: <Clapperboard size={16} />,
-      iconBg: 'bg-sky-50 text-sky-600 group-hover/item:bg-sky-600 group-hover/item:text-white',
-    },
-    {
-      tab: 'ai_video_tasks',
-      label: 'AI视频任务',
-      desc: 'Google Flow 竖屏视频生成',
-      icon: <Sparkles size={16} />,
-      iconBg: 'bg-indigo-50 text-indigo-600 group-hover/item:bg-indigo-600 group-hover/item:text-white',
-    },
-  ];
-
-  const recordItems: NavMenuItem[] = [
-    {
-      tab: 'records',
-      label: '生图记录',
-      desc: '生图任务进度与成品记录',
-      icon: runningImageCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <History size={16} />,
-      iconBg: 'bg-teal-50 text-teal-600 group-hover/item:bg-teal-600 group-hover/item:text-white',
       runningCount: runningImageCount,
     },
     {
-      tab: 'video_records',
-      label: '视频记录',
-      desc: '分镜合成渲染历史与下载',
-      icon: runningVideoCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <Film size={16} />,
-      iconBg: 'bg-cyan-50 text-cyan-600 group-hover/item:bg-cyan-600 group-hover/item:text-white',
-      runningCount: runningVideoCount,
+      tab: 'ai_video_tasks',
+      label: 'AI 视频工作台',
+      desc: 'Google Flow 式悬浮创作与成片流',
+      icon: runningAiVideoCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />,
+      iconBg: 'bg-indigo-50 text-indigo-600 group-hover/item:bg-indigo-600 group-hover/item:text-white',
+      runningCount: runningAiVideoCount,
     },
     {
-      tab: 'ai_video_records',
-      label: 'AI视频记录',
-      desc: 'AI 视频生成状态与成片回看',
-      icon: runningAiVideoCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <PlayCircle size={16} />,
-      iconBg: 'bg-emerald-50 text-emerald-600 group-hover/item:bg-emerald-600 group-hover/item:text-white',
-      runningCount: runningAiVideoCount,
+      tab: 'video_tasks',
+      label: '分镜视频工作台',
+      desc: '分镜排版配乐与右侧渲染队列抽屉',
+      icon: runningVideoCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <Clapperboard size={16} />,
+      iconBg: 'bg-sky-50 text-sky-600 group-hover/item:bg-sky-600 group-hover/item:text-white',
+      runningCount: runningVideoCount,
     },
   ];
 
@@ -284,7 +254,7 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
     return (
       <div
         onMouseEnter={() => openGroupByHover(groupKey)}
-        className={`absolute top-full pt-2 z-50 w-[276px] sm:w-[296px] transition-all duration-150 ease-out origin-top ${
+        className={`absolute top-full pt-2 z-50 w-[280px] sm:w-[304px] transition-all duration-150 ease-out origin-top ${
           alignRightOnSmall ? 'right-0 sm:left-0 sm:right-auto' : 'left-0'
         } ${
           isOpen
@@ -296,7 +266,11 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
           className={`bg-white/98 backdrop-blur-md rounded-2xl border border-slate-200/90 shadow-xl shadow-slate-900/10 p-2 space-y-1 ${accentRing}`}
         >
           {items.map((item) => {
-            const isActive = activeTab === item.tab;
+            const isActive =
+              activeTab === item.tab ||
+              (item.tab === 'tasks' && activeTab === 'records') ||
+              (item.tab === 'ai_video_tasks' && activeTab === 'ai_video_records') ||
+              (item.tab === 'video_tasks' && activeTab === 'video_records');
             return (
               <button
                 key={item.tab}
@@ -327,7 +301,7 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
                     {typeof item.runningCount === 'number' && item.runningCount > 0 && (
                       <span
                         className={`text-xs font-bold tabular-nums shrink-0 ${
-                          isActive ? 'text-teal-100' : 'text-teal-600'
+                          isActive ? 'text-blue-100' : 'text-blue-600'
                         }`}
                       >
                         运行中 {item.runningCount}
@@ -450,103 +424,55 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
         </div>
       </div>
 
-      {/* Row 2: Zero-Scrollbar 4-Group Hover-Card Workspace Navigation */}
+      {/* Row 2: Unified Studio Navigation (No separate Records group) */}
       <nav
         ref={navRef}
         aria-label="核心工作区导航"
         className="relative bg-white border border-slate-200/90 rounded-2xl p-1.5 shadow-sm flex flex-wrap sm:flex-nowrap items-center gap-1.5"
       >
-        {/* Group 1: 创作任务 (Blue / Indigo) */}
+        {/* Group 1: 创作工作台 (Unified Creation + Live Output Stream) */}
         <div
           className="relative"
-          onMouseEnter={() => openGroupByHover('creation')}
-          onMouseLeave={() => handleGroupLeave('creation')}
+          onMouseEnter={() => openGroupByHover('studio')}
+          onMouseLeave={() => handleGroupLeave('studio')}
         >
           <button
             type="button"
-            aria-expanded={openGroup === 'creation'}
-            onMouseEnter={() => openGroupByHover('creation')}
-            onMouseMove={() => openGroupByHover('creation', true)}
-            onClick={() => handleTriggerClick('creation')}
+            aria-expanded={openGroup === 'studio'}
+            onMouseEnter={() => openGroupByHover('studio')}
+            onMouseMove={() => openGroupByHover('studio', true)}
+            onClick={() => handleTriggerClick('studio')}
             className={`group inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
-              isCreationActive
+              isStudioActive
                 ? 'bg-blue-600 text-white shadow-sm'
-                : openGroup === 'creation'
+                : openGroup === 'studio'
                   ? 'bg-blue-50 text-blue-700'
                   : 'text-slate-700 hover:bg-blue-50/70 hover:text-blue-700'
-            }`}
-          >
-            <Paintbrush
-              size={15}
-              className={`transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:scale-110 ${
-                isCreationActive ? 'text-white' : 'text-blue-500'
-              }`}
-            />
-            <span>创作任务</span>
-            {activeCreationLabel && (
-              <span className="text-xs font-medium opacity-85 hidden sm:inline">
-                · {activeCreationLabel}
-              </span>
-            )}
-            <ChevronDown
-              size={14}
-              className={`transition-transform duration-150 opacity-75 ${
-                openGroup === 'creation' ? 'rotate-180' : ''
-              }`}
-            />
-          </button>
-
-          {renderFloatingCard(
-            'creation',
-            creationItems,
-            'ring-1 ring-blue-500/10',
-            'bg-blue-600 text-white shadow-sm'
-          )}
-        </div>
-
-        {/* Group 2: 任务记录 (Teal / Emerald with live running count) */}
-        <div
-          className="relative"
-          onMouseEnter={() => openGroupByHover('records')}
-          onMouseLeave={() => handleGroupLeave('records')}
-        >
-          <button
-            type="button"
-            aria-expanded={openGroup === 'records'}
-            onMouseEnter={() => openGroupByHover('records')}
-            onMouseMove={() => openGroupByHover('records', true)}
-            onClick={() => handleTriggerClick('records')}
-            className={`group inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
-              isRecordsActive
-                ? 'bg-teal-600 text-white shadow-sm'
-                : openGroup === 'records'
-                  ? 'bg-teal-50 text-teal-700'
-                  : 'text-slate-700 hover:bg-teal-50/70 hover:text-teal-700'
             }`}
           >
             {totalRunningCount > 0 ? (
               <Loader2
                 size={15}
-                className={`animate-spin ${isRecordsActive ? 'text-white' : 'text-teal-600'}`}
+                className={`animate-spin ${isStudioActive ? 'text-white' : 'text-blue-600'}`}
               />
             ) : (
-              <History
+              <Paintbrush
                 size={15}
-                className={`transition-transform duration-150 group-hover:-rotate-12 group-hover:scale-110 ${
-                  isRecordsActive ? 'text-white' : 'text-teal-500'
+                className={`transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:scale-110 ${
+                  isStudioActive ? 'text-white' : 'text-blue-500'
                 }`}
               />
             )}
-            <span>任务记录</span>
-            {activeRecordsLabel && (
+            <span>创作工作台</span>
+            {activeStudioLabel && (
               <span className="text-xs font-medium opacity-85 hidden sm:inline">
-                · {activeRecordsLabel}
+                · {activeStudioLabel}
               </span>
             )}
             {totalRunningCount > 0 && (
               <span
                 className={`text-xs font-bold tabular-nums ${
-                  isRecordsActive ? 'text-teal-100' : 'text-teal-600'
+                  isStudioActive ? 'text-blue-100' : 'text-blue-600'
                 }`}
               >
                 {totalRunningCount}
@@ -555,20 +481,20 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
             <ChevronDown
               size={14}
               className={`transition-transform duration-150 opacity-75 ${
-                openGroup === 'records' ? 'rotate-180' : ''
+                openGroup === 'studio' ? 'rotate-180' : ''
               }`}
             />
           </button>
 
           {renderFloatingCard(
-            'records',
-            recordItems,
-            'ring-1 ring-teal-500/10',
-            'bg-teal-600 text-white shadow-sm'
+            'studio',
+            studioItems,
+            'ring-1 ring-blue-500/10',
+            'bg-blue-600 text-white shadow-sm'
           )}
         </div>
 
-        {/* Group 3: 素材库 (Warm Amber) */}
+        {/* Group 2: 素材库 (Warm Amber) */}
         <div
           className="relative"
           onMouseEnter={() => openGroupByHover('library')}
@@ -617,7 +543,7 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
           )}
         </div>
 
-        {/* Group 4: 小红书发布 (Brand Crimson Direct CTA, pushed cleanly to right) */}
+        {/* Group 3: 小红书发布 (Brand Crimson Direct CTA, pushed cleanly to right) */}
         <button
           type="button"
           onMouseEnter={() => {

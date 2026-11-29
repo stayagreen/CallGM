@@ -94,6 +94,8 @@ interface TaskRecordsGalleryProps {
   onBatch4GridImport?: (job: RecordJob) => void;
   getCustomCoverSrc?: (job: RecordJob) => string;
   onThumbError?: (jobId: string) => void;
+  emptyHint?: string;
+  importButtonLabel?: string;
   renderLegacyList: () => React.ReactNode;
 }
 
@@ -238,6 +240,8 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
   onBatch4GridImport,
   getCustomCoverSrc,
   onThumbError,
+  emptyHint,
+  importButtonLabel,
   renderLegacyList,
 }) => {
   const viewStorageKey = `records_view_mode_${scopeKey}`;
@@ -666,9 +670,12 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
           ) : (
             <ImageIcon className="w-10 h-10 mx-auto mb-2.5 text-slate-300" />
           )}
-          <p className="text-sm font-medium text-slate-500">
+          <p className="text-sm font-medium text-slate-600">
             {isAiVideo ? '暂无 AI 视频生成记录' : '暂无任务记录'}
           </p>
+          {emptyHint && (
+            <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto px-4">{emptyHint}</p>
+          )}
         </div>
       ) : filteredJobs.length === 0 ? (
         <div className="text-center py-12 text-slate-400 bg-white rounded-2xl border border-slate-200">
@@ -1524,7 +1531,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               }}
                               className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition cursor-pointer whitespace-nowrap"
                             >
-                              <Plus size={13} /> 导入此任务
+                              <Plus size={13} /> {importButtonLabel || '复用参数到创作栏'}
                             </button>
                           )}
                         </div>
