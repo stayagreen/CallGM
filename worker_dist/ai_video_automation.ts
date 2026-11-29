@@ -3412,9 +3412,183 @@ export async function probeFlowAccountHealth(options?: {
     return { ...fallback, browserConnected: true };
   }
 
+  const parseCreditValNode = (rawNum: string, suffix?: string): number | null => {
+    const cleaned = String(rawNum || '').replace(/,/g, '').trim();
+    const f = parseFloat(cleaned);
+    if (!Number.isFinite(f) || f < 0) return null;
+    const mult = suffix && /k/i.test(suffix) ? 1000 : 1;
+    const n = Math.round(f * mult);
+    return n >= 0 && n <= 10000000 ? n : null;
+  };
+
+  const extractCreditsFromJsonNode = (obj: any, depth = 0, parentKey = ''): number | null => {
+    if (!obj || typeof obj !== 'object' || depth > 8) return null;
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        const found = extractCreditsFromJsonNode(item, depth + 1, parentKey);
+        if (found !== null) return found;
+      }
+      return null;
+    }
+    const strictKeys = [
+      'credits', 'remainingCredits', 'availableCredits', 'creditBalance',
+      'aiCredits', 'remaining_credits', 'available_credits', 'credit_balance',
+      'totalCredits', 'total_credits', 'creditCount', 'credit_count',
+      'monthlyCredits', 'monthly_credits', 'topUpCredits', 'top_up_credits',
+      'availableBalance', 'available_balance', 'creditAmount', 'credit_amount',
+      'videoCredits', 'video_credits', 'g1Credits', 'g1_credits'
+    ];
+    const nestedCreditKeys = /credit|quota/i.test(parentKey)
+      ? ['remaining', 'available', 'balance', 'amount', 'value', 'count']
+      : [];
+    const keysToCheck = [...strictKeys, ...nestedCreditKeys];
+    for (const k of keysToCheck) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) {
+        const v = obj[k];
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10000000) {
+          return Math.floor(v);
+        }
+        if (typeof v === 'string' && /^\d[\d,]*$/.test(v.trim())) {
+          const parsed = parseCreditValNode(v, '');
+          if (parsed !== null) return parsed;
+        }
+        if (v && typeof v === 'object') {
+          const nested = extractCreditsFromJsonNode(v, depth + 1, k);
+          if (nested !== null) return nested;
+        }
+      }
+    }
+    for (const k of Object.keys(obj)) {
+      const found = extractCreditsFromJsonNode(obj[k], depth + 1, k);
+      if (found !== null) return found;
+    }
+    return null;
+  };
+
+  const extractCreditsFromTextNode = (txt: string, isPopup = false): number | null => {
+    if (!txt) return null;
+    const isLikelyYearOrUnit = (fullText: string, matchIdx: number, matchLen: number, rawNum: string): boolean => {
+      const trailing = fullText.slice(matchIdx + matchLen, matchIdx + matchLen + 14);
+      if (/^\s*(?:年|月|日|\/20\d\d|:\d\d|%|px\b|gb\b|tb\b|mb\b|fps\b|hz\b)/i.test(trailing)) return true;
+      const numOnly = rawNum.replace(/,/g, '');
+      if (!rawNum.includes(',') && /^20[2-3]\d$/.test(numOnly)) {
+        const ctx = fullText.slice(Math.max(0, matchIdx - 28), matchIdx + matchLen + 20);
+        if (/重置|刷新|到期|reset|renew|expire|until|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{1,2}\s*月/i.test(ctx)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (/credit|积分|積分|点数|點數|\bai\b/i.test(txt)) {
+      const ratioMatch = txt.match(/(?:^|[^\d/])(\d[\d,]*)\s*\/\s*(\d[\d,]*)(?![\d/])/);
+      if (ratioMatch) {
+        const a = parseCreditValNode(ratioMatch[1]);
+        const b = parseCreditValNode(ratioMatch[2]);
+        if (a !== null && b !== null && b >= 10 && a <= b && !(b >= 2020 && b <= 2039 && a <= 31)) {
+          return a;
+        }
+      }
+    }
+
+    const numBeforeKw = /(\d[\d,]*(?:\.\d+)?)\s*(k)?(?:\s*(?:google|monthly|remaining|available|left|total|ai|pro|ultra|个|個|點|点|可用|剩余|剩餘|每月|当前|當前|的|\n)){0,6}\s*(?:credits?|pts|积分|積分|點數|点数)(?!\s*\/\s*s)/gi;
+    for (const m of txt.matchAll(numBeforeKw)) {
+      const idx = m.index ?? 0;
+      if (isLikelyYearOrUnit(txt, idx, m[0].length, m[1])) continue;
+      const val = parseCreditValNode(m[1], m[2]);
+      if (val !== null) return val;
+    }
+
+    const kwBeforeNum = /(?:(?:google\s*)?(?:ai\s*)?(?:credits?|积分|積分|點數|点数)|(?:剩余|剩餘|可用|当前|當前)\s*(?:ai\s*)?(?:积分|積分|點數|点数|余额|餘額))[^\d]{0,32}?(\d[\d,]*(?:\.\d+)?)\s*(k)?/gi;
+    for (const m of txt.matchAll(kwBeforeNum)) {
+      const idx = m.index ?? 0;
+      if (isLikelyYearOrUnit(txt, idx, m[0].length, m[1])) continue;
+      const val = parseCreditValNode(m[1], m[2]);
+      if (val !== null) return val;
+    }
+
+    if (isPopup) {
+      const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const isCreditKw = (s: string) => /credit|积分|積分|點數|点数|余额|餘額|剩余|剩餘|可用|monthly|top\s*up|充值|manage|管理|pro\b|ultra\b|google\s*one/i.test(s);
+      const parseStandalone = (line: string): { val: number; hasComma: boolean; isYear: boolean } | null => {
+        const sm = line.match(/^(\d{1,3}(?:,\d{3})+|\d{1,7})(?:\s*(k))?$/i);
+        if (!sm) return null;
+        const val = parseCreditValNode(sm[1], sm[2]);
+        if (val === null) return null;
+        return { val, hasComma: sm[1].includes(','), isYear: !sm[1].includes(',') && val >= 2024 && val <= 2035 };
+      };
+      for (let i = 0; i < lines.length; i++) {
+        const parsed = parseStandalone(lines[i]);
+        if (!parsed || parsed.isYear) continue;
+        const nearKw = [lines[i - 2], lines[i - 1], lines[i + 1], lines[i + 2]].some((l) => l && isCreditKw(l));
+        if (nearKw) return parsed.val;
+      }
+      if (isCreditKw(txt) || lines.length <= 12) {
+        for (const line of lines) {
+          const parsed = parseStandalone(line);
+          if (parsed && parsed.hasComma) return parsed.val;
+        }
+        for (const line of lines) {
+          const parsed = parseStandalone(line);
+          if (parsed && !parsed.isYear) return parsed.val;
+        }
+      }
+    }
+    return null;
+  };
+
   let client: any = null;
   try {
     client = await CDP({ host: '127.0.0.1', target: target.id, port });
+
+    // Passive CDP network capture during probe (catches XHR/fetch JSON triggered by opening credits popup)
+    let networkCapturedCredits: number | null = null;
+    let networkCapturedSource = '';
+    const pendingNetworkReads: Promise<void>[] = [];
+    try {
+      await client.Network.enable();
+      client.Network.responseReceived((params: any) => {
+        try {
+          const reqUrl = String(params?.response?.url || '');
+          const mime = String(params?.response?.mimeType || '').toLowerCase();
+          const status = Number(params?.response?.status || 0);
+          if (status < 200 || status >= 300) return;
+          if (!mime.includes('json') && !mime.includes('javascript') && !mime.includes('text')) return;
+          if (!/credit|balance|quota|trpc|aisandbox|fx\/api|entitlement|subscription|billing|tier|user|batchexecute/i.test(reqUrl)) return;
+          const reqId = params.requestId;
+          const p = (async () => {
+            try {
+              await new Promise((r) => setTimeout(r, 90));
+              const bodyRes = await client.Network.getResponseBody({ requestId: reqId });
+              const rawBody = bodyRes?.base64Encoded
+                ? Buffer.from(String(bodyRes.body || ''), 'base64').toString('utf8')
+                : String(bodyRes?.body || '');
+              if (!rawBody || rawBody.length > 500_000) return;
+              const cleaned = rawBody.replace(/^\)\]\}'\s*/, '').trim();
+              try {
+                const parsed = JSON.parse(cleaned);
+                const found = extractCreditsFromJsonNode(parsed);
+                if (found !== null && networkCapturedCredits === null) {
+                  networkCapturedCredits = found;
+                  networkCapturedSource = 'cdp-network';
+                }
+              } catch {
+                const m = cleaned.match(/"(?:remainingCredits|availableCredits|creditBalance|aiCredits|totalCredits|credits|remaining_credits|available_credits|credit_balance)"\s*:\s*"?(\d{1,8})"?/i);
+                if (m && networkCapturedCredits === null) {
+                  const n = parseInt(m[1], 10);
+                  if (Number.isFinite(n) && n >= 0 && n <= 10000000) {
+                    networkCapturedCredits = n;
+                    networkCapturedSource = 'cdp-network-raw';
+                  }
+                }
+              }
+            } catch {}
+          })();
+          pendingNetworkReads.push(p);
+        } catch {}
+      });
+    } catch {}
+
     const evalRes = await client.Runtime.evaluate({
       awaitPromise: true,
       returnByValue: true,
@@ -3463,6 +3637,8 @@ export async function probeFlowAccountHealth(options?: {
         let googleEmail = null;
         let credits = null;
         let creditSource = '';
+        let menuOpened = false;
+        let popupDebugSnippet = '';
 
         const parseCreditValue = (rawNum, suffix) => {
           const cleaned = String(rawNum || '').replace(/,/g, '').trim();
@@ -3473,11 +3649,11 @@ export async function probeFlowAccountHealth(options?: {
           return n >= 0 && n <= 10000000 ? n : null;
         };
 
-        const extractCreditsFromObj = (obj, depth = 0) => {
+        const extractCreditsFromObj = (obj, depth = 0, parentKey = '') => {
           if (!obj || typeof obj !== 'object' || depth > 7) return null;
           if (Array.isArray(obj)) {
             for (const item of obj) {
-              const found = extractCreditsFromObj(item, depth + 1);
+              const found = extractCreditsFromObj(item, depth + 1, parentKey);
               if (found !== null) return found;
             }
             return null;
@@ -3485,9 +3661,13 @@ export async function probeFlowAccountHealth(options?: {
           const priorityKeys = [
             'credits', 'remainingCredits', 'availableCredits', 'creditBalance',
             'aiCredits', 'remaining_credits', 'available_credits', 'credit_balance',
-            'totalCredits', 'balance'
+            'totalCredits', 'total_credits', 'creditCount', 'monthlyCredits',
+            'topUpCredits', 'availableBalance', 'balance'
           ];
-          for (const k of priorityKeys) {
+          const extraKeys = /credit|quota/i.test(parentKey)
+            ? ['remaining', 'available', 'amount', 'value', 'count']
+            : [];
+          for (const k of [...priorityKeys, ...extraKeys]) {
             if (Object.prototype.hasOwnProperty.call(obj, k)) {
               const v = obj[k];
               if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10000000) {
@@ -3497,28 +3677,132 @@ export async function probeFlowAccountHealth(options?: {
                 const parsed = parseCreditValue(v, '');
                 if (parsed !== null) return parsed;
               }
+              if (v && typeof v === 'object') {
+                const nested = extractCreditsFromObj(v, depth + 1, k);
+                if (nested !== null) return nested;
+              }
             }
           }
           for (const k of Object.keys(obj)) {
-            const found = extractCreditsFromObj(obj[k], depth + 1);
+            const found = extractCreditsFromObj(obj[k], depth + 1, k);
             if (found !== null) return found;
           }
           return null;
         };
 
+        const isLikelyYearOrUnit = (fullText, matchIdx, matchLen, rawNum) => {
+          const trailing = fullText.slice(matchIdx + matchLen, matchIdx + matchLen + 14);
+          if (/^\\s*(?:年|月|日|\\/20\\d\\d|:\\d\\d|%|px\\b|gb\\b|tb\\b|mb\\b|fps\\b|hz\\b)/i.test(trailing)) return true;
+          const numOnly = String(rawNum || '').replace(/,/g, '');
+          if (!String(rawNum || '').includes(',') && /^20[2-3]\\d$/.test(numOnly)) {
+            const ctx = fullText.slice(Math.max(0, matchIdx - 28), matchIdx + matchLen + 20);
+            if (/重置|刷新|到期|reset|renew|expire|until|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\\d{1,2}\\s*月/i.test(ctx)) {
+              return true;
+            }
+          }
+          return false;
+        };
+
         const extractCreditsFromText = (txt) => {
           if (!txt) return null;
-          let m = txt.match(/(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k)?\\s*(?:ai\\s*)?(?:credits?|pts|积分|點數|点数|點|点)(?!\\s*\\/\\s*s)/i);
-          if (m) {
+          if (/credit|积分|積分|点数|點數|\\bai\\b/i.test(txt)) {
+            const ratioMatch = txt.match(/(?:^|[^\\d\\/])(\\d[\\d,]*)\\s*\\/\\s*(\\d[\\d,]*)(?![\\d\\/])/);
+            if (ratioMatch) {
+              const a = parseCreditValue(ratioMatch[1], '');
+              const b = parseCreditValue(ratioMatch[2], '');
+              if (a !== null && b !== null && b >= 10 && a <= b && !(b >= 2020 && b <= 2039 && a <= 31)) {
+                return a;
+              }
+            }
+          }
+          const numBeforeKw = /(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k)?(?:\\s*(?:google|monthly|remaining|available|left|total|ai|pro|ultra|个|個|點|点|可用|剩余|剩餘|每月|当前|當前|的|\\n)){0,6}\\s*(?:credits?|pts|积分|積分|點數|点数)(?!\\s*\\/\\s*s)/gi;
+          for (const m of txt.matchAll(numBeforeKw)) {
+            const idx = m.index ?? 0;
+            if (isLikelyYearOrUnit(txt, idx, m[0].length, m[1])) continue;
             const val = parseCreditValue(m[1], m[2]);
             if (val !== null) return val;
           }
-          m = txt.match(/(?:ai\\s*)?(?:credits?|积分|點數|点数|余额|剩餘积分|剩余积分)\\s*[:：]?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k)?/i);
-          if (m) {
+          const kwBeforeNum = /(?:(?:google\\s*)?(?:ai\\s*)?(?:credits?|积分|積分|點數|点数)|(?:剩余|剩餘|可用|当前|當前)\\s*(?:ai\\s*)?(?:积分|積分|點數|点数|余额|餘額))[^\\d]{0,32}?(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k)?/gi;
+          for (const m of txt.matchAll(kwBeforeNum)) {
+            const idx = m.index ?? 0;
+            if (isLikelyYearOrUnit(txt, idx, m[0].length, m[1])) continue;
             const val = parseCreditValue(m[1], m[2]);
             if (val !== null) return val;
           }
           return null;
+        };
+
+        const extractCreditsFromPopupText = (popupText) => {
+          if (!popupText) return null;
+          const direct = extractCreditsFromText(popupText);
+          if (direct !== null) return direct;
+          const lines = popupText.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
+          const isCreditKw = (s) => /credit|积分|積分|點數|点数|余额|餘額|剩余|剩餘|可用|monthly|top\\s*up|充值|manage|管理|pro\\b|ultra\\b|google\\s*one/i.test(s);
+          const parseStandalone = (line) => {
+            const sm = line.match(/^(\\d{1,3}(?:,\\d{3})+|\\d{1,7})(?:\\s*(k))?$/i);
+            if (!sm) return null;
+            const val = parseCreditValue(sm[1], sm[2]);
+            if (val === null) return null;
+            return { val, hasComma: sm[1].includes(','), isYear: !sm[1].includes(',') && val >= 2024 && val <= 2035 };
+          };
+          for (let i = 0; i < lines.length; i++) {
+            const parsed = parseStandalone(lines[i]);
+            if (!parsed || parsed.isYear) continue;
+            const nearKw = [lines[i - 2], lines[i - 1], lines[i + 1], lines[i + 2]].some((l) => l && isCreditKw(l));
+            if (nearKw) return parsed.val;
+          }
+          if (isCreditKw(popupText) || lines.length <= 12) {
+            for (const line of lines) {
+              const parsed = parseStandalone(line);
+              if (parsed && parsed.hasComma) return parsed.val;
+            }
+            for (const line of lines) {
+              const parsed = parseStandalone(line);
+              if (parsed && !parsed.isYear) return parsed.val;
+            }
+          }
+          return null;
+        };
+
+        const collectVisibleLinesDeep = (root) => {
+          const out = [];
+          const seenRoots = new Set();
+          const walk = (node) => {
+            if (!node || seenRoots.has(node)) return;
+            if (node.nodeType === 1 || node.nodeType === 11) {
+              seenRoots.add(node);
+            }
+            if (node.nodeType === 1) {
+              const el = node;
+              const tag = el.tagName;
+              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return;
+              const style = window.getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) return;
+              const aria = (el.getAttribute('aria-label') || '').trim();
+              if (aria && aria.length <= 140) out.push(aria);
+              const titleAttr = (el.getAttribute('title') || '').trim();
+              if (titleAttr && titleAttr.length <= 140) out.push(titleAttr);
+              if (el.shadowRoot) {
+                walk(el.shadowRoot);
+              }
+            }
+            const children = node.childNodes || [];
+            for (const child of children) {
+              if (child.nodeType === 3) {
+                const raw = String(child.nodeValue || '').trim();
+                if (raw) {
+                  for (const seg of raw.split(/\\r?\\n/)) {
+                    const t = seg.trim();
+                    if (t && t.length <= 180) out.push(t);
+                  }
+                }
+              } else if (child.nodeType === 1) {
+                walk(child);
+              }
+            }
+          };
+          walk(root);
+          return out;
         };
 
         // 2. Layer 1: Same-origin Google Flow session & official credits APIs (zero UI clicks!)
@@ -3640,24 +3924,29 @@ export async function probeFlowAccountHealth(options?: {
         }
 
         // 4. Layer 2: Silent DOM scan for visible credits
-        const scanDomForCredits = (root) => {
-          const els = root.querySelectorAll('button, a, span, div, p');
+        const scanDomForCredits = (root, isPopup = false) => {
+          if (!root) return null;
+          const els = root.querySelectorAll('button, a, span, div, p, li, h1, h2, h3, h4');
           for (const el of els) {
-            if (el.children.length > 4) continue;
+            if (el.children.length > 5) continue;
             const label = [
               el.getAttribute('aria-label') || '',
               el.getAttribute('title') || '',
               el.textContent || ''
             ].join(' ').trim();
-            if (!label || label.length > 100) continue;
+            if (!label || label.length > 140) continue;
             const found = extractCreditsFromText(label);
             if (found !== null) return found;
           }
-          return extractCreditsFromText(String(root.innerText || '').slice(0, 16000));
+          const deepText = collectVisibleLinesDeep(root).join('\\n');
+          const deepFound = isPopup ? extractCreditsFromPopupText(deepText) : extractCreditsFromText(deepText);
+          if (deepFound !== null) return deepFound;
+          const rawText = String(root.innerText || '').slice(0, 16000);
+          return isPopup ? extractCreditsFromPopupText(rawText) : extractCreditsFromText(rawText);
         };
 
         if (credits === null) {
-          const domVal = scanDomForCredits(document.body || document.documentElement);
+          const domVal = scanDomForCredits(document.body || document.documentElement, false);
           if (domVal !== null) {
             credits = domVal;
             creditSource = 'dom';
@@ -3681,27 +3970,79 @@ export async function probeFlowAccountHealth(options?: {
               }
             }
             if (avatarBtn) {
+              const rootEl = document.body || document.documentElement;
+              const beforeLineCounts = new Map();
+              for (const line of collectVisibleLinesDeep(rootEl)) {
+                beforeLineCounts.set(line, (beforeLineCounts.get(line) || 0) + 1);
+              }
               avatarBtn.click();
-              await new Promise((r) => setTimeout(r, 800));
-              const popups = document.querySelectorAll('[role="menu"], [role="dialog"], .cdk-overlay-pane, [data-radix-popper-content-wrapper], [aria-modal="true"]');
-              for (const pop of popups) {
-                const val = scanDomForCredits(pop);
-                if (val !== null) {
-                  credits = val;
-                  creditSource = 'avatar-menu';
+              menuOpened = true;
+
+              let lastDiffText = '';
+              for (let attempt = 0; attempt < 13; attempt++) {
+                await new Promise((r) => setTimeout(r, 250));
+
+                // 5a. Compute newly appeared visible lines (including open Shadow DOM)
+                const afterLines = collectVisibleLinesDeep(rootEl);
+                const remainingBefore = new Map(beforeLineCounts);
+                const newLines = [];
+                for (const line of afterLines) {
+                  const cnt = remainingBefore.get(line) || 0;
+                  if (cnt > 0) {
+                    remainingBefore.set(line, cnt - 1);
+                  } else {
+                    newLines.push(line);
+                  }
+                }
+                const diffText = newLines.join('\\n').trim();
+                if (diffText) lastDiffText = diffText;
+
+                if (!googleEmail && diffText) {
+                  const em = diffText.match(emailRegex);
+                  if (em && !em[0].toLowerCase().endsWith('@example.com')) {
+                    googleEmail = em[0].toLowerCase();
+                  }
+                }
+
+                if (diffText) {
+                  const diffVal = extractCreditsFromPopupText(diffText);
+                  if (diffVal !== null) {
+                    credits = diffVal;
+                    creditSource = 'avatar-menu-diff';
+                    break;
+                  }
+                }
+
+                // 5b. Check explicit overlay / popover / dialog containers
+                const popups = document.querySelectorAll('[role="menu"], [role="dialog"], .cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [aria-modal="true"], [popover], dialog[open], [data-state="open"]');
+                for (const pop of popups) {
+                  const rect = pop.getBoundingClientRect();
+                  if (rect.width < 20 || rect.height < 20) continue;
+                  const val = scanDomForCredits(pop, true);
+                  if (val !== null) {
+                    credits = val;
+                    creditSource = 'avatar-menu';
+                    break;
+                  }
+                  if (!lastDiffText) {
+                    const pTxt = String(pop.innerText || '').trim();
+                    if (pTxt) lastDiffText = pTxt;
+                  }
+                }
+                if (credits !== null) break;
+
+                // 5c. Full body fallback
+                const bodyVal = scanDomForCredits(rootEl, false);
+                if (bodyVal !== null) {
+                  credits = bodyVal;
+                  creditSource = 'avatar-menu-body';
                   break;
                 }
               }
-              if (credits === null) {
-                const val = scanDomForCredits(document.body || document.documentElement);
-                if (val !== null) {
-                  credits = val;
-                  creditSource = 'avatar-menu-body';
-                }
+
+              if (credits === null && lastDiffText) {
+                popupDebugSnippet = lastDiffText.replace(/\\s+/g, ' ').trim().slice(0, 180);
               }
-              // Close menu cleanly
-              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-              await new Promise((r) => setTimeout(r, 150));
             }
           } catch {}
         }
@@ -3717,7 +4058,9 @@ export async function probeFlowAccountHealth(options?: {
           googleEmail,
           credits,
           creditSource,
-          workspaceReady
+          workspaceReady,
+          menuOpened,
+          popupDebugSnippet
         };
       })()`
     });
@@ -3726,6 +4069,94 @@ export async function probeFlowAccountHealth(options?: {
     if (val && typeof val === 'object') {
       let resolvedCredits = typeof val.credits === 'number' && Number.isFinite(val.credits) ? val.credits : null;
       let source = typeof val.creditSource === 'string' ? val.creditSource : '';
+      let debugSnippet = typeof val.popupDebugSnippet === 'string' ? val.popupDebugSnippet : '';
+
+      // If DOM didn't find credits yet, settle any in-flight CDP network reads
+      if (resolvedCredits === null && pendingNetworkReads.length > 0) {
+        await Promise.race([
+          Promise.allSettled(pendingNetworkReads),
+          new Promise((r) => setTimeout(r, 450))
+        ]);
+        if (networkCapturedCredits !== null) {
+          resolvedCredits = networkCapturedCredits;
+          source = networkCapturedSource || 'cdp-network';
+        }
+      }
+
+      // If popup was opened and credits are still unread, inspect non-recaptcha child iframes before closing popup
+      if (resolvedCredits === null && val.menuOpened) {
+        try {
+          const frameTreeRes = await client.Page.getFrameTree();
+          const childFrames: any[] = [];
+          const collectFrames = (node: any) => {
+            if (!node) return;
+            if (node.childFrames && Array.isArray(node.childFrames)) {
+              for (const cf of node.childFrames) {
+                childFrames.push(cf.frame);
+                collectFrames(cf);
+              }
+            }
+          };
+          collectFrames(frameTreeRes?.frameTree);
+
+          for (const frame of childFrames) {
+            const fUrl = String(frame?.url || '');
+            if (!frame?.id || !fUrl || /recaptcha|about:blank/i.test(fUrl)) continue;
+            try {
+              const world = await client.Page.createIsolatedWorld({
+                frameId: frame.id,
+                worldName: 'flow_credit_probe'
+              });
+              const fEval = await client.Runtime.evaluate({
+                contextId: world.executionContextId,
+                returnByValue: true,
+                expression: `(() => {
+                  const t = String(document.body?.innerText || '').trim();
+                  return t.slice(0, 6000);
+                })()`
+              });
+              const frameText = String(fEval?.result?.value || '').trim();
+              if (frameText) {
+                const parsed = extractCreditsFromTextNode(frameText, true);
+                if (parsed !== null) {
+                  resolvedCredits = parsed;
+                  source = 'iframe-popup';
+                  break;
+                }
+                if (!debugSnippet && frameText.length > 2) {
+                  debugSnippet = `[iframe] ${frameText.replace(/\s+/g, ' ').slice(0, 160)}`;
+                }
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+
+      // Close opened popup cleanly using real CDP Escape key + DOM fallback
+      if (val.menuOpened) {
+        try {
+          await client.Input.dispatchKeyEvent({
+            type: 'keyDown',
+            key: 'Escape',
+            code: 'Escape',
+            windowsVirtualKeyCode: 27,
+            nativeVirtualKeyCode: 27
+          });
+          await client.Input.dispatchKeyEvent({
+            type: 'keyUp',
+            key: 'Escape',
+            code: 'Escape',
+            windowsVirtualKeyCode: 27,
+            nativeVirtualKeyCode: 27
+          });
+        } catch {
+          try {
+            await client.Runtime.evaluate({
+              expression: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }))`
+            });
+          } catch {}
+        }
+      }
 
       if (resolvedCredits !== null) {
         lastObservedCreditsByPort.set(port, { credits: resolvedCredits, observedAt: Date.now() });
@@ -3738,7 +4169,7 @@ export async function probeFlowAccountHealth(options?: {
       }
 
       console.log(
-        `[号池探针] port=${port} email=${val.googleEmail || '-'} credits=${resolvedCredits !== null ? resolvedCredits : '未读取'}${source ? ` (${source})` : ''} auth=${val.needsAuth ? '需验证' : '正常'}`
+        `[号池探针] port=${port} email=${val.googleEmail || '-'} credits=${resolvedCredits !== null ? resolvedCredits : '未读取'}${source ? ` (${source})` : ''} auth=${val.needsAuth ? '需验证' : '正常'}${resolvedCredits === null && debugSnippet ? ` popup="${debugSnippet}"` : ''}`
       );
 
       return {
