@@ -7,7 +7,7 @@ import db from '../db/db.js';
 import { getFlowDownloadResolution } from '../lib/flowVideoDownload.js';
 import { generateVideoThumbnail } from '../../ai_video_automation.js';
 import { dispatcherService } from './dispatcherService.js';
-import type { FlowPoolErrorCategory } from '../lib/flowPoolErrorClassifier.js';
+import type { FlowExecutionStage, FlowPoolErrorCategory } from '../lib/flowPoolErrorClassifier.js';
 
 interface WorkerVideoTask {
   user_id: number;
@@ -105,16 +105,22 @@ export function registerAiVideoWorkerRoutes(app: Express, videoDir: string, thum
     const originalTasks = Array.isArray(data) ? data : (data.tasks || []);
     const files: string[] = JSON.parse(task.result_files || '[]');
     const reportedTasks = Array.isArray(req.body?.tasks) ? req.body.tasks : [];
-    const tasks = originalTasks.map((original: { downloadResolution?: unknown }, index: number) => {
+    const tasks = originalTasks.map((original: { downloadResolution?: unknown; downloadedFiles?: string[]; count?: number }, index: number) => {
       const report = reportedTasks[index];
-      const downloadedFiles = Array.isArray(report?.downloadedFiles)
+      const previousFiles = Array.isArray(original.downloadedFiles)
+        ? original.downloadedFiles.filter((file: string) => files.includes(file))
+        : [];
+      const newlyReported = Array.isArray(report?.downloadedFiles)
         ? report.downloadedFiles.filter((file: string) => files.includes(file))
         : [];
+      const mergedFiles = Array.from(new Set([...previousFiles, ...newlyReported]));
+      const expected = Math.max(1, parseInt(String(original.count)) || 1);
+      const isSubtaskDone = mergedFiles.length >= expected && (report?.status === 'completed' || previousFiles.length >= expected);
       return {
         ...original,
         downloadResolution: getFlowDownloadResolution(original.downloadResolution),
-        downloadedFiles,
-        status: downloadedFiles.length && report?.status === 'completed' ? 'completed' : 'failed'
+        downloadedFiles: mergedFiles,
+        status: isSubtaskDone ? 'completed' : 'failed'
       };
     });
     const status = files.length && tasks.length && tasks.every((item: { status: string }) => item.status === 'completed')
@@ -127,28 +133,36 @@ export function registerAiVideoWorkerRoutes(app: Express, videoDir: string, thum
     const explicitCategory: FlowPoolErrorCategory | undefined = validCategories.has(req.body?.errorCategory)
       ? req.body.errorCategory
       : undefined;
+    const validStages = new Set<FlowExecutionStage>(['pre_submit', 'generating', 'downloading']);
+    const lastErrorStage: FlowExecutionStage | undefined = validStages.has(req.body?.lastErrorStage)
+      ? req.body.lastErrorStage
+      : undefined;
 
-    if (status === 'failed' && files.length === 0) {
-      // Attempt automatic pool failover before finalizing failure
+    const updatedDataPayload = Array.isArray(data) ? tasks : { ...data, tasks };
+
+    if (status === 'failed') {
+      // 子任务级精准故障转移：即使本批已有部分视频成功，也保留已完成子任务并仅将未完成子任务切换到健康节点补跑
       const outcome = dispatcherService.handleAiVideoTaskOutcome(
         req.params.jobId,
         task.worker_id,
         'failed',
         error,
-        explicitCategory
+        explicitCategory,
+        {
+          lastErrorStage,
+          updatedTaskData: updatedDataPayload,
+          resultFiles: files
+        }
       );
       if (outcome.requeuedToPool) {
         return res.json({ status: 'pending', requeued: true });
       }
-    } else if (status === 'failed') {
-      // Partial files already saved — record worker failure/stats but don't duplicate generation
-      dispatcherService.handleAiVideoTaskOutcome(req.params.jobId, task.worker_id, 'failed', error, explicitCategory);
     } else {
       dispatcherService.handleAiVideoTaskOutcome(req.params.jobId, task.worker_id, 'completed');
     }
 
     db.prepare(`UPDATE tasks SET status = ?, progress = ?, data = ?, error = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ? AND status = 'running'`).run(status, progress, JSON.stringify(Array.isArray(data) ? tasks : { ...data, tasks }), error, req.params.jobId);
+      WHERE id = ? AND status = 'running'`).run(status, progress, JSON.stringify(updatedDataPayload), error, req.params.jobId);
     return res.json({ status });
   });
 }

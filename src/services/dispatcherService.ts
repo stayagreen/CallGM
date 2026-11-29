@@ -8,6 +8,7 @@ import {
   aiVideoTaskDir,
   cancelledAiVideoJobs,
   captureFlowScreenshot,
+  drainAndRestartFlowBrowser,
   getRunningServerAiVideoCount,
   getRunningServerAiVideoSummary,
   MAX_FLOW_CONCURRENCY,
@@ -20,8 +21,12 @@ import {
 import {
   classifyFlowError,
   getTodayDateKey,
+  isCdpOrBrowserCrashError,
+  normalizeSelfHealConfig,
   sanitizePoolGroup,
+  type AiVideoSelfHealConfig,
   type FailoverLogEntry,
+  type FlowExecutionStage,
   type FlowPoolErrorCategory,
   type FlowPoolState
 } from "../lib/flowPoolErrorClassifier.js";
@@ -48,6 +53,9 @@ export interface PoolNodeSnapshot {
   last_error: string;
   success_count: number;
   fail_count: number;
+  recovery_count: number;
+  consecutive_transient_fails: number;
+  last_recovery_at: string | null;
   last_seen: string | null;
   last_probe_at: string | null;
   connected: boolean;
@@ -77,6 +85,35 @@ export class DispatcherService {
   private connectedWorkers = new Map<string, string>(); // socket.id -> worker.token
   private pendingScreenshots = new Map<string, { resolve: (val: any) => void; timer: NodeJS.Timeout }>();
   private isProbingLocalServer = false;
+  private isRecoveringLocalServer = false;
+  private localServerCompletedSinceRestart = 0;
+
+  public getSelfHealConfig(): AiVideoSelfHealConfig {
+    let raw: Record<string, any> = {};
+    try {
+      const configRow = db.prepare('SELECT value FROM system_config WHERE key = ?').get('app_config') as any;
+      if (configRow?.value) {
+        raw = JSON.parse(configRow.value);
+      } else {
+        const configPath = path.join(process.cwd(), 'data', 'config.json');
+        if (fs.existsSync(configPath)) {
+          raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        }
+      }
+    } catch {}
+    return normalizeSelfHealConfig(raw);
+  }
+
+  public broadcastSelfHealConfig() {
+    if (!this.io) return;
+    const cfg = this.getSelfHealConfig();
+    for (const sid of this.connectedWorkers.keys()) {
+      const sock = this.io.sockets.sockets.get(sid);
+      if (sock && sock.connected) {
+        sock.emit('worker:self_heal_config', cfg);
+      }
+    }
+  }
 
   private getServerUrl(socket: any): string {
     if (process.env.APP_URL && process.env.APP_URL !== "MY_APP_URL" && process.env.APP_URL.trim() !== "") {
@@ -119,6 +156,7 @@ export class DispatcherService {
   private computeEffectivePoolState(workerRow: any, isConnected: boolean, activeSlots: number): FlowPoolState {
     if (!isConnected) return 'offline';
     if (Number(workerRow.is_disabled) === 1) return 'disabled';
+    if (workerRow.pool_state === 'recovering') return 'recovering';
 
     const coolingSec = this.parseCoolingRemainingSec(workerRow.cooling_until);
     if (coolingSec > 0) return 'cooling';
@@ -285,7 +323,8 @@ export class DispatcherService {
           workerConfig: workerRow.config,
           flowConcurrency: effectiveConcurrency,
           workerMode: existingMode,
-          poolGroup: existingGroup
+          poolGroup: existingGroup,
+          selfHealConfig: this.getSelfHealConfig()
         });
         console.log(`[Dispatcher] Worker registered: ${workerRow.name} (${workerRow.id}), mode=${existingMode}, group=${existingGroup}, flowConcurrency=${effectiveConcurrency}`);
         this.poke();
@@ -320,6 +359,92 @@ export class DispatcherService {
         const liveActiveSlots = flowJobIds ? flowJobIds.size : (Number(report.activeSlots) || 0);
         const activeSummary = typeof report.activeSummary === 'string' ? report.activeSummary.slice(0, 240) : '';
         this.applyHealthReportToWorker(workerRow, report, liveActiveSlots, activeSummary);
+      });
+
+      socket.on("worker:recovery_state", (payload: { state?: string; reason?: string }) => {
+        const token = this.connectedWorkers.get(socket.id);
+        if (!token || !payload) return;
+        const workerRow = db.prepare('SELECT id, name FROM workers WHERE token = ?').get(token) as any;
+        if (!workerRow) return;
+        const reason = typeof payload.reason === 'string' && payload.reason.trim()
+          ? payload.reason.trim().slice(0, 240)
+          : '正在安全重启受控浏览器以自愈恢复...';
+        if (payload.state === 'recovering') {
+          db.prepare('UPDATE workers SET pool_state = ?, last_error = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?')
+            .run('recovering', reason, workerRow.id);
+          console.log(`[PoolSelfHeal] 节点 ${workerRow.name} (${workerRow.id}) 进入自愈重启状态: ${reason}`);
+        }
+      });
+
+      socket.on("worker:recovery_complete", (payload: {
+        ok?: boolean;
+        reason?: string;
+        triggeredBy?: string;
+        error?: string;
+        probe?: {
+          browserConnected?: boolean;
+          workspaceReady?: boolean;
+          needsAuth?: boolean;
+          authReason?: string;
+          googleEmail?: string | null;
+          credits?: number | null;
+        };
+      }) => {
+        const token = this.connectedWorkers.get(socket.id);
+        if (!token || !payload) return;
+        const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(token) as any;
+        if (!workerRow) return;
+
+        const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+        const liveActiveSlots = flowJobIds ? flowJobIds.size : 0;
+
+        if (payload.ok) {
+          db.prepare(`
+            UPDATE workers
+            SET pool_state = CASE WHEN is_disabled = 1 THEN 'disabled' ELSE 'online' END,
+                consecutive_transient_fails = 0,
+                consecutive_recovery_fails = 0,
+                recovery_count = COALESCE(recovery_count, 0) + 1,
+                last_recovery_at = CURRENT_TIMESTAMP,
+                last_error = NULL,
+                cooling_until = NULL,
+                last_seen = CURRENT_TIMESTAMP
+            WHERE id = ?
+          `).run(workerRow.id);
+          console.log(`[PoolSelfHeal] ✅ 节点 ${workerRow.name} (${workerRow.id}) 受控浏览器自愈重启成功，已恢复接单`);
+          const freshRow = db.prepare('SELECT * FROM workers WHERE id = ?').get(workerRow.id) as any;
+          if (freshRow && payload.probe && typeof payload.probe === 'object') {
+            this.applyHealthReportToWorker(freshRow, payload.probe, liveActiveSlots, '');
+          }
+          this.poke();
+        } else {
+          const nextRecoveryFails = (Number(workerRow.consecutive_recovery_fails) || 0) + 1;
+          const errText = (typeof payload.error === 'string' && payload.error.trim()
+            ? payload.error.trim()
+            : '受控浏览器自愈重启失败').slice(0, 260);
+          if (nextRecoveryFails >= 2) {
+            const coolingUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+            db.prepare(`
+              UPDATE workers
+              SET pool_state = 'cooling',
+                  cooling_until = ?,
+                  consecutive_recovery_fails = ?,
+                  last_error = ?,
+                  last_seen = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(coolingUntil, nextRecoveryFails, `连续 ${nextRecoveryFails} 次受控浏览器自愈重启失败，请人工检查（${errText}）`, workerRow.id);
+          } else {
+            db.prepare(`
+              UPDATE workers
+              SET pool_state = CASE WHEN is_disabled = 1 THEN 'disabled' ELSE 'online' END,
+                  consecutive_recovery_fails = ?,
+                  last_error = ?,
+                  last_seen = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(nextRecoveryFails, errText, workerRow.id);
+          }
+          console.warn(`[PoolSelfHeal] ⚠️ 节点 ${workerRow.name} (${workerRow.id}) 自愈重启失败 (第 ${nextRecoveryFails} 次): ${errText}`);
+        }
       });
 
       socket.on("worker:screenshot_result", (payload: {
@@ -486,8 +611,8 @@ export class DispatcherService {
     });
 
     // Register server-side pool outcome callback so local-server-id shares full stats & failover
-    registerServerPoolTaskCallback((jobId, outcome, errorMsg) => {
-      const res = this.handleAiVideoTaskOutcome(jobId, 'local-server-id', outcome, errorMsg);
+    registerServerPoolTaskCallback((jobId, outcome, errorMsg, meta) => {
+      const res = this.handleAiVideoTaskOutcome(jobId, 'local-server-id', outcome, errorMsg, undefined, meta);
       if (outcome === 'completed') {
         setTimeout(() => { void this.probeLocalServerHealth(false); }, 2500);
       }
@@ -532,6 +657,9 @@ export class DispatcherService {
 
     if (Number(workerRow.is_disabled) === 1) {
       nextState = 'disabled';
+    } else if (workerRow.pool_state === 'recovering') {
+      // 正在排空重启自愈中的节点不因定时探针被误覆盖回 online
+      nextState = 'recovering';
     } else if (report.needsAuth === true) {
       nextState = 'need_auth';
       nextError = typeof report.authReason === 'string' && report.authReason.trim()
@@ -629,6 +757,82 @@ export class DispatcherService {
     return { ok: true };
   }
 
+  public async triggerWorkerBrowserRecovery(
+    workerId: string,
+    reason = '节点异常触发安全自愈重启',
+    triggeredBy: 'server' | 'manual' = 'server'
+  ): Promise<{ ok: boolean; error?: string }> {
+    const safeReason = String(reason || '正在安全重启受控浏览器').slice(0, 240);
+
+    if (workerId === 'local-server-id') {
+      if (this.isRecoveringLocalServer) {
+        return { ok: true };
+      }
+      this.isRecoveringLocalServer = true;
+      try {
+        db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
+          .run('recovering', safeReason, 'local-server-id');
+      } catch {}
+
+      void (async () => {
+        try {
+          const res = await drainAndRestartFlowBrowser(9222, safeReason);
+          if (res.ok) {
+            this.localServerCompletedSinceRestart = 0;
+            db.prepare(`
+              UPDATE workers
+              SET pool_state = CASE WHEN is_disabled = 1 THEN 'disabled' ELSE 'online' END,
+                  consecutive_transient_fails = 0,
+                  consecutive_recovery_fails = 0,
+                  recovery_count = COALESCE(recovery_count, 0) + 1,
+                  last_recovery_at = CURRENT_TIMESTAMP,
+                  last_error = NULL,
+                  cooling_until = NULL
+              WHERE id = 'local-server-id'
+            `).run();
+            await this.probeLocalServerHealth(false);
+            this.poke();
+          } else {
+            const row = db.prepare('SELECT consecutive_recovery_fails FROM workers WHERE id = ?').get('local-server-id') as any;
+            const fails = (Number(row?.consecutive_recovery_fails) || 0) + 1;
+            const errMsg = (res.error || '本机受控浏览器重启失败').slice(0, 260);
+            if (fails >= 2) {
+              const coolingUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+              db.prepare(`
+                UPDATE workers SET pool_state = 'cooling', cooling_until = ?, consecutive_recovery_fails = ?, last_error = ?
+                WHERE id = 'local-server-id'
+              `).run(coolingUntil, fails, `连续 ${fails} 次受控浏览器重启失败，请人工检查（${errMsg}）`);
+            } else {
+              db.prepare(`
+                UPDATE workers SET pool_state = CASE WHEN is_disabled = 1 THEN 'disabled' ELSE 'online' END,
+                  consecutive_recovery_fails = ?, last_error = ?
+                WHERE id = 'local-server-id'
+              `).run(fails, errMsg);
+            }
+          }
+        } catch (err: any) {
+          console.error('[PoolSelfHeal] 本机服务器受控浏览器自愈异常:', err?.message || err);
+        } finally {
+          this.isRecoveringLocalServer = false;
+        }
+      })();
+      return { ok: true };
+    }
+
+    const socket = this.getSocketByWorkerId(workerId);
+    if (!socket || !socket.connected) {
+      return { ok: false, error: '该节点当前离线，无法触发受控浏览器安全重启' };
+    }
+
+    try {
+      db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
+        .run('recovering', safeReason, workerId);
+    } catch {}
+    socket.emit('worker:recover_browser', { reason: safeReason, triggeredBy });
+    console.log(`[PoolSelfHeal] 已向节点 ${workerId} 下发受控浏览器安全重启指令 (${triggeredBy}): ${safeReason}`);
+    return { ok: true };
+  }
+
   public pushWorkerSettings(workerId: string): boolean {
     if (workerId === 'local-server-id') return true;
     const row = db.prepare('SELECT token, flow_concurrency, pool_group, worker_mode FROM workers WHERE id = ?').get(workerId) as any;
@@ -720,6 +924,9 @@ export class DispatcherService {
         last_error: String(row.last_error || ''),
         success_count: stats.success,
         fail_count: stats.fail,
+        recovery_count: Number(row.recovery_count) || 0,
+        consecutive_transient_fails: Number(row.consecutive_transient_fails) || 0,
+        last_recovery_at: row.last_recovery_at || null,
         last_seen: row.last_seen || null,
         last_probe_at: row.last_probe_at || null,
         connected,
@@ -842,11 +1049,13 @@ export class DispatcherService {
     workerId: string,
     outcome: 'completed' | 'failed',
     errorMsg = '',
-    explicitCategory?: FlowPoolErrorCategory
+    explicitCategory?: FlowPoolErrorCategory,
+    meta?: { lastErrorStage?: FlowExecutionStage; updatedTaskData?: any; resultFiles?: string[] }
   ): { finalStatus: 'completed' | 'failed' | 'requeued'; requeuedToPool: boolean } {
-    const taskRow = db.prepare('SELECT id, data, status, retry_count, tried_workers, failover_log, user_id FROM tasks WHERE id = ?').get(jobId) as any;
-    const workerRow = db.prepare('SELECT id, name, pool_group, worker_mode FROM workers WHERE id = ?').get(workerId) as any;
+    const taskRow = db.prepare('SELECT id, data, status, retry_count, tried_workers, failover_log, user_id, result_files FROM tasks WHERE id = ?').get(jobId) as any;
+    const workerRow = db.prepare('SELECT id, name, pool_group, worker_mode, consecutive_transient_fails, consecutive_recovery_fails, pool_state FROM workers WHERE id = ?').get(workerId) as any;
     const workerName = workerRow?.name || workerId;
+    const selfHeal = this.getSelfHealConfig();
 
     let failoverLog: FailoverLogEntry[] = [];
     try {
@@ -862,6 +1071,9 @@ export class DispatcherService {
 
     if (outcome === 'completed') {
       this.recordWorkerStats(workerId, 'success');
+      try {
+        db.prepare('UPDATE workers SET consecutive_transient_fails = 0, consecutive_recovery_fails = 0 WHERE id = ?').run(workerId);
+      } catch {}
       failoverLog.push({
         workerId,
         workerName,
@@ -871,6 +1083,22 @@ export class DispatcherService {
       if (taskRow) {
         db.prepare('UPDATE tasks SET failover_log = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
           .run(JSON.stringify(failoverLog), jobId);
+      }
+      // 本机服务器空闲定期重启（清理长时间运行的 Chrome 内存）
+      if (workerId === 'local-server-id') {
+        this.localServerCompletedSinceRestart++;
+        if (
+          selfHeal.aiVideoAutoRestartBrowser &&
+          selfHeal.aiVideoIdleRestartThreshold > 0 &&
+          this.localServerCompletedSinceRestart >= selfHeal.aiVideoIdleRestartThreshold &&
+          getRunningServerAiVideoCount() === 0
+        ) {
+          void this.triggerWorkerBrowserRecovery(
+            'local-server-id',
+            `已连续完成 ${this.localServerCompletedSinceRestart} 条任务，空闲定期重启释放内存`,
+            'server'
+          );
+        }
       }
       return { finalStatus: 'completed', requeuedToPool: false };
     }
@@ -899,6 +1127,26 @@ export class DispatcherService {
       const coolingUntil = new Date(Date.now() + 4 * 60 * 1000).toISOString();
       db.prepare('UPDATE workers SET pool_state = ?, cooling_until = ?, last_error = ? WHERE id = ?')
         .run('cooling', coolingUntil, (errorMsg || '触发 Flow 限流，冷却 4 分钟').slice(0, 300), workerId);
+    } else if (category === 'TRANSIENT') {
+      const nextConsecutive = (Number(workerRow?.consecutive_transient_fails) || 0) + 1;
+      const recoveryFails = Number(workerRow?.consecutive_recovery_fails) || 0;
+      try {
+        db.prepare('UPDATE workers SET consecutive_transient_fails = ? WHERE id = ?').run(nextConsecutive, workerId);
+      } catch {}
+
+      const cdpCrash = isCdpOrBrowserCrashError(errorMsg);
+      const shouldAutoRecoverNode =
+        selfHeal.aiVideoAutoRestartBrowser &&
+        recoveryFails < 2 &&
+        workerRow?.pool_state !== 'recovering' &&
+        (cdpCrash || nextConsecutive >= 2);
+
+      if (shouldAutoRecoverNode) {
+        const recoverReason = cdpCrash
+          ? '检测到受控浏览器异常断开，自动安全重启恢复'
+          : `连续 ${nextConsecutive} 次任务瞬态异常，后台排空重启受控浏览器`;
+        void this.triggerWorkerBrowserRecovery(workerId, recoverReason, 'server');
+      }
     }
 
     if (!triedWorkers.includes(workerId)) triedWorkers.push(workerId);
@@ -919,7 +1167,7 @@ export class DispatcherService {
     try { taskData = JSON.parse(taskRow.data || '{}'); } catch {}
 
     const isPoolTask = taskData.executionTarget === 'pool';
-    const maxAttempts = 3; // Initial attempt + up to 2 automatic failovers
+    const maxAttempts = Math.max(2, selfHeal.aiVideoMaxAutoRetries + 1);
 
     if (isPoolTask && shouldFailover && triedWorkers.length < maxAttempts) {
       const userRow = db.prepare('SELECT pool_group FROM users WHERE id = ?').get(taskRow.user_id) as { pool_group?: string } | undefined;
@@ -937,18 +1185,39 @@ export class DispatcherService {
       );
 
       if (allPoolCandidates.length > 0) {
-        const failoverMessage = `节点 ${workerName}（${shortLabel}），已自动切换至其他虚拟机节点重试 (${triedWorkers.length}/${maxAttempts - 1})`;
+        // 子任务级精准补跑：保留已完成的子任务成品，仅将未完成子任务切换到健康节点补跑
+        let nextDataToSave = meta?.updatedTaskData || taskData;
+        if (nextDataToSave && typeof nextDataToSave === 'object' && !Array.isArray(nextDataToSave)) {
+          nextDataToSave = { ...nextDataToSave, preserveCompletedSubtasks: true };
+        }
+        const savedResultFiles: string[] = Array.isArray(meta?.resultFiles)
+          ? meta.resultFiles
+          : (() => { try { return JSON.parse(taskRow.result_files || '[]'); } catch { return []; } })();
+        const hasPartialSaved = savedResultFiles.length > 0;
+        const failoverMessage = hasPartialSaved
+          ? `节点 ${workerName}（${shortLabel}），已保留 ${savedResultFiles.length} 条成品并切换至健康节点补跑剩余子任务 (${triedWorkers.length}/${maxAttempts - 1})`
+          : `节点 ${workerName}（${shortLabel}），已自动切换至其他健康节点重试 (${triedWorkers.length}/${maxAttempts - 1})`;
+
         db.prepare(`
           UPDATE tasks
-          SET status = 'pending', worker_id = NULL, progress = 0,
+          SET status = 'pending', worker_id = NULL,
+              data = ?,
+              result_files = ?,
               retry_count = COALESCE(retry_count, 0) + 1,
               tried_workers = ?, failover_log = ?, error = ?,
               updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `).run(JSON.stringify(triedWorkers), JSON.stringify(failoverLog), failoverMessage, jobId);
+        `).run(
+          JSON.stringify(nextDataToSave),
+          JSON.stringify(savedResultFiles),
+          JSON.stringify(triedWorkers),
+          JSON.stringify(failoverLog),
+          failoverMessage,
+          jobId
+        );
 
         aiVideoJobProgress.delete(jobId);
-        console.log(`[PoolFailover] Task ${jobId} failed on ${workerName} (${category}), requeuing to healthy VM pool (${allPoolCandidates.length} candidates).`);
+        console.log(`[PoolFailover] Task ${jobId} failed on ${workerName} (${category}, partialSaved=${savedResultFiles.length}), requeuing to healthy VM pool (${allPoolCandidates.length} candidates).`);
         setTimeout(() => this.poke(), 350);
         return { finalStatus: 'requeued', requeuedToPool: true };
       }
@@ -988,11 +1257,13 @@ export class DispatcherService {
     task: { id: string; user_id: number },
     data: any,
     maxFlowConcurrency: number,
-    isPoolDispatch = false
+    isPoolDispatch = false,
+    preferPoolFailover = false
   ): boolean {
-    const worker = db.prepare("SELECT id, name, token, status, is_disabled, flow_concurrency FROM workers WHERE id = ? AND status != 'offline'").get(workerId) as any;
+    const worker = db.prepare("SELECT id, name, token, status, is_disabled, pool_state, flow_concurrency FROM workers WHERE id = ? AND status != 'offline'").get(workerId) as any;
     if (!worker) return false;
     if (isPoolDispatch && Number(worker.is_disabled) === 1) return false;
+    if (worker.pool_state === 'recovering') return false;
 
     const socket = this.getSocketByToken(worker.token);
     if (!socket || !socket.data.flowVideo) return false;
@@ -1025,7 +1296,19 @@ export class DispatcherService {
       message: label
     });
     console.log(`[Dispatcher] -> Dispatched AI VIDEO ${task.id} to ${isPoolDispatch ? 'POOL ' : ''}worker ${worker.name} (${flowJobIds.size}/${effectiveLimit})`);
-    socket.emit('run_ai_video_task', { id: task.id, userId: task.user_id, data, concurrency: effectiveLimit });
+    const selfHealConfig = this.getSelfHealConfig();
+    socket.emit('run_ai_video_task', {
+      id: task.id,
+      userId: task.user_id,
+      data: {
+        ...data,
+        selfHealConfig,
+        preferPoolFailover
+      },
+      concurrency: effectiveLimit,
+      selfHealConfig,
+      preferPoolFailover
+    });
     return true;
   }
 
@@ -1098,6 +1381,20 @@ export class DispatcherService {
 
             const best = this.selectBestPoolWorker(requestedGroup, triedWorkers);
             if (best) {
+              // 检查是否还有其他健康备选节点，用于决定“快速切机 + 后台自愈”还是“单机原地重启自愈”
+              const siblingHealthyCandidates = this.getAdminPoolNodes().filter(
+                (n) =>
+                  n.worker_mode === 'pool' &&
+                  n.connected &&
+                  n.is_disabled === 0 &&
+                  n.id !== best.workerId &&
+                  !triedWorkers.includes(n.id) &&
+                  (requestedGroup === 'all' || n.pool_group === requestedGroup) &&
+                  (n.pool_state === 'online' || n.pool_state === 'busy')
+              );
+              const preferPoolFailover = siblingHealthyCandidates.length > 0;
+              const selfHealConfig = this.getSelfHealConfig();
+
               if (best.workerId === 'local-server-id') {
                 try {
                   const userTaskDir = path.join(aiVideoTaskDir, String(task.user_id));
@@ -1106,7 +1403,9 @@ export class DispatcherService {
                     ...taskData,
                     executionTarget: 'pool',
                     flowConcurrency: best.maxConcurrency,
-                    userId: task.user_id
+                    userId: task.user_id,
+                    selfHealConfig,
+                    preferPoolFailover
                   };
                   fs.writeFileSync(path.join(userTaskDir, `${task.id}.json`), JSON.stringify(payloadForServer, null, 2));
                   db.prepare('UPDATE tasks SET status = ?, worker_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
@@ -1124,7 +1423,7 @@ export class DispatcherService {
                   console.error(`[Dispatcher] Failed to dispatch pool task ${task.id} to local-server-id:`, err?.message || err);
                 }
               } else {
-                this.dispatchAiVideoToWorker(best.workerId, task, taskData, best.maxConcurrency, true);
+                this.dispatchAiVideoToWorker(best.workerId, task, taskData, best.maxConcurrency, true, preferPoolFailover);
               }
             }
             continue;
@@ -1267,7 +1566,10 @@ export class DispatcherService {
 
             if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
             const filename = `${task.id}.json`;
-            fs.writeFileSync(path.join(userTaskDir, filename), JSON.stringify(taskData, null, 2));
+            const payloadToWrite = task.type === 'ai_video'
+              ? { ...taskData, selfHealConfig: this.getSelfHealConfig(), preferPoolFailover: false }
+              : taskData;
+            fs.writeFileSync(path.join(userTaskDir, filename), JSON.stringify(payloadToWrite, null, 2));
 
             db.prepare('UPDATE tasks SET status = ?, worker_id = NULL WHERE id = ?').run('running', task.id);
             console.log(`[Dispatcher] -> Dispatched task ${task.id} to LOCAL SERVER (${baseDirName}).`);

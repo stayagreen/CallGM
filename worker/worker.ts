@@ -7,8 +7,8 @@ import crypto from "node:crypto";
 import { pathToFileURL } from "url";
 import CDP from "chrome-remote-interface";
 import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched, FLOW_CHROME_PORT } from "../automation.js";
-import { aiVideoJobProgress, cancelledAiVideoJobs, captureFlowScreenshot, DEFAULT_FLOW_CONCURRENCY, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, probeFlowAccountHealth, videoDownloadDir } from "../ai_video_automation.js";
-import { classifyFlowError, sanitizePoolGroup } from "../src/lib/flowPoolErrorClassifier.js";
+import { aiVideoJobProgress, cancelledAiVideoJobs, captureFlowScreenshot, DEFAULT_FLOW_CONCURRENCY, drainAndRestartFlowBrowser, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, probeFlowAccountHealth, videoDownloadDir } from "../ai_video_automation.js";
+import { classifyFlowError, DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG, normalizeSelfHealConfig, sanitizePoolGroup, type AiVideoSelfHealConfig, type FlowExecutionStage } from "../src/lib/flowPoolErrorClassifier.js";
 
 // ========= 本地配置与设备标识 =========
 const configPath = path.join(process.cwd(), "config.json");
@@ -86,9 +86,87 @@ const cancelledFlowJobIds = new Set<string>();
 let maxFlowConcurrency = normalizeFlowConcurrency(initialConfig.FLOW_CONCURRENCY ?? DEFAULT_FLOW_CONCURRENCY);
 let pendingConnectWaiters: Array<(connected: boolean) => void> = [];
 let isProbingHealth = false;
+let isRecoveringBrowser = false;
+let completedVideosSinceRestart = 0;
+let selfHealConfig: AiVideoSelfHealConfig = { ...DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG };
+
+async function performSafeBrowserRecovery(
+    reason: string,
+    triggeredBy: "server" | "idle_hygiene" | "manual" = "server"
+) {
+    if (isRecoveringBrowser) {
+        console.log("[FlowAI-自愈] 已在执行受控浏览器重启自愈，忽略重复触发。");
+        return;
+    }
+    isRecoveringBrowser = true;
+    const safeReason = String(reason || "节点异常触发受控浏览器安全重启").slice(0, 240);
+    console.log(`\n🔄 [FlowAI-自愈] 进入安全重启自愈状态 (${triggeredBy}): ${safeReason}`);
+
+    if (socket && socket.connected) {
+        socket.emit("worker:recovery_state", { state: "recovering", reason: safeReason });
+    }
+
+    try {
+        // 排空保护：等待当前正在运行的并发任务全部结束后再重启受控 Chrome
+        const waitStart = Date.now();
+        while (activeFlowJobIds.size > 0 && Date.now() - waitStart < 10 * 60 * 1000) {
+            console.log(`[FlowAI-自愈] 等待本机剩余 ${activeFlowJobIds.size} 个并发任务完成...`);
+            await new Promise((r) => setTimeout(r, 2000));
+        }
+
+        const restartRes = await drainAndRestartFlowBrowser(FLOW_CHROME_PORT, safeReason);
+        if (!restartRes.ok) {
+            if (socket && socket.connected) {
+                socket.emit("worker:recovery_complete", {
+                    ok: false,
+                    reason: safeReason,
+                    triggeredBy,
+                    error: restartRes.error || "受控浏览器重启失败"
+                });
+            }
+            return;
+        }
+
+        completedVideosSinceRestart = 0;
+        await openFlowBrowserTabs().catch(() => {});
+        await new Promise((r) => setTimeout(r, 2500));
+        const probe = await probeFlowAccountHealth({ allowLaunch: false, allowMenuPeek: false });
+
+        if (socket && socket.connected) {
+            socket.emit("worker:recovery_complete", {
+                ok: true,
+                reason: safeReason,
+                triggeredBy,
+                probe: {
+                    browserConnected: probe.browserConnected,
+                    workspaceReady: probe.workspaceReady,
+                    needsAuth: probe.needsAuth,
+                    authReason: probe.authReason,
+                    googleEmail: probe.googleEmail,
+                    credits: probe.credits,
+                    currentUrl: probe.currentUrl
+                }
+            });
+        }
+        console.log("✅ [FlowAI-自愈] 受控浏览器安全重启并体检完成，已自动恢复在线接单。");
+    } catch (err: any) {
+        const errMsg = err?.message || String(err);
+        console.error("❌ [FlowAI-自愈] 重启过程发生异常:", errMsg);
+        if (socket && socket.connected) {
+            socket.emit("worker:recovery_complete", {
+                ok: false,
+                reason: safeReason,
+                triggeredBy,
+                error: errMsg
+            });
+        }
+    } finally {
+        isRecoveringBrowser = false;
+    }
+}
 
 async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) {
-    if (!socket || !socket.connected || !registeredWorkerId || isProbingHealth) return;
+    if (!socket || !socket.connected || !registeredWorkerId || isProbingHealth || isRecoveringBrowser) return;
     isProbingHealth = true;
     try {
         const probe = await probeFlowAccountHealth({
@@ -254,6 +332,9 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         if (typeof info?.flowConcurrency === "number") {
             maxFlowConcurrency = normalizeFlowConcurrency(info.flowConcurrency);
         }
+        if (info?.selfHealConfig && typeof info.selfHealConfig === "object") {
+            selfHealConfig = normalizeSelfHealConfig(info.selfHealConfig);
+        }
         console.log(`鉴权成功! 本机节点已上线: ${registeredWorkerName} (${registeredWorkerId}), 并发上限=${maxFlowConcurrency}`);
 
         // 仅保存节点专属本地参数（如 Chrome 路径），不拉取/覆盖任何脚本文件
@@ -291,6 +372,22 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
 
     nextSocket.on("worker:open_flow", () => {
         void openFlowBrowserTabs();
+    });
+
+    nextSocket.on("worker:self_heal_config", (payload?: any) => {
+        if (payload && typeof payload === "object") {
+            selfHealConfig = normalizeSelfHealConfig(payload);
+            console.log(
+                `[FlowAI-自愈] 已同步策略: 最大自动重试=${selfHealConfig.aiVideoMaxAutoRetries}次, 自动重启=${selfHealConfig.aiVideoAutoRestartBrowser}, 空闲重启阈值=${selfHealConfig.aiVideoIdleRestartThreshold}`
+            );
+        }
+    });
+
+    nextSocket.on("worker:recover_browser", (payload?: { reason?: string; triggeredBy?: "server" | "manual" }) => {
+        void performSafeBrowserRecovery(
+            payload?.reason || "服务端下发安全重启受控浏览器指令",
+            payload?.triggeredBy === "manual" ? "manual" : "server"
+        );
     });
 
     nextSocket.on("worker:capture_screenshot", async (payload?: { requestId?: string }) => {
@@ -425,10 +522,32 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         console.log(`[任务] 已加入取消队列: ${jobId}`);
     });
 
-    nextSocket.on("run_ai_video_task", async ({ id: jobId, data, userId, concurrency }: { id: string; data: any; userId: number; concurrency?: number }) => {
+    nextSocket.on("run_ai_video_task", async ({
+        id: jobId,
+        data,
+        userId,
+        concurrency,
+        selfHealConfig: payloadSelfHeal,
+        preferPoolFailover
+    }: {
+        id: string;
+        data: any;
+        userId: number;
+        concurrency?: number;
+        selfHealConfig?: AiVideoSelfHealConfig;
+        preferPoolFailover?: boolean;
+    }) => {
         const effectiveConcurrency = normalizeFlowConcurrency(concurrency ?? data?.flowConcurrency ?? maxFlowConcurrency);
         maxFlowConcurrency = effectiveConcurrency;
+        if (payloadSelfHeal && typeof payloadSelfHeal === "object") {
+            selfHealConfig = normalizeSelfHealConfig(payloadSelfHeal);
+        }
         if (activeFlowJobIds.has(jobId)) return;
+        if (isRecoveringBrowser) {
+            console.warn(`[FlowAI] 本节点正在自愈重启浏览器，退回任务 ${jobId} 交由其他节点处理`);
+            if (nextSocket.connected) nextSocket.emit("ai_video_rejected", { jobId, reason: "recovering" });
+            return;
+        }
         if (activeFlowJobIds.size >= effectiveConcurrency) {
             console.warn(`[FlowAI] 当前并发已满 (${activeFlowJobIds.size}/${effectiveConcurrency})，退回任务 ${jobId} 重新排队`);
             if (nextSocket.connected) nextSocket.emit("ai_video_rejected", { jobId, reason: "concurrency_limit" });
@@ -440,66 +559,104 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         const headers = { Authorization: `Bearer ${currentWorkerToken}` };
         const reports: { downloadedFiles: string[]; status: string }[] = [];
         let message = "";
+        let lastErrorStage: FlowExecutionStage | undefined;
+        let newlyUploadedCount = 0;
         let downloadDirectory: string | undefined;
 
         try {
             downloadDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "callgm-flow-"));
-            const tasks = (Array.isArray(data) ? data : data.tasks).map((task: object) => ({ ...task, downloadedFiles: [] }));
+            const preserveCompletedSubtasks = data?.preserveCompletedSubtasks === true;
+            const rawTaskList = Array.isArray(data) ? data : (data.tasks || []);
+            const preExistingFilesByTask: string[][] = rawTaskList.map((task: any) =>
+                preserveCompletedSubtasks && Array.isArray(task?.downloadedFiles)
+                    ? task.downloadedFiles.filter((f: any) => typeof f === "string" && f.trim().length > 0)
+                    : []
+            );
+            const tasks = rawTaskList.map((task: any, idx: number) => ({
+                ...task,
+                downloadedFiles: [...preExistingFilesByTask[idx]]
+            }));
             const uploadedFiles = new Map<string, string>();
             const totalLoops = Math.max(1, tasks.reduce((sum: number, t: any) => sum + Math.max(1, parseInt(String(t?.count)) || 1), 0));
             const initialProgress = {
-                completed: 0,
+                completed: preExistingFilesByTask.reduce((s, arr) => s + arr.length, 0),
                 total: totalLoops,
                 status: "running",
                 message: `🚀 本机已接收任务 (并发槽位 ${activeFlowJobIds.size}/${effectiveConcurrency})，正在进入队列...`
             };
             aiVideoJobProgress.set(jobId, initialProgress);
             if (nextSocket.connected) nextSocket.emit("ai_video_progress", { ...initialProgress, jobId });
-            const result = await executeAiVideoBatch({ tasks, flowConcurrency: effectiveConcurrency }, jobId, userId, {
-                serverUrl: currentServerUrl,
-                downloadDirectory,
-                onVideo: async (file) => {
-                    if (cancelledFlowJobIds.has(jobId)) return;
-                    const progress = aiVideoJobProgress.get(jobId);
-                    if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: "正在将电脑上的视频回传服务器…" });
-                    const filename = path.basename(file);
-                    const localPath = path.join(videoDownloadDir, String(userId), filename);
-                    try {
-                        const { size } = await fs.promises.stat(localPath);
-                        const response = await postFlowResult(
-                            `/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}`,
-                            () => ({
-                                method: "POST",
-                                headers: { ...headers, "Content-Type": "application/octet-stream", "Content-Length": String(size) },
-                                body: fs.createReadStream(localPath) as unknown as BodyInit,
-                                duplex: "half",
-                                signal: AbortSignal.timeout(240_000)
-                            }),
-                            jobId
-                        );
-                        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                        const { file: remotePath } = (await response.json()) as { file: string };
-                        uploadedFiles.set(file, remotePath);
-                    } catch (error) {
-                        message = "有视频未能回传，生成的视频已保存在电脑客户端。";
-                        console.error(`[FlowAI] 上传 ${filename} 失败:`, error);
+            const effectiveSelfHeal = normalizeSelfHealConfig(payloadSelfHeal || data?.selfHealConfig || selfHealConfig);
+            const result = await executeAiVideoBatch(
+                {
+                    tasks,
+                    flowConcurrency: effectiveConcurrency,
+                    preserveCompletedSubtasks,
+                    selfHealConfig: effectiveSelfHeal,
+                    preferPoolFailover: Boolean(preferPoolFailover ?? data?.preferPoolFailover)
+                },
+                jobId,
+                userId,
+                {
+                    serverUrl: currentServerUrl,
+                    downloadDirectory,
+                    onVideo: async (file) => {
+                        if (cancelledFlowJobIds.has(jobId)) return;
+                        const progress = aiVideoJobProgress.get(jobId);
+                        if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: "正在将电脑上的视频回传服务器…" });
+                        const filename = path.basename(file);
+                        const localPath = path.join(videoDownloadDir, String(userId), filename);
+                        try {
+                            const { size } = await fs.promises.stat(localPath);
+                            const response = await postFlowResult(
+                                `/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}`,
+                                () => ({
+                                    method: "POST",
+                                    headers: { ...headers, "Content-Type": "application/octet-stream", "Content-Length": String(size) },
+                                    body: fs.createReadStream(localPath) as unknown as BodyInit,
+                                    duplex: "half",
+                                    signal: AbortSignal.timeout(240_000)
+                                }),
+                                jobId
+                            );
+                            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                            const { file: remotePath } = (await response.json()) as { file: string };
+                            uploadedFiles.set(file, remotePath);
+                            newlyUploadedCount++;
+                        } catch (error) {
+                            message = "有视频未能回传，生成的视频已保存在电脑客户端。";
+                            console.error(`[FlowAI] 上传 ${filename} 失败:`, error);
+                        }
                     }
                 }
-            });
+            );
             const progress = aiVideoJobProgress.get(jobId);
             if (progress?.status === "failed" && progress.message) {
                 message = [progress.message, message].filter(Boolean).join("。");
             }
-            for (const task of result.tasks) {
-                const downloadedFiles = (task.downloadedFiles || []).flatMap((file: string) => uploadedFiles.get(file) || []);
-                const expected = Math.max(1, parseInt(task.count) || 1);
-                reports.push({ downloadedFiles, status: downloadedFiles.length === expected ? "completed" : "failed" });
+            if (!Array.isArray(result) && result?.lastErrorStage) {
+                lastErrorStage = result.lastErrorStage;
             }
+            const resultTasks = Array.isArray(result) ? result : (result?.tasks || []);
+            resultTasks.forEach((task: any, idx: number) => {
+                const preExistingSet = new Set<string>(preExistingFilesByTask[idx] || []);
+                const rawDownloaded: string[] = Array.isArray(task.downloadedFiles) ? task.downloadedFiles : [];
+                const downloadedFiles: string[] = Array.from(new Set<string>(
+                    rawDownloaded.flatMap((file: string) => {
+                        if (uploadedFiles.has(file)) return [uploadedFiles.get(file)!];
+                        if (preExistingSet.has(file)) return [file];
+                        return [];
+                    })
+                ));
+                const expected = Math.max(1, parseInt(task.count) || 1);
+                reports.push({ downloadedFiles, status: downloadedFiles.length >= expected ? "completed" : "failed" });
+            });
             if (!message && reports.some(report => report.status === "failed")) {
                 message = "部分视频未能生成，请检查电脑上的 Flow 浏览器。";
             }
         } catch (error) {
             message = error instanceof Error ? error.message : String(error);
+            lastErrorStage = lastErrorStage || "pre_submit";
             console.error(`[FlowAI] 任务 ${jobId} 失败:`, error);
         } finally {
             const errorClassification = message ? classifyFlowError(message) : null;
@@ -512,7 +669,8 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                         body: JSON.stringify({
                             tasks: reports,
                             message,
-                            errorCategory: errorClassification?.category
+                            errorCategory: errorClassification?.category,
+                            lastErrorStage
                         }),
                         signal: AbortSignal.timeout(20_000)
                     }),
@@ -522,6 +680,7 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             } catch (error) {
                 console.error(`[FlowAI] 任务 ${jobId} 回执失败:`, error);
             } finally {
+                completedVideosSinceRestart += newlyUploadedCount;
                 aiVideoJobProgress.delete(jobId);
                 cancelledAiVideoJobs.delete(jobId);
                 cancelledFlowJobIds.delete(jobId);
@@ -530,6 +689,22 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                 setTimeout(() => { void reportHealthToServer(false); }, 2500);
                 if (downloadDirectory) {
                     await fs.promises.rm(downloadDirectory, { recursive: true, force: true }).catch(console.error);
+                }
+
+                // 空闲定期重启受控浏览器释放内存（仅当本机无任何并发任务且达到阈值）
+                if (
+                    !isRecoveringBrowser &&
+                    activeFlowJobIds.size === 0 &&
+                    selfHealConfig.aiVideoAutoRestartBrowser &&
+                    selfHealConfig.aiVideoIdleRestartThreshold > 0 &&
+                    completedVideosSinceRestart >= selfHealConfig.aiVideoIdleRestartThreshold
+                ) {
+                    const doneCount = completedVideosSinceRestart;
+                    setTimeout(() => {
+                        if (!isRecoveringBrowser && activeFlowJobIds.size === 0 && completedVideosSinceRestart >= selfHealConfig.aiVideoIdleRestartThreshold) {
+                            void performSafeBrowserRecovery(`已累计完成 ${doneCount} 条视频，空闲定期重启释放浏览器内存`, "idle_hygiene");
+                        }
+                    }, 3000);
                 }
             }
         }

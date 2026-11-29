@@ -9,8 +9,14 @@ import { randomUUID } from 'crypto';
 import CDP from 'chrome-remote-interface';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import db from './src/db/db.js';
-import { ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig } from './automation.js';
+import { ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig, restartControlledFlowBrowser } from './automation.js';
 import { getFlowDownloadResolution, matchesFlowDownloadOption, type FlowDownloadResolution } from './src/lib/flowVideoDownload.js';
+import {
+  classifyFlowError,
+  isCdpOrBrowserCrashError,
+  normalizeSelfHealConfig,
+  type FlowExecutionStage
+} from './src/lib/flowPoolErrorClassifier.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -928,10 +934,16 @@ async function readFlowProjects(Runtime: any, projectPath?: string, focusRename 
 }
 
 async function waitForFlowProject(Runtime: any, checkCancel: () => void, condition: (state: any) => boolean,
-  error: string, projectPath?: string, attempts = 30) {
+  error: string, projectPath?: string, attempts = 90) {
   for (let i = 0; i < attempts; i++) {
     checkCancel();
-    const state = await readFlowProjects(Runtime, projectPath);
+    let state: any = null;
+    try {
+      state = await readFlowProjects(Runtime, projectPath);
+    } catch {
+      // 页面跳转或资源加载过程中可能短暂销毁执行上下文，等待下一轮继续检测
+      state = null;
+    }
     if (state?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
     if (state?.url && isFlowPage(state.url) && condition(state)) return state;
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -940,7 +952,12 @@ async function waitForFlowProject(Runtime: any, checkCancel: () => void, conditi
 }
 
 export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: any, checkCancel: () => void) {
-  const initial = await readFlowProjects(Runtime);
+  let initial: any = null;
+  try {
+    initial = await readFlowProjects(Runtime);
+  } catch {
+    initial = null;
+  }
   if (initial?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
   if (initial?.url && isFlowPage(initial.url) && initial.workspaceReady && initial.archiveWorkspace) return;
   if (!initial?.url || !isFlowPage(initial.url) || initial.projectPath) {
@@ -952,7 +969,7 @@ export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: a
     if (state.archiveEntry) return true;
     readyScans = state.newProject && !state.busy ? readyScans + 1 : 0;
     return readyScans >= 3;
-  }, '未能加载 Flow 项目列表或找到新建项目按钮');
+  }, '未能加载 Flow 项目列表或找到新建项目按钮', undefined, 90);
   if (home.archiveEntry) {
     if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
     else await click(Input, home.archiveEntry);
@@ -960,15 +977,15 @@ export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: a
     // Click once and remember the new project URL before returning to the list to rename it.
     await click(Input, home.newProject);
     const created = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath,
-      'Flow 未打开新建的项目');
+      'Flow 未打开新建的项目', undefined, 90);
     await Page.navigate({ url: home.url });
     let card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref &&
       (state.targetIsArchive || !!state.renameButton || !!state.renameInput),
-      '在 Flow 项目列表中找不到新建项目的重命名入口', created.projectPath);
+      '在 Flow 项目列表中找不到新建项目的重命名入口', created.projectPath, 90);
     if (!card.targetIsArchive) {
       if (!card.renameInput) await click(Input, card.renameButton);
       await waitForFlowProject(Runtime, checkCancel, state => !!state.renameInput,
-        'Flow 未打开项目名称输入框', created.projectPath, 8);
+        'Flow 未打开项目名称输入框', created.projectPath, 20);
       const field = await readFlowProjects(Runtime, created.projectPath, true);
       if (!field?.renameInput) throw new Error('Flow 项目名称输入框已关闭');
       await Input.insertText({ text: 'Archive' });
@@ -982,14 +999,14 @@ export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: a
         await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
       }
       card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref && state.targetIsArchive && !state.renameInput,
-        'Flow 未确认 Archive 项目名称', created.projectPath);
+        'Flow 未确认 Archive 项目名称', created.projectPath, 60);
     }
     if (!isFlowPage(card.targetHref)) throw new Error('新建的 Archive 项目地址无效');
     await Page.navigate({ url: card.targetHref });
   }
 
   await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-    '未能加载 Archive 项目编辑器');
+    '未能加载 Archive 项目编辑器', undefined, 120);
 }
 
 /**
@@ -2021,6 +2038,9 @@ class FlowSessionCoordinator {
   private captureRequestToSlot = new Map<string, string>();
   private capturedTokens = new Map<string, Set<string>>();
   private activeDownloadSession: ActiveDownloadCaptureSession | null = null;
+  private isDrainingForRestart = false;
+  private drainWaiters: Array<() => void> = [];
+  private restartPromise: Promise<{ ok: boolean; error?: string }> | null = null;
 
   constructor(port: number) {
     this.port = port;
@@ -2028,6 +2048,31 @@ class FlowSessionCoordinator {
 
   get activeSlotsCount() {
     return this.activeSlotIds.size;
+  }
+
+  get drainingForRestart() {
+    return this.isDrainingForRestart;
+  }
+
+  async waitUntilNotDraining(checkCancel?: () => void): Promise<void> {
+    while (this.isDrainingForRestart) {
+      if (checkCancel) checkCancel();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        this.drainWaiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  private notifyDrainWaiters() {
+    const waiters = this.drainWaiters;
+    this.drainWaiters = [];
+    for (const wake of waiters) {
+      try { wake(); } catch {}
+    }
   }
 
   registerActiveSlot(slotId: string) {
@@ -2129,8 +2174,7 @@ class FlowSessionCoordinator {
     console.log(`[FlowAI-直链捕获] 📡 捕获下载直链 (${source}): ${url.slice(0, 110)}${url.length > 110 ? '...' : ''}`);
   }
 
-  async acquireSession(worker?: WorkerFlowOptions): Promise<any> {
-    return this.sessionLock.runExclusive(async () => {
+  private async ensureClientLocked(worker?: WorkerFlowOptions): Promise<any> {
       if (this.client) {
         try {
           await this.client.Runtime.evaluate({ expression: '1', returnByValue: true });
@@ -2144,7 +2188,7 @@ class FlowSessionCoordinator {
       }
 
       if (!this.client) {
-        const launched = await ensureBrowserLaunched({ flow: Boolean(worker) });
+        const launched = await ensureBrowserLaunched({ flow: Boolean(worker) || this.port === FLOW_CHROME_PORT });
         if (!launched) {
           throw new Error('无法启动受控 Chrome 浏览器');
         }
@@ -2295,9 +2339,94 @@ class FlowSessionCoordinator {
         this.registry = null;
       }
 
-      this.refCount++;
       return this.client;
+  }
+
+  async acquireSession(worker?: WorkerFlowOptions): Promise<any> {
+    return this.sessionLock.runExclusive(async () => {
+      const client = await this.ensureClientLocked(worker);
+      this.refCount++;
+      return client;
     });
+  }
+
+  async ensureLiveClient(worker?: WorkerFlowOptions): Promise<any> {
+    return this.sessionLock.runExclusive(async () => {
+      return this.ensureClientLocked(worker);
+    });
+  }
+
+  async forceDisposeClient(): Promise<void> {
+    await this.sessionLock.runExclusive(async () => {
+      this.currentCaptureSlotId = null;
+      this.captureRequestToSlot.clear();
+      this.capturedTokens.clear();
+      this.activeDownloadSession = null;
+      this.focusEmulationRefCount = 0;
+      if (this.registry) {
+        await this.registry.dispose().catch(() => {});
+        this.registry = null;
+      }
+      if (this.client) {
+        try { await this.client.close(); } catch {}
+        this.client = null;
+      }
+    });
+  }
+
+  /**
+   * 排空保护 + 安全重启受控 Chrome：
+   * 1. 置位 isDrainingForRestart，暂停新任务进入提交区；
+   * 2. 等待同机其余并发槽位全部完成（绝不打断正在渲染的兄弟任务）；
+   * 3. 释放 CDP 会话并仅重启当前端口对应的受控 Chrome；
+   * 4. 解除排空锁并唤醒等待队列。
+   */
+  async drainAndRestartBrowser(options: {
+    excludeSlotId?: string;
+    reason?: string;
+    onStatus?: (msg: string) => void;
+    maxWaitMs?: number;
+  } = {}): Promise<{ ok: boolean; error?: string }> {
+    if (this.restartPromise) {
+      return this.restartPromise;
+    }
+
+    this.restartPromise = (async () => {
+      this.isDrainingForRestart = true;
+      const maxWaitMs = Math.max(15_000, options.maxWaitMs ?? 8 * 60 * 1000);
+      const startTs = Date.now();
+
+      try {
+        while (true) {
+          let otherActiveCount = 0;
+          for (const id of this.activeSlotIds) {
+            if (id !== options.excludeSlotId) otherActiveCount++;
+          }
+          if (otherActiveCount === 0) break;
+          if (Date.now() - startTs > maxWaitMs) {
+            console.warn(`[FlowAI-自愈] 等待同机其他 ${otherActiveCount} 个并发槽位排空超时，继续执行安全重启`);
+            break;
+          }
+          options.onStatus?.(`⏳ 等待同机其他 ${otherActiveCount} 个并发任务结束后安全重启浏览器...`);
+          await new Promise(r => setTimeout(r, 1200));
+        }
+
+        options.onStatus?.('🔄 正在安全重启受控 Chrome 浏览器...');
+        await this.forceDisposeClient();
+
+        const res = await restartControlledFlowBrowser({
+          flow: this.port === FLOW_CHROME_PORT,
+          reason: options.reason
+        });
+        return res;
+      } finally {
+        this.isDrainingForRestart = false;
+        this.restartPromise = null;
+        this.notifyDrainWaiters();
+      }
+    })();
+
+    return this.restartPromise;
   }
 
   async ensureRegistry(): Promise<FlowMultiCardRegistryHandle> {
@@ -2341,6 +2470,15 @@ function getFlowCoordinator(port: number): FlowSessionCoordinator {
     flowCoordinators.set(port, coordinator);
   }
   return coordinator;
+}
+
+export async function drainAndRestartFlowBrowser(
+  port = FLOW_CHROME_PORT,
+  reason?: string,
+  onStatus?: (msg: string) => void
+): Promise<{ ok: boolean; error?: string }> {
+  const coordinator = getFlowCoordinator(port);
+  return coordinator.drainAndRestartBrowser({ reason, onStatus });
 }
 
 /**
@@ -2578,24 +2716,38 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     });
   }
 
+  const preserveCompletedSubtasks = input?.preserveCompletedSubtasks === true;
+
   tasks.forEach((t: any) => {
-    t.downloadedFiles = [];
+    const existing = Array.isArray(t.downloadedFiles)
+      ? t.downloadedFiles.filter((f: any) => typeof f === 'string' && f.trim().length > 0)
+      : [];
+    if (preserveCompletedSubtasks && existing.length > 0) {
+      t.downloadedFiles = [...existing];
+    } else {
+      t.downloadedFiles = [];
+    }
     delete t.status;
+    delete t.lastErrorStage;
   });
 
   const workItems: Array<{ tIdx: number; loopIdx: number; loopCount: number; task: any }> = [];
+  let totalLoops = 0;
+  let completedLoops = 0;
   for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
     const task = tasks[tIdx];
     const loopCount = Math.max(1, parseInt(task.count) || 1);
-    for (let loopIdx = 0; loopIdx < loopCount; loopIdx++) {
+    totalLoops += loopCount;
+    const alreadyDoneCount = preserveCompletedSubtasks ? Math.min(loopCount, task.downloadedFiles.length) : 0;
+    completedLoops += alreadyDoneCount;
+    for (let loopIdx = alreadyDoneCount; loopIdx < loopCount; loopIdx++) {
       workItems.push({ tIdx, loopIdx, loopCount, task });
     }
   }
 
-  const totalLoops = workItems.length;
-  let completedLoops = 0;
   let failedLoops = 0;
   let firstErrorMessage = '';
+  let firstErrorStage: FlowExecutionStage = 'pre_submit';
   const taskFailedFlags = new Array<boolean>(tasks.length).fill(false);
   const slotProgressMap = new Map<string, { fraction: number; label: string }>();
 
@@ -2626,11 +2778,24 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     });
   };
 
+  if (workItems.length === 0) {
+    tasks.forEach((t: any) => { t.status = 'completed'; });
+    aiVideoJobProgress.set(jobId, {
+      completed: totalLoops,
+      total: totalLoops,
+      status: 'completed',
+      message: `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`
+    });
+    return Array.isArray(input) ? tasks : { ...input, tasks };
+  }
+
   aiVideoJobProgress.set(jobId, {
-    completed: 0,
+    completed: completedLoops,
     total: totalLoops,
     status: 'running',
-    message: `🚀 正在初始化 Google Flow 视频引擎 (并发数: ${requestedConcurrency})...`
+    message: preserveCompletedSubtasks && completedLoops > 0
+      ? `🔄 正在补跑剩余 ${workItems.length} 个未完成子任务（已保留 ${completedLoops}/${totalLoops} 条成品）...`
+      : `🚀 正在初始化 Google Flow 视频引擎 (并发数: ${requestedConcurrency})...`
   });
 
   const checkCancel = () => {
@@ -2642,14 +2807,45 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
   const port = worker ? FLOW_CHROME_PORT : 9222;
   const coordinator = getFlowCoordinator(port);
   let sessionAcquired = false;
-  let client: any = null;
+
+  const config = await getAutomationConfig();
+  const selfHeal = normalizeSelfHealConfig(input?.selfHealConfig || input?.systemConfig || config);
+  // 多节点号池中存在其他健康备选节点时，本机只做轻量 1 次软自愈，失败即立刻交由服务端秒切健康节点（同时后台自愈本节点浏览器）
+  const preferPoolFailover = input?.preferPoolFailover === true;
+  const maxLocalRetries = preferPoolFailover
+    ? Math.min(1, selfHeal.aiVideoMaxAutoRetries)
+    : selfHeal.aiVideoMaxAutoRetries;
 
   try {
-    client = await coordinator.acquireSession(worker);
-    sessionAcquired = true;
+    // 若首次拉起或连接受控 Chrome 失败，且允许自动重启受控浏览器，先执行一次安全重启自愈再连接
+    try {
+      await coordinator.acquireSession(worker);
+      sessionAcquired = true;
+    } catch (initErr: any) {
+      const initMsg = initErr?.message || String(initErr);
+      if (
+        initMsg !== 'CANCELLED' &&
+        !preferPoolFailover &&
+        selfHeal.aiVideoAutoRestartBrowser &&
+        selfHeal.aiVideoMaxAutoRetries > 0 &&
+        classifyFlowError(initMsg).category === 'TRANSIENT'
+      ) {
+        publishJobProgress('🔄 浏览器连接异常，正在安全重启受控 Chrome 后重连...');
+        const restartRes = await coordinator.drainAndRestartBrowser({
+          reason: `初始化连接失败: ${initMsg}`,
+          onStatus: (s) => publishJobProgress(s)
+        });
+        if (!restartRes.ok) {
+          throw new Error(restartRes.error || initMsg);
+        }
+        await new Promise(r => setTimeout(r, 2500));
+        await coordinator.acquireSession(worker);
+        sessionAcquired = true;
+      } else {
+        throw initErr;
+      }
+    }
 
-    const { Page, Runtime, Input, Emulation } = client;
-    const config = await getAutomationConfig();
     const sysDir = worker?.downloadDirectory ||
       config.systemDownloadsDir ||
       (tasks[0]?.systemConfig && tasks[0].systemConfig.systemDownloadsDir) ||
@@ -2658,7 +2854,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
     const runWorkItem = async (item: { tIdx: number; loopIdx: number; loopCount: number; task: any }) => {
       const { tIdx, loopIdx, loopCount, task } = item;
-      const slotId = `${jobId}_t${tIdx + 1}_l${loopIdx + 1}_${randomUUID().slice(0, 6)}`;
       const stepPrefix = `[AI-VIDEO-${jobId}][Task-${tIdx + 1}][Loop-${loopIdx + 1}/${loopCount}]`;
 
       const aspectRatio: '16:9' | '9:16' = task.aspectRatio === '9:16' ? '9:16' : '16:9';
@@ -2667,174 +2862,220 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       task.downloadResolution = downloadResolution;
       const duration = Math.max(3, Math.min(15, parseInt(task.duration) || 5));
 
-      let releaseSlotSemaphore: (() => void) | null = null;
-      let registry: FlowMultiCardRegistryHandle | null = null;
-      let claimedInRegistry = false;
+      let localAttempt = 0;
+      let hasRetriedCloudGenFailure = false;
+      let lastStage: FlowExecutionStage = 'pre_submit';
 
-      try {
-        releaseSlotSemaphore = await coordinator.slotSemaphore.acquire(() => requestedConcurrency, checkCancel);
-        coordinator.registerActiveSlot(slotId);
-        slotProgressMap.set(slotId, { fraction: 0.03, label: `排队进入提交区...` });
-        publishJobProgress();
+      while (true) {
+        const slotId = `${jobId}_t${tIdx + 1}_l${loopIdx + 1}_a${localAttempt}_${randomUUID().slice(0, 6)}`;
+        let releaseSlotSemaphore: (() => void) | null = null;
+        let registry: FlowMultiCardRegistryHandle | null = null;
+        let claimedInRegistry = false;
+        let stage: FlowExecutionStage = 'pre_submit';
 
-        // ===== 阶段 1：串行提交（加 uiInteractionLock，确认新占位卡片出现并绑定后立即释放锁） =====
-        let immediateFailure: string | null = null;
-        await coordinator.uiInteractionLock.runExclusive(async () => {
+        try {
           checkCancel();
-          console.log(`\n${stepPrefix} 🎬 开始提交 AI 视频 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}): "${task.prompt}" (${aspectRatio}, ${resolution}, ${duration}s)`);
+          await coordinator.waitUntilNotDraining(checkCancel);
+          releaseSlotSemaphore = await coordinator.slotSemaphore.acquire(() => requestedConcurrency, checkCancel);
+          // 拿到槽位后再次确认未进入排空态
+          if (coordinator.drainingForRestart) {
+            releaseSlotSemaphore();
+            releaseSlotSemaphore = null;
+            await coordinator.waitUntilNotDraining(checkCancel);
+            releaseSlotSemaphore = await coordinator.slotSemaphore.acquire(() => requestedConcurrency, checkCancel);
+          }
 
-          try {
-            await Page.bringToFront();
-          } catch {}
-
-          slotProgressMap.set(slotId, { fraction: 0.06, label: `🌐 正在进入 Flow Archive 项目...` });
+          coordinator.registerActiveSlot(slotId);
+          slotProgressMap.set(slotId, {
+            fraction: 0.03,
+            label: localAttempt > 0 ? `🔄 第 ${localAttempt}/${maxLocalRetries} 次自愈重试，排队进入提交区...` : `排队进入提交区...`
+          });
           publishJobProgress();
 
-          if (worker) await checkFlowVerification(Runtime);
+          const liveClient = await coordinator.ensureLiveClient(worker);
+          const { Page, Runtime, Input, Emulation } = liveClient;
 
-          // 已有其他槽位在渲染时，避免离开当前 Archive 工作区
-          if (coordinator.activeSlotsCount > 1) {
-            const wsState = await readFlowProjects(Runtime);
-            if (wsState?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
-            if (!wsState?.workspaceReady) {
+          // ===== 阶段 1：串行提交（加 uiInteractionLock，确认新占位卡片出现并绑定后立即释放锁） =====
+          let immediateFailure: string | null = null;
+          await coordinator.uiInteractionLock.runExclusive(async () => {
+            checkCancel();
+            console.log(`\n${stepPrefix} 🎬 开始提交 AI 视频 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${aspectRatio}, ${resolution}, ${duration}s)`);
+
+            try {
+              await Page.bringToFront();
+            } catch {}
+
+            slotProgressMap.set(slotId, { fraction: 0.06, label: `🌐 正在进入 Flow Archive 项目...` });
+            publishJobProgress();
+
+            if (worker) await checkFlowVerification(Runtime);
+
+            // 已有其他槽位在渲染时，避免离开当前 Archive 工作区
+            if (coordinator.activeSlotsCount > 1) {
+              const wsState = await readFlowProjects(Runtime);
+              if (wsState?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
+              if (!wsState?.workspaceReady) {
+                await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
+              }
+            } else {
               await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
             }
-          } else {
-            await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
-          }
 
-          registry = await coordinator.ensureRegistry();
+            registry = await coordinator.ensureRegistry();
 
-          slotProgressMap.set(slotId, { fraction: 0.14, label: `⚙️ 配置参数 (${aspectRatio} · ${resolution} · ${duration}秒)...` });
-          publishJobProgress();
-          await configureFlowVideoSettings(Runtime, Input, { aspectRatio, resolution, duration }, checkCancel);
-
-          await clearPromptBox(Runtime, Input);
-
-          if (task.images && task.images.length > 0) {
-            slotProgressMap.set(slotId, { fraction: 0.22, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
+            slotProgressMap.set(slotId, { fraction: 0.14, label: `⚙️ 配置参数 (${aspectRatio} · ${resolution} · ${duration}秒)...` });
             publishJobProgress();
-            await coordinator.acquireFocusEmulation();
-            try {
-              await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker, false);
-            } finally {
-              await coordinator.releaseFocusEmulation();
-            }
-          }
+            await configureFlowVideoSettings(Runtime, Input, { aspectRatio, resolution, duration }, checkCancel);
 
-          slotProgressMap.set(slotId, { fraction: 0.30, label: `📋 粘贴提示词并提交...` });
-          publishJobProgress();
+            await clearPromptBox(Runtime, Input);
 
-          const editorRectRes = await Runtime.evaluate({
-            expression: `(() => {
-              const el = document.querySelector('.ProseMirror[role="textbox"]');
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
-            })()`,
-            returnByValue: true
-          });
-
-          if (!editorRectRes.result?.value) {
-            throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
-          }
-
-          await click(Input, editorRectRes.result.value);
-          if (task.prompt) await Input.insertText({ text: task.prompt });
-          await new Promise(r => setTimeout(r, randomInt(600, 1000)));
-
-          const genBtnRes = await Runtime.evaluate({
-            expression: `(() => {
-              const btn = document.querySelector('button.generate-icon-button');
-              if (!btn) return null;
-              const isDisabled = btn.disabled || btn.classList.contains('mat-mdc-button-disabled');
-              const r = btn.getBoundingClientRect();
-              return {
-                disabled: isDisabled,
-                rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
-              };
-            })()`,
-            returnByValue: true
-          });
-
-          if (!genBtnRes.result?.value || genBtnRes.result.value.disabled) {
-            throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
-          }
-
-          // 提交前锁定快照 + 开启 API ID 捕获
-          await registry.beginSubmission(slotId);
-          coordinator.startApiCapture(slotId);
-          try {
-            await click(Input, genBtnRes.result.value.rect);
-            console.log(`${stepPrefix} 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
-
-            // 必须等待 Flow 明确生成 1 张新的占位卡片并绑定成功，才释放提交锁给下一条并发任务
-            let lastToastError: string | null = null;
-            for (let waitSpawn = 0; waitSpawn < 36; waitSpawn++) {
-              checkCancel();
-              await new Promise(r => setTimeout(r, 500));
-              const tokens = coordinator.getCapturedTokens(slotId);
-              const claim = await registry.claimNewCard(slotId, tokens);
-              if (claim.toastError) lastToastError = claim.toastError;
-              if (claim.claimed) {
-                claimedInRegistry = true;
-                immediateFailure = claim.immediateFailure || null;
-                console.log(`${stepPrefix} 📌 已锁定专属视频卡片 (${slotId})，释放提交锁供并发任务继续提交`);
-                break;
+            if (task.images && task.images.length > 0) {
+              slotProgressMap.set(slotId, { fraction: 0.22, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
+              publishJobProgress();
+              await coordinator.acquireFocusEmulation();
+              try {
+                await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker, false);
+              } finally {
+                await coordinator.releaseFocusEmulation();
               }
             }
-            if (!claimedInRegistry) {
-              await registry.cancelSubmission(slotId);
-              throw new Error(
-                lastToastError
-                  ? `Flow 拒绝或未能创建生成卡片：${lastToastError}`
-                  : '点击生成后未检测到新的 Flow 任务卡片（可能触发并发上限或限流）'
-              );
+
+            slotProgressMap.set(slotId, { fraction: 0.30, label: `📋 粘贴提示词并提交...` });
+            publishJobProgress();
+
+            const editorRectRes = await Runtime.evaluate({
+              expression: `(() => {
+                const el = document.querySelector('.ProseMirror[role="textbox"]');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
+              })()`,
+              returnByValue: true
+            });
+
+            if (!editorRectRes.result?.value) {
+              throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
             }
-          } finally {
-            coordinator.stopApiCapture(slotId);
+
+            await click(Input, editorRectRes.result.value);
+            if (task.prompt) await Input.insertText({ text: task.prompt });
+            await new Promise(r => setTimeout(r, randomInt(600, 1000)));
+
+            const genBtnRes = await Runtime.evaluate({
+              expression: `(() => {
+                const btn = document.querySelector('button.generate-icon-button');
+                if (!btn) return null;
+                const isDisabled = btn.disabled || btn.classList.contains('mat-mdc-button-disabled');
+                const r = btn.getBoundingClientRect();
+                return {
+                  disabled: isDisabled,
+                  rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
+                };
+              })()`,
+              returnByValue: true
+            });
+
+            if (!genBtnRes.result?.value || genBtnRes.result.value.disabled) {
+              throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
+            }
+
+            // 提交前锁定快照 + 开启 API ID 捕获
+            await registry.beginSubmission(slotId);
+            coordinator.startApiCapture(slotId);
+            try {
+              await click(Input, genBtnRes.result.value.rect);
+              console.log(`${stepPrefix} 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
+
+              // 必须等待 Flow 明确生成 1 张新的占位卡片并绑定成功，才释放提交锁给下一条并发任务
+              let lastToastError: string | null = null;
+              for (let waitSpawn = 0; waitSpawn < 36; waitSpawn++) {
+                checkCancel();
+                await new Promise(r => setTimeout(r, 500));
+                const tokens = coordinator.getCapturedTokens(slotId);
+                const claim = await registry.claimNewCard(slotId, tokens);
+                if (claim.toastError) lastToastError = claim.toastError;
+                if (claim.claimed) {
+                  claimedInRegistry = true;
+                  immediateFailure = claim.immediateFailure || null;
+                  console.log(`${stepPrefix} 📌 已锁定专属视频卡片 (${slotId})，释放提交锁供并发任务继续提交`);
+                  break;
+                }
+              }
+              if (!claimedInRegistry) {
+                await registry.cancelSubmission(slotId);
+                throw new Error(
+                  lastToastError
+                    ? `Flow 拒绝或未能创建生成卡片：${lastToastError}`
+                    : '点击生成后未检测到新的 Flow 任务卡片（可能触发并发上限或限流）'
+                );
+              }
+            } finally {
+              coordinator.stopApiCapture(slotId);
+            }
+
+            // 适度间隔，降低连续点击触发风控的概率
+            await new Promise(r => setTimeout(r, randomInt(1000, 1800)));
+          }, checkCancel);
+
+          // 一旦确认卡片已生成并绑定，即进入 generating 阶段（已消耗积分，防重复扣费保护生效）
+          stage = 'generating';
+          lastStage = 'generating';
+
+          if (immediateFailure) {
+            throw new Error(`Flow 生成失败：${immediateFailure}`);
           }
 
-          // 适度间隔，降低连续点击触发风控的概率
-          await new Promise(r => setTimeout(r, randomInt(1000, 1800)));
-        }, checkCancel);
-
-        if (immediateFailure) {
-          throw new Error(`Flow 生成失败：${immediateFailure}`);
-        }
-
-        // ===== 阶段 2：无锁并发轮询各自绑定的专属视频卡片 =====
-        slotProgressMap.set(slotId, { fraction: 0.38, label: `🎬 云端渲染中...` });
-        publishJobProgress();
-
-        const maxPollAttempts = 120; // 120 * 4s = 最多等待 8 分钟
-        let cardReady = false;
-
-        for (let attempt = 1; attempt <= maxPollAttempts; attempt++) {
-          checkCancel();
-          await new Promise(r => setTimeout(r, 4000));
-          checkCancel();
-
-          const miniProgress = Math.min(0.85, 0.38 + (attempt / maxPollAttempts) * 0.47);
-          slotProgressMap.set(slotId, { fraction: miniProgress, label: `🎬 渲染中 [${attempt * 4}s]` });
+          // ===== 阶段 2：无锁并发轮询各自绑定的专属视频卡片 =====
+          slotProgressMap.set(slotId, { fraction: 0.38, label: `🎬 云端渲染中...` });
           publishJobProgress();
 
-          const detected = await registry!.inspectSlot(slotId);
-          if (detected.status === 'failed') {
-            throw new Error(`Flow 生成失败：${detected.failure}`);
-          }
-          if (detected.status === 'ready') {
-            cardReady = true;
-            console.log(`${stepPrefix} ✅ 专属卡片渲染就绪 (${slotId})，准备进入串行下载通道...`);
-            break;
-          }
-        }
+          const maxPollAttempts = 120; // 120 * 4s = 最多等待 8 分钟
+          let cardReady = false;
+          let consecutivePollErrors = 0;
 
-        if (!cardReady) {
-          throw new Error('等待 Flow 视频渲染超时（8 分钟内未完成）');
-        }
+          for (let attempt = 1; attempt <= maxPollAttempts; attempt++) {
+            checkCancel();
+            await new Promise(r => setTimeout(r, 4000));
+            checkCancel();
 
-        // ===== 阶段 3：方案 A 串行直链下载（720p 优先跳过菜单直接拉取；1080p/4K 升级 Browser 下载事件 + 超分直链拦截 + 自动重试） =====
+            const miniProgress = Math.min(0.85, 0.38 + (attempt / maxPollAttempts) * 0.47);
+            slotProgressMap.set(slotId, { fraction: miniProgress, label: `🎬 渲染中 [${attempt * 4}s]` });
+            publishJobProgress();
+
+            let detected: { status: 'ready' | 'waiting' | 'failed'; failure?: string };
+            try {
+              detected = await registry!.inspectSlot(slotId);
+              consecutivePollErrors = 0;
+            } catch (pollErr: any) {
+              consecutivePollErrors++;
+              const pollMsg = pollErr?.message || String(pollErr);
+              console.warn(`${stepPrefix} ⚠️ 渲染轮询瞬态异常 (${consecutivePollErrors}/3): ${pollMsg}`);
+              if (consecutivePollErrors >= 3) {
+                throw new Error(`渲染轮询与浏览器连接中断（为避免重复扣积分，已停止重复提交）: ${pollMsg}`);
+              }
+              // 尝试静默校验/重连 CDP，不重新提交任务
+              await coordinator.ensureLiveClient(worker).catch(() => {});
+              continue;
+            }
+
+            if (detected.status === 'failed') {
+              throw new Error(`Flow 生成失败：${detected.failure}`);
+            }
+            if (detected.status === 'ready') {
+              cardReady = true;
+              console.log(`${stepPrefix} ✅ 专属卡片渲染就绪 (${slotId})，准备进入串行下载通道...`);
+              break;
+            }
+          }
+
+          if (!cardReady) {
+            throw new Error('等待 Flow 视频渲染超时（8 分钟内未完成）');
+          }
+
+          // ===== 阶段 3：方案 A 串行直链下载（已生成成品，绝不再回退重新生成） =====
+          stage = 'downloading';
+          lastStage = 'downloading';
+          const client = liveClient;
         const targetUserId = userId || task.userId || 1;
         const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
         const userThumbDir = path.join(videoThumbDir, String(targetUserId));
@@ -3045,26 +3286,147 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           }
         }
 
-        completedLoops++;
-        slotProgressMap.delete(slotId);
-        publishJobProgress();
-      } catch (err: any) {
-        const msg = err?.message || String(err);
-        failedLoops++;
-        taskFailedFlags[tIdx] = true;
-        if (!firstErrorMessage) firstErrorMessage = msg;
-        if (msg === 'CANCELLED') {
-          console.log(`🛑 ${stepPrefix} 任务已手动取消`);
-        } else {
-          console.error(`❌ ${stepPrefix} 执行异常:`, msg);
+          completedLoops++;
+          slotProgressMap.delete(slotId);
+          publishJobProgress();
+          return; // 本轮视频成功完成，跳出分级自愈重试循环
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          const classified = classifyFlowError(msg);
+          const isCancelled = msg === 'CANCELLED';
+          const isExplicitFlowGenFail = stage === 'generating' && /^Flow 生成失败/.test(msg);
+          const cdpCrashed = isCdpOrBrowserCrashError(msg);
+
+          // 释放本次尝试的卡片槽位绑定与信号量
+          if (registry && claimedInRegistry) {
+            await registry.releaseSlot(slotId).catch(() => {});
+            claimedInRegistry = false;
+          }
+
+          // 判断是否允许本机分级自愈重试：
+          // 1. pre_submit（提交前，0 扣费风险）：所有 TRANSIENT 均可按阶梯自愈（Tier 1 刷新重试 -> Tier 2 排空重启受控浏览器）
+          // 2. generating（已提交）：仅 Flow 明确返回非政策性生成失败时允许最多重试 1 次；CDP 断连绝不盲目重提交
+          // 3. downloading（已出片）：绝不回到 Stage 1 重复生成
+          const canRetryPreSubmit = stage === 'pre_submit' && classified.category === 'TRANSIENT' && localAttempt < maxLocalRetries;
+          const canRetryExplicitGenFail =
+            isExplicitFlowGenFail &&
+            classified.category === 'TRANSIENT' &&
+            !hasRetriedCloudGenFailure &&
+            localAttempt < maxLocalRetries;
+
+          if (!isCancelled && (canRetryPreSubmit || canRetryExplicitGenFail)) {
+            const nextAttempt = localAttempt + 1;
+            const retryLabel = `(${nextAttempt}/${maxLocalRetries})`;
+
+            if (canRetryExplicitGenFail) {
+              hasRetriedCloudGenFailure = true;
+              console.warn(`🔄 ${stepPrefix} Flow 云端偶发生成失败，准备 10s 后自动重试 ${retryLabel}: ${msg}`);
+              slotProgressMap.set(slotId, { fraction: 0.08, label: `🔄 云端生成偶发异常，10秒后自动重试 ${retryLabel}...` });
+              publishJobProgress();
+              coordinator.unregisterActiveSlot(slotId);
+              if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
+              await new Promise(r => setTimeout(r, 10_000));
+              localAttempt = nextAttempt;
+              continue;
+            }
+
+            // Tier 1：首次 pre_submit 非崩溃异常 -> 轻量页内软自愈（不重启浏览器，不干扰兄弟并发任务）
+            if (!cdpCrashed && localAttempt === 0) {
+              console.warn(`🔄 ${stepPrefix} 提交前瞬态异常，启动 Tier 1 页内软自愈 ${retryLabel}: ${msg}`);
+              slotProgressMap.set(slotId, { fraction: 0.05, label: `🔄 页面加载/提交超时，刷新重试中 ${retryLabel}...` });
+              publishJobProgress();
+
+              try {
+                const liveClient = await coordinator.ensureLiveClient(worker).catch(() => null);
+                if (liveClient) {
+                  await closeOverlayIfPresent(liveClient.Runtime, liveClient.Input).catch(() => {});
+                  if (coordinator.activeSlotsCount <= 1) {
+                    // 单槽位独占页面时可直接刷新或回到 Flow 首页清理卡死 DOM
+                    await coordinator.uiInteractionLock.runExclusive(async () => {
+                      try {
+                        await liveClient.Page.reload({ ignoreCache: true });
+                      } catch {
+                        await liveClient.Page.navigate({ url: FLOW_HOME_URL }).catch(() => {});
+                      }
+                    }, checkCancel).catch(() => {});
+                    await new Promise(r => setTimeout(r, 5000));
+                  } else {
+                    // 同机有其他并发任务在渲染，不刷新页面，等待 6s 后重试提交
+                    await new Promise(r => setTimeout(r, 6000));
+                  }
+                } else {
+                  await new Promise(r => setTimeout(r, 5000));
+                }
+              } catch {}
+
+              coordinator.unregisterActiveSlot(slotId);
+              if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
+              localAttempt = nextAttempt;
+              continue;
+            }
+
+            // Tier 2：二次失败或 CDP 断连/崩溃 -> 排空同机并发后安全重启受控 Chrome（仅单机/无健康备机模式启用）
+            if (!preferPoolFailover && selfHeal.aiVideoAutoRestartBrowser) {
+              console.warn(`🔄 ${stepPrefix} 升级为 Tier 2 安全重启受控浏览器 ${retryLabel}: ${msg}`);
+              slotProgressMap.set(slotId, {
+                fraction: 0.05,
+                label: `⏳ 等待并发结束后安全重启浏览器 ${retryLabel}...`
+              });
+              publishJobProgress();
+
+              const restartRes = await coordinator.drainAndRestartBrowser({
+                excludeSlotId: slotId,
+                reason: msg,
+                onStatus: (statusText) => {
+                  slotProgressMap.set(slotId, { fraction: 0.05, label: `${statusText} ${retryLabel}` });
+                  publishJobProgress();
+                }
+              });
+
+              coordinator.unregisterActiveSlot(slotId);
+              if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
+
+              if (restartRes.ok) {
+                const backoffMs = nextAttempt <= 1 ? 6000 : 15_000;
+                slotProgressMap.set(slotId, {
+                  fraction: 0.06,
+                  label: `🔄 受控浏览器已重启就绪，${Math.round(backoffMs / 1000)}秒后重新执行 ${retryLabel}...`
+                });
+                publishJobProgress();
+                await new Promise(r => setTimeout(r, backoffMs));
+                slotProgressMap.delete(slotId);
+                localAttempt = nextAttempt;
+                continue;
+              }
+              console.error(`❌ ${stepPrefix} 安全重启受控浏览器失败: ${restartRes.error}`);
+            }
+          }
+
+          // 不可重试或重试次数已耗尽 -> 记录失败并退出
+          failedLoops++;
+          taskFailedFlags[tIdx] = true;
+          task.lastErrorStage = lastStage;
+          if (!firstErrorMessage) {
+            firstErrorMessage = msg;
+            firstErrorStage = lastStage;
+          }
+          if (isCancelled) {
+            console.log(`🛑 ${stepPrefix} 任务已手动取消`);
+          } else {
+            console.error(`❌ ${stepPrefix} 执行异常 (阶段=${lastStage}, 已尝试=${localAttempt + 1}次):`, msg);
+          }
+          slotProgressMap.delete(slotId);
+          return;
+        } finally {
+          if (registry && claimedInRegistry) {
+            await registry.releaseSlot(slotId).catch(() => {});
+          }
+          coordinator.unregisterActiveSlot(slotId);
+          if (releaseSlotSemaphore) {
+            releaseSlotSemaphore();
+            releaseSlotSemaphore = null;
+          }
         }
-        slotProgressMap.delete(slotId);
-      } finally {
-        if (registry && claimedInRegistry) {
-          await registry.releaseSlot(slotId).catch(() => {});
-        }
-        coordinator.unregisterActiveSlot(slotId);
-        if (releaseSlotSemaphore) releaseSlotSemaphore();
       }
     };
 
@@ -3072,7 +3434,10 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
   } catch (err: any) {
     const msg = err?.message || String(err);
     failedLoops = Math.max(failedLoops, 1);
-    if (!firstErrorMessage) firstErrorMessage = msg;
+    if (!firstErrorMessage) {
+      firstErrorMessage = msg;
+      firstErrorStage = 'pre_submit';
+    }
     if (msg === 'CANCELLED') {
       console.log(`🛑 [AI-VIDEO-${jobId}] 任务已被手动暂停或取消`);
     } else {
@@ -3113,14 +3478,15 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     });
   }
 
-  return Array.isArray(input) ? tasks : { ...input, tasks };
+  return Array.isArray(input) ? tasks : { ...input, tasks, lastErrorStage: allCompleted ? undefined : firstErrorStage };
 }
 
 let triggerScanNow: (() => void) | null = null;
 type ServerPoolTaskCallback = (
   jobId: string,
   outcome: 'completed' | 'failed',
-  errorMsg: string
+  errorMsg: string,
+  meta?: { lastErrorStage?: FlowExecutionStage; updatedTaskData?: any; resultFiles?: string[] }
 ) => { finalStatus: 'completed' | 'failed' | 'requeued'; requeuedToPool: boolean } | void;
 let serverPoolTaskCallback: ServerPoolTaskCallback | null = null;
 
@@ -3221,9 +3587,14 @@ export function startAiVideoAutomationWatcher() {
         const errorMsg = progress?.status === 'failed' ? (progress.message || '执行失败') : (finalStatus === 'failed' ? '未生成有效视频' : '');
 
         if (isPoolTask && statusToSave === 'failed' && serverPoolTaskCallback) {
-          const outcome = serverPoolTaskCallback(jobId, 'failed', errorMsg);
+          const lastErrorStage = !Array.isArray(updatedTaskData) ? updatedTaskData?.lastErrorStage : undefined;
+          const outcome = serverPoolTaskCallback(jobId, 'failed', errorMsg, {
+            lastErrorStage,
+            updatedTaskData: updatedTaskData || taskData,
+            resultFiles
+          });
           if (outcome && outcome.requeuedToPool) {
-            // Task has been automatically re-queued to another computer in the pool; remove local task file
+            // Task has been automatically re-queued to another computer in the pool (with completed subtasks preserved)
             if (fs.existsSync(filePath)) {
               try { fs.unlinkSync(filePath); } catch {}
             }

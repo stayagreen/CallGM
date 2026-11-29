@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import os from 'os';
-import { execSync, spawn } from 'child_process';
+import { execSync, execFileSync, spawn } from 'child_process';
 import net from 'net';
 import { autoInpaint } from './watermarkRemover.js';
 import CDP from 'chrome-remote-interface';
@@ -122,39 +122,171 @@ function isPortOpen(port: number): Promise<boolean> {
 // 强制清除占用指定调试端口的本地 Chrome 进程，精确定位不误杀用户日常运行的普通 Chrome 窗口
 function killProcessOnPort(port: number): Promise<void> {
     return new Promise((resolve) => {
+        const safePort = Math.floor(Number(port));
+        if (!Number.isInteger(safePort) || safePort < 1024 || safePort > 65535) {
+            resolve();
+            return;
+        }
         const platform = os.platform();
         if (platform === 'win32') {
             try {
-                const output = execSync(`netstat -ano | findstr :${port}`).toString();
-                const lines = output.split('\n');
+                const output = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf-8', timeout: 8000 });
+                const lines = output.split(/\r?\n/);
                 const pids = new Set<string>();
+                const portSuffix = `:${safePort}`;
                 for (const line of lines) {
                     const parts = line.trim().split(/\s+/);
+                    // Format: TCP 127.0.0.1:9223 0.0.0.0:0 LISTENING 12345
                     if (parts.length >= 5) {
-                        const pid = parts[parts.length - 1]; // PID 位于末尾
-                        if (pid && !isNaN(parseInt(pid)) && parseInt(pid) > 0) {
+                        const localAddr = parts[1] || '';
+                        const state = (parts[3] || '').toUpperCase();
+                        const pid = parts[parts.length - 1];
+                        if (localAddr.endsWith(portSuffix) && state === 'LISTENING' && /^\d+$/.test(pid) && parseInt(pid, 10) > 0) {
                             pids.add(pid);
                         }
                     }
                 }
                 for (const pid of pids) {
-                    console.log(`[Chrome 清理] 正在强制结束占用端口 ${port} 的非受管进程, PID: ${pid}`);
-                    execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
+                    console.log(`[Chrome 清理] 正在结束受控端口 ${safePort} 的浏览器进程树, PID: ${pid}`);
+                    try {
+                        execFileSync('taskkill', ['/F', '/T', '/PID', pid], { stdio: 'ignore', timeout: 8000 });
+                    } catch {
+                        try {
+                            execFileSync('taskkill', ['/F', '/PID', pid], { stdio: 'ignore', timeout: 5000 });
+                        } catch {}
+                    }
                 }
             } catch (e: any) {
                 console.warn(`[Chrome 清理] Windows 端口解析或清除过程中略过: ${e.message}`);
             }
         } else {
             try {
-                execSync(`lsof -t -i:${port} | xargs kill -9`, { stdio: 'ignore' });
-            } catch (e) {}
+                const out = execFileSync('lsof', ['-t', `-iTCP:${safePort}`, '-sTCP:LISTEN'], { encoding: 'utf-8', timeout: 5000 }).trim();
+                const pids = out.split(/\r?\n/).map(s => s.trim()).filter(s => /^\d+$/.test(s));
+                for (const pid of pids) {
+                    console.log(`[Chrome 清理] 正在结束受控端口 ${safePort} 的浏览器进程, PID: ${pid}`);
+                    try {
+                        process.kill(parseInt(pid, 10), 'SIGTERM');
+                    } catch {}
+                }
+                if (pids.length > 0) {
+                    setTimeout(() => {
+                        for (const pid of pids) {
+                            try { process.kill(parseInt(pid, 10), 'SIGKILL'); } catch {}
+                        }
+                    }, 900);
+                }
+            } catch {}
         }
-        setTimeout(resolve, 1500); // 留足 1.5 秒端口释放延迟
+        setTimeout(resolve, 1600); // 留足端口释放延迟
     });
 }
 
 // 自动启动浏览器
 export const FLOW_CHROME_PORT = 9223;
+const pendingControlledRestarts = new Map<number, Promise<{ ok: boolean; error?: string }>>();
+
+async function closeBrowserGracefullyViaCdp(port: number): Promise<boolean> {
+    let client: any = null;
+    try {
+        const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+        if (versionRes && versionRes.ok) {
+            const info = (await versionRes.json().catch(() => null)) as any;
+            const wsUrl = typeof info?.webSocketDebuggerUrl === 'string' ? info.webSocketDebuggerUrl : undefined;
+            client = wsUrl ? await CDP({ target: wsUrl }) : await CDP({ host: '127.0.0.1', port });
+        } else {
+            client = await CDP({ host: '127.0.0.1', port });
+        }
+        await client.send('Browser.close');
+        return true;
+    } catch {
+        return false;
+    } finally {
+        if (client) {
+            try { await client.close(); } catch {}
+        }
+    }
+}
+
+/**
+ * 安全重启受控 Chrome 实例（仅操作指定调试端口 9223 / 9222，绝不影响用户日常浏览器）
+ * 流程：优雅 CDP Browser.close（保障登录态落盘） -> 超时则按端口精准结束进程 -> 清理残留锁文件 -> 重新拉起并校验健康
+ */
+export async function restartControlledFlowBrowser(
+    options: { flow?: boolean; reason?: string } = {}
+): Promise<{ ok: boolean; error?: string }> {
+    const flow = options.flow !== false;
+    const port = flow ? FLOW_CHROME_PORT : 9222;
+
+    const existing = pendingControlledRestarts.get(port);
+    if (existing) {
+        return existing;
+    }
+
+    const task = (async (): Promise<{ ok: boolean; error?: string }> => {
+        const reasonText = options.reason ? `（原因: ${String(options.reason).slice(0, 120)}）` : '';
+        console.log(`\n🔄 [Chrome 安全自愈] 开始安全重启受控 Chrome（端口 ${port}）${reasonText}...`);
+        const config = await getAutomationConfig();
+        const userDataDir = flow ? path.join(__dirname, 'data', 'flow-chrome') : (config.userDataDir || 'C:\\ChromeDebug');
+
+        try {
+            // 1. 优先尝试通过 CDP 优雅关闭，避免 Profile / Cookie 损坏
+            if (await isPortOpen(port)) {
+                console.log(`[Chrome 安全自愈] 尝试通过 CDP 优雅关闭受控浏览器 (端口 ${port})...`);
+                await closeBrowserGracefullyViaCdp(port);
+                for (let i = 0; i < 12; i++) {
+                    await new Promise(r => setTimeout(r, 400));
+                    if (!(await isPortOpen(port))) {
+                        console.log(`[Chrome 安全自愈] 受控浏览器已优雅关闭 (端口 ${port})。`);
+                        break;
+                    }
+                }
+            }
+
+            // 2. 若端口仍被占用，按监听端口精准清理受控进程（绝不误杀用户日常 Chrome）
+            if (await isPortOpen(port)) {
+                console.warn(`[Chrome 安全自愈] 优雅关闭超时，按端口 ${port} 精准回收受控 Chrome 进程...`);
+                await killProcessOnPort(port);
+                for (let i = 0; i < 8; i++) {
+                    if (!(await isPortOpen(port))) break;
+                    await new Promise(r => setTimeout(r, 400));
+                }
+            }
+
+            if (await isPortOpen(port)) {
+                return { ok: false, error: `受控浏览器端口 ${port} 无法释放，请手动关闭受控浏览器窗口后重试` };
+            }
+
+            // 3. 确认端口已完全关闭后，清理可能残留的 Profile 锁文件，防止启动卡死
+            for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+                const lockPath = path.join(userDataDir, lockName);
+                if (fs.existsSync(lockPath)) {
+                    try { fs.unlinkSync(lockPath); } catch {}
+                }
+            }
+
+            await new Promise(r => setTimeout(r, 1500));
+
+            // 4. 重新拉起受控浏览器并校验 CDP 就绪
+            const launched = await ensureBrowserLaunched({ flow });
+            if (!launched) {
+                return { ok: false, error: `重启受控 Chrome（端口 ${port}）失败，未通过就绪检查` };
+            }
+
+            console.log(`✅ [Chrome 安全自愈] 受控浏览器（端口 ${port}）已安全重启并恢复就绪。`);
+            return { ok: true };
+        } catch (err: any) {
+            const message = err?.message || String(err);
+            console.error(`❌ [Chrome 安全自愈] 重启受控浏览器失败:`, message);
+            return { ok: false, error: message };
+        }
+    })().finally(() => {
+        pendingControlledRestarts.delete(port);
+    });
+
+    pendingControlledRestarts.set(port, task);
+    return task;
+}
 
 export async function ensureBrowserLaunched({ flow = false } = {}) {
     const config = await getAutomationConfig();

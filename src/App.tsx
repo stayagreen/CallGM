@@ -1143,6 +1143,9 @@ function MainApp() {
     dispatchStrategy: 'server',
     globalConcurrency: 3,
     headless: true,
+    aiVideoMaxAutoRetries: 2,
+    aiVideoAutoRestartBrowser: true,
+    aiVideoIdleRestartThreshold: 40,
     openCodeApiKey: '',
     openCodeApiUrl: '',
     openCodeModel: '',
@@ -8357,6 +8360,62 @@ function MainApp() {
                       <label className="block mb-1 font-semibold text-gray-700">图片下载重试次数:</label>
                       <input type="number" className="w-full p-2 border border-gray-200 rounded-lg" value={systemConfig.downloadRetries || 3} onChange={(e) => setSystemConfig({...systemConfig, downloadRetries: parseInt(e.target.value)})} />
                     </div>
+                  </div>
+
+                  <div className="pt-4 mt-2 border-t border-gray-100 space-y-3">
+                    <div className="text-xs font-bold text-slate-800">AI 视频自愈与安全重启策略（单机 & 多节点号池通用）</div>
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block mb-1 font-semibold text-gray-700">AI 视频自动重试上限 (次):</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={5}
+                          className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800"
+                          value={systemConfig.aiVideoMaxAutoRetries ?? 2}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            setSystemConfig({
+                              ...systemConfig,
+                              aiVideoMaxAutoRetries: Number.isFinite(v) ? Math.max(0, Math.min(5, v)) : 0
+                            });
+                          }}
+                        />
+                        <p className="text-[11px] text-gray-400 mt-1">推荐 2 次：先页内刷新重试，仍失败则排空重启受控浏览器或秒切健康节点。</p>
+                      </div>
+                      <div>
+                        <label className="block mb-1 font-semibold text-gray-700">空闲定期重启浏览器阈值 (条):</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={500}
+                          className="w-full p-2 border border-gray-200 rounded-lg outline-none font-medium text-gray-800"
+                          value={systemConfig.aiVideoIdleRestartThreshold ?? 40}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            setSystemConfig({
+                              ...systemConfig,
+                              aiVideoIdleRestartThreshold: Number.isFinite(v) ? Math.max(0, Math.min(500, v)) : 0
+                            });
+                          }}
+                        />
+                        <p className="text-[11px] text-gray-400 mt-1">节点每累计完成该条数且完全空闲时，自动静默重启受控浏览器释放内存（填 0 关闭）。</p>
+                      </div>
+                    </div>
+                    <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                        checked={systemConfig.aiVideoAutoRestartBrowser !== false}
+                        onChange={(e) => setSystemConfig({ ...systemConfig, aiVideoAutoRestartBrowser: e.target.checked })}
+                      />
+                      <span className="text-xs text-slate-700 leading-relaxed">
+                        <strong className="font-semibold text-slate-900">允许异常时自动安全重启受控 Chrome</strong>
+                        <span className="block text-[11px] text-slate-500 mt-0.5">
+                          仅重启受控端口（9223 / 9222）对应的浏览器，绝不影响日常 Chrome；自动等待同机并发渲染结束后再重启，并启用阶段防重机制避免重复扣积分。
+                        </span>
+                      </span>
+                    </label>
                   </div>
                 </div>
               </details>

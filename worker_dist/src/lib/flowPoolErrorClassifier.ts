@@ -8,11 +8,50 @@ export type FlowPoolErrorCategory =
 export type FlowPoolState =
   | 'online'
   | 'busy'
+  | 'recovering'
   | 'cooling'
   | 'need_auth'
   | 'low_credits'
   | 'disabled'
   | 'offline';
+
+export type FlowExecutionStage = 'pre_submit' | 'generating' | 'downloading';
+
+export interface AiVideoSelfHealConfig {
+  aiVideoMaxAutoRetries: number;
+  aiVideoAutoRestartBrowser: boolean;
+  aiVideoIdleRestartThreshold: number;
+}
+
+export const DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG: AiVideoSelfHealConfig = {
+  aiVideoMaxAutoRetries: 2,
+  aiVideoAutoRestartBrowser: true,
+  aiVideoIdleRestartThreshold: 40
+};
+
+export function normalizeSelfHealConfig(raw?: Record<string, any> | null): AiVideoSelfHealConfig {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawRetries = Number(src.aiVideoMaxAutoRetries);
+  const aiVideoMaxAutoRetries = Number.isFinite(rawRetries)
+    ? Math.max(0, Math.min(5, Math.floor(rawRetries)))
+    : DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG.aiVideoMaxAutoRetries;
+
+  const aiVideoAutoRestartBrowser =
+    typeof src.aiVideoAutoRestartBrowser === 'boolean'
+      ? src.aiVideoAutoRestartBrowser
+      : DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG.aiVideoAutoRestartBrowser;
+
+  const rawIdleThreshold = Number(src.aiVideoIdleRestartThreshold);
+  const aiVideoIdleRestartThreshold = Number.isFinite(rawIdleThreshold)
+    ? Math.max(0, Math.min(500, Math.floor(rawIdleThreshold)))
+    : DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG.aiVideoIdleRestartThreshold;
+
+  return {
+    aiVideoMaxAutoRetries,
+    aiVideoAutoRestartBrowser,
+    aiVideoIdleRestartThreshold
+  };
+}
 
 export interface FailoverLogEntry {
   workerId: string;
@@ -27,6 +66,14 @@ export interface FlowErrorClassification {
   category: FlowPoolErrorCategory;
   shortLabel: string;
   shouldFailover: boolean;
+}
+
+export function isCdpOrBrowserCrashError(message?: string | null): boolean {
+  const text = String(message || '').trim();
+  if (!text) return false;
+  return /websocket|econnrefused|econnreset|socket\s+hang\s+up|target\s+closed|session\s+closed|browser\s+has\s+been\s+closed|not\s+opened|protocol\s+error|cannot\s+connect|cdp|无法启动受控\s*chrome|浏览器断开|连接中断|客户端节点已重启|页面已崩溃|aw,?\s*snap|disconnected/i.test(
+    text
+  );
 }
 
 export function classifyFlowError(message?: string | null): FlowErrorClassification {
@@ -85,10 +132,10 @@ export function classifyFlowError(message?: string | null): FlowErrorClassificat
     };
   }
 
-  // 5. Transient node / network / browser / download error — Failover to another VM
+  // 5. Transient node / network / browser / download error — Eligible for self-healing & failover
   return {
     category: 'TRANSIENT',
-    shortLabel: '节点异常',
+    shortLabel: isCdpOrBrowserCrashError(text) ? '浏览器异常' : '节点异常',
     shouldFailover: true
   };
 }

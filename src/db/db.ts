@@ -146,6 +146,10 @@ try { db.exec('ALTER TABLE workers ADD COLUMN stats_date TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE workers ADD COLUMN active_slots INTEGER DEFAULT 0;'); } catch (e) {}
 try { db.exec('ALTER TABLE workers ADD COLUMN active_summary TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE workers ADD COLUMN last_probe_at DATETIME;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN consecutive_transient_fails INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN recovery_count INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN consecutive_recovery_fails INTEGER DEFAULT 0;'); } catch (e) {}
+try { db.exec('ALTER TABLE workers ADD COLUMN last_recovery_at DATETIME;'); } catch (e) {}
 try { db.exec('ALTER TABLE users ADD COLUMN pool_group TEXT DEFAULT "default";'); } catch (e) {}
 try { db.exec('ALTER TABLE tasks ADD COLUMN tried_workers TEXT DEFAULT "[]";'); } catch (e) {}
 try { db.exec('ALTER TABLE tasks ADD COLUMN failover_log TEXT DEFAULT "[]";'); } catch (e) {}

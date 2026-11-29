@@ -40,7 +40,7 @@ export interface PoolNode {
   status: string;
   worker_mode: 'pool' | 'personal';
   pool_group: string;
-  pool_state: 'online' | 'busy' | 'cooling' | 'need_auth' | 'low_credits' | 'disabled' | 'offline';
+  pool_state: 'online' | 'busy' | 'recovering' | 'cooling' | 'need_auth' | 'low_credits' | 'disabled' | 'offline';
   is_disabled: number;
   flow_concurrency: number;
   supported_concurrency: number;
@@ -54,6 +54,9 @@ export interface PoolNode {
   last_error: string;
   success_count: number;
   fail_count: number;
+  recovery_count?: number;
+  consecutive_transient_fails?: number;
+  last_recovery_at?: string | null;
   last_seen: string | null;
   last_probe_at: string | null;
   connected: boolean;
@@ -91,6 +94,7 @@ const STATE_META: Record<
 > = {
   online: { label: '在线可用', dotClass: 'bg-emerald-600', textClass: 'text-emerald-700' },
   busy: { label: '满载执行中', dotClass: 'bg-blue-600', textClass: 'text-blue-700' },
+  recovering: { label: '自愈重启中', dotClass: 'bg-sky-500 animate-pulse', textClass: 'text-sky-700' },
   cooling: { label: '限流冷却中', dotClass: 'bg-amber-600', textClass: 'text-amber-700' },
   need_auth: { label: '需登录/验证', dotClass: 'bg-red-600', textClass: 'text-red-700' },
   low_credits: { label: '积分不足', dotClass: 'bg-amber-600', textClass: 'text-amber-700' },
@@ -444,6 +448,18 @@ export function AiVideoPoolMonitor() {
         method: 'POST'
       });
       setTimeout(() => void fetchPoolData(), 2000);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRestartBrowser = async (node: PoolNode) => {
+    setBusyActionId(node.id);
+    try {
+      await fetch(`/api/admin/pool/nodes/${encodeURIComponent(node.id)}/restart-browser`, {
+        method: 'POST'
+      });
+      await fetchPoolData();
     } finally {
       setBusyActionId(null);
     }
@@ -882,11 +898,26 @@ export function AiVideoPoolMonitor() {
                         <span className={node.fail_count > 0 ? 'text-red-600 font-semibold' : 'text-slate-500'}>
                           {node.fail_count}
                         </span>
+                        {(node.recovery_count ?? 0) > 0 && (
+                          <span className="ml-1.5 text-sky-700 font-medium" title="受控浏览器自动安全重启自愈次数">
+                            · 自愈 {node.recovery_count}
+                          </span>
+                        )}
                       </div>
                     </div>
 
+                    {/* Self-Healing Recovering Notice */}
+                    {node.pool_state === 'recovering' && (
+                      <div className="rounded-lg border border-sky-200 bg-sky-50/80 px-3 py-2 text-xs text-sky-800 flex items-start gap-2">
+                        <RefreshCw size={13} className="shrink-0 mt-0.5 text-sky-600 animate-spin" />
+                        <span className="break-words">
+                          {node.last_error || '正在等待当前并发结束后安全重启受控浏览器，完成后将自动恢复接单...'}
+                        </span>
+                      </div>
+                    )}
+
                     {/* Alert / Error Box */}
-                    {(isAlert || node.last_error) && (
+                    {node.pool_state !== 'recovering' && (isAlert || node.last_error) && (
                       <div className="rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs text-red-800 space-y-1.5">
                         <div className="flex items-start gap-1.5">
                           <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-600" />
@@ -1004,6 +1035,17 @@ export function AiVideoPoolMonitor() {
                     >
                       <ExternalLink size={12} />
                       打开 Flow
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!node.connected || isBusy || node.pool_state === 'recovering'}
+                      onClick={() => void handleRestartBrowser(node)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-sky-50 hover:border-sky-200 hover:text-sky-700 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                      title="等待当前并发任务结束后，仅安全重启该节点的受控 Flow 浏览器并自动恢复接单（不影响用户日常浏览器）"
+                    >
+                      <RotateCcw size={12} className={node.pool_state === 'recovering' ? 'animate-spin' : ''} />
+                      重启浏览器
                     </button>
 
                     <button

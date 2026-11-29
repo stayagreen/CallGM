@@ -13,7 +13,7 @@ import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import session from "express-session";
 import { checkAccess, getUserStoragePath } from "./src/lib/auth-security.js";
 import { getFlowDownloadResolution } from "./src/lib/flowVideoDownload.js";
-import { sanitizePoolGroup } from "./src/lib/flowPoolErrorClassifier.js";
+import { normalizeSelfHealConfig, sanitizePoolGroup } from "./src/lib/flowPoolErrorClassifier.js";
 import bcrypt from "bcryptjs";
 import db from "./src/db/db.js";
 import { proxyService } from "./src/services/proxyService.js";
@@ -547,6 +547,22 @@ async function startServer() {
   app.post('/api/admin/pool/nodes/:id/open-flow', requireAdmin, async (req: any, res) => {
     try {
       const result = await dispatcherService.triggerOpenFlow(req.params.id);
+      if (!result.ok) {
+        return res.status(409).json(result);
+      }
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  app.post('/api/admin/pool/nodes/:id/restart-browser', requireAdmin, async (req: any, res) => {
+    try {
+      const result = await dispatcherService.triggerWorkerBrowserRecovery(
+        req.params.id,
+        '管理员手动触发受控浏览器安全重启',
+        'manual'
+      );
       if (!result.ok) {
         return res.status(409).json(result);
       }
@@ -2848,6 +2864,9 @@ async function startServer() {
     dispatchStrategy: 'all',
     globalConcurrency: 3,
     headless: true,
+    aiVideoMaxAutoRetries: 2,
+    aiVideoAutoRestartBrowser: true,
+    aiVideoIdleRestartThreshold: 40,
     xhsPrompt: `【核心要求：请务必深度结合我上传的“小红书封面图片”以及下方的视频分镜描述来创作。你生成的一切内容（包含标题、正文、情感基调与话题）都应该与这张封面图的视觉主题、画面主体、配色、情绪和文字标签高度契合，体现出根据封面图量身定制的原生质感。】
 
 你是一个小红书爆款文案专家。请结合我上传的封面图片，并根据以下提供的视频分镜画面描述，为我制作一个小红书发布的标题、正文和话题标签：
@@ -2889,13 +2908,20 @@ async function startServer() {
         if (!body.xhsPrompt || !body.xhsPrompt.trim()) {
             return res.status(400).json({ error: '小红书笔记提示词不能为空！' });
         }
+
+        // Strict server-side clamping for AI video self-healing config fields
+        const sanitizedSelfHeal = normalizeSelfHealConfig(body);
+        const sanitizedBody = {
+            ...body,
+            ...sanitizedSelfHeal
+        };
         
         // 1. Save to File
         if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-        fs.writeFileSync(configPath, JSON.stringify(body, null, 2));
+        fs.writeFileSync(configPath, JSON.stringify(sanitizedBody, null, 2));
         
         // 2. Save to Database
-        const configJson = JSON.stringify(body);
+        const configJson = JSON.stringify(sanitizedBody);
         try {
             const hasEntry = db.prepare('SELECT 1 FROM system_config WHERE key = ?').get('app_config');
             if (hasEntry) {
@@ -2913,8 +2939,9 @@ async function startServer() {
             // Non-fatal for the file save, but let's log it
         }
         
-        // 3. Poke Dispatcher
+        // 3. Poke Dispatcher & sync self-healing settings to online workers
         if (dispatcherService && typeof dispatcherService.poke === 'function') {
+            dispatcherService.broadcastSelfHealConfig();
             dispatcherService.poke();
             console.log(`[Config] Dispatcher poked.`);
         }
