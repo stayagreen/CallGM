@@ -18,7 +18,24 @@ import { PromptEditorModal } from './components/PromptEditorModal';
 import { PromptPickerModal } from './components/PromptPickerModal';
 import { SystemSettingsModal } from './components/SystemSettingsModal';
 import { FlowStudioComposer } from './components/FlowStudioComposer';
-import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, FLOW_DOWNLOAD_RESOLUTIONS, getFlowDownloadResolution, type FlowDownloadResolution } from './lib/flowVideoDownload';
+import {
+  DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
+  DEFAULT_FLOW_IMAGE_DOWNLOAD_RESOLUTION,
+  DEFAULT_FLOW_IMAGE_THINKING_LEVEL,
+  FLOW_DOWNLOAD_RESOLUTIONS,
+  FLOW_IMAGE_THINKING_LABELS,
+  getFlowDownloadResolution,
+  getFlowImageAspectRatio,
+  getFlowImageDownloadResolution,
+  getFlowImageThinkingLevel,
+  isFlowImageFilename,
+  normalizeFlowImageOutputCount,
+  type FlowDownloadResolution,
+  type FlowImageAspectRatio,
+  type FlowImageDownloadResolution,
+  type FlowImageThinkingLevel,
+  type FlowMediaType,
+} from './lib/flowVideoDownload';
 import type { PromptDraftInput, PromptMediaItem, PromptTemplate, PromptTemplateScope, PromptTemplateType } from './types/promptLibrary';
 
 // Shared type interfaces
@@ -30,9 +47,12 @@ interface Task {
   download: boolean;
   downloadedFiles?: string[];
   executor?: 'js' | 'cdp';
-  aspectRatio?: '16:9' | '9:16';
+  mediaType?: FlowMediaType;
+  aspectRatio?: FlowImageAspectRatio;
   resolution?: '360p' | '720p';
   downloadResolution?: FlowDownloadResolution;
+  thinkingLevel?: FlowImageThinkingLevel;
+  imageDownloadResolution?: FlowImageDownloadResolution;
   duration?: number;
   status?: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'paused';
 }
@@ -96,6 +116,7 @@ const JobItem = React.memo(({
   onViewImage, 
   onViewVideo,
   onImportTask,
+  onUseImageForVideo,
   galleryUpdateToken,
   isAiVideo
 }: { 
@@ -107,6 +128,7 @@ const JobItem = React.memo(({
   onViewImage: (url: string) => void, 
   onViewVideo?: (url: string) => void,
   onImportTask: (task: Task) => void,
+  onUseImageForVideo?: (imageUrl: string) => void,
   galleryUpdateToken?: number,
   isAiVideo?: boolean
 }) => {
@@ -200,14 +222,36 @@ const JobItem = React.memo(({
           
           {isExpanded && (
             <div className="mt-5 pt-5 border-t border-gray-100 space-y-4">
-              {job.tasks.map((t: any, idx: number) => (
+              {job.tasks.map((t: any, idx: number) => {
+                const isFlowImageTask =
+                  isAiVideo &&
+                  (t.mediaType === 'image' ||
+                    (Array.isArray(t.downloadedFiles) &&
+                      t.downloadedFiles.length > 0 &&
+                      t.downloadedFiles.every((f: string) => isFlowImageFilename(f))));
+                return (
                 <div key={idx} className="bg-gray-50 p-4 rounded-xl border border-gray-200">
                   <div className={`mb-3 flex ${isAiVideo ? 'flex-col gap-2 sm:flex-row sm:items-center' : 'items-start justify-between'}`}>
                     <p className={`text-sm font-bold text-gray-800 ${isAiVideo ? 'order-2 min-w-0 truncate sm:order-1 sm:flex-1' : 'flex-grow'}`}>
                       任务 {idx + 1}: <span className="font-normal text-gray-600">{t.prompt}</span>
                     </p>
                     <div className={isAiVideo ? 'order-1 flex max-w-full flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap sm:order-2 sm:shrink-0' : 'flex flex-wrap justify-end gap-2'}>
-                      {isAiVideo && (
+                      {isAiVideo && isFlowImageTask ? (
+                        <>
+                          <span className="text-xs font-medium text-emerald-700 bg-emerald-100 px-2 py-1 rounded">
+                            Flow 图片
+                          </span>
+                          <span className="text-xs font-medium text-purple-700 bg-purple-100 px-2 py-1 rounded">
+                            {getFlowImageAspectRatio(t.aspectRatio)}
+                          </span>
+                          <span className="text-xs font-medium text-slate-700 bg-slate-200 px-2 py-1 rounded">
+                            思考 {FLOW_IMAGE_THINKING_LABELS[getFlowImageThinkingLevel(t.thinkingLevel)]}
+                          </span>
+                          <span className="text-xs font-medium text-indigo-700 bg-indigo-100 px-2 py-1 rounded">
+                            下载 {getFlowImageDownloadResolution(t.imageDownloadResolution)}
+                          </span>
+                        </>
+                      ) : isAiVideo ? (
                         <>
                           <span className="text-xs font-medium text-purple-700 bg-purple-100 px-2 py-1 rounded">
                             {t.aspectRatio === '9:16' ? '竖屏 9:16' : '横屏 16:9'}
@@ -222,7 +266,7 @@ const JobItem = React.memo(({
                             {t.duration || 5} 秒
                           </span>
                         </>
-                      )}
+                      ) : null}
                       <span className={`text-xs font-bold px-2 py-1 rounded ${
                         t.status === 'completed' ? 'bg-green-100 text-green-600' :
                         t.status === 'failed' ? 'bg-red-100 text-red-600' :
@@ -230,7 +274,9 @@ const JobItem = React.memo(({
                       }`}>
                         {t.status === 'completed' ? '已完成' : t.status === 'failed' ? '失败' : '未执行'}
                       </span>
-                      <span className="text-xs font-medium text-gray-500 bg-gray-200 px-2 py-1 rounded">循环 {t.count} 次</span>
+                      <span className="text-xs font-medium text-gray-500 bg-gray-200 px-2 py-1 rounded">
+                        {isFlowImageTask ? `x${normalizeFlowImageOutputCount(t.count)}` : `循环 ${t.count} 次`}
+                      </span>
                     </div>
                   </div>
                   
@@ -258,9 +304,58 @@ const JobItem = React.memo(({
                         ? t.downloadedFiles
                         : (job.status === 'completed' && idx === 0 && Array.isArray(job.resultFiles) ? job.resultFiles : []);
                     if (itemFiles.length === 0) return null;
+                    const renderAsFlowImages =
+                      isFlowImageTask || (isAiVideo && itemFiles.every((f) => isFlowImageFilename(f)));
                     return (
                       <div className="mt-4">
-                        {isAiVideo ? (
+                        {isAiVideo && renderAsFlowImages ? (
+                          <>
+                            <p className="text-xs font-bold text-emerald-600 mb-2 flex items-center gap-1"><ImageIcon size={14}/> 生成的图片 ({itemFiles.length}) · 已自动存入本地图库:</p>
+                            <div className="flex gap-3 flex-wrap">
+                              {itemFiles.map((img: string, i: number) => {
+                                const cleanImg = img.replace(/^\/?downloads\//, '');
+                                const imageUrl = `/downloads/${cleanImg}`;
+                                const thumbUrl = `/api/thumbnails/downloads/${cleanImg}?t=${galleryUpdateToken}`;
+                                return (
+                                  <div key={i} className="flex flex-col gap-1.5">
+                                    <div
+                                      onClick={() => onViewImage(imageUrl)}
+                                      className="w-28 h-28 rounded-lg border border-gray-300 overflow-hidden hover:border-blue-500 transition-colors shadow-sm relative group cursor-pointer bg-slate-100"
+                                    >
+                                      <img
+                                        src={thumbUrl}
+                                        className="w-full h-full object-cover"
+                                        loading="lazy"
+                                      />
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      <a
+                                        href={imageUrl}
+                                        download
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="flex-1 text-[11px] font-bold text-center text-blue-600 bg-blue-50 hover:bg-blue-100 py-1 px-2 rounded-md transition flex items-center justify-center gap-1"
+                                      >
+                                        <Download size={12} /> 原图
+                                      </a>
+                                      {onUseImageForVideo && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onUseImageForVideo(imageUrl);
+                                          }}
+                                          className="flex-1 text-[11px] font-bold text-center text-violet-700 bg-violet-50 hover:bg-violet-100 py-1 px-2 rounded-md transition flex items-center justify-center gap-1"
+                                        >
+                                          <Film size={12} /> 转视频
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </>
+                        ) : isAiVideo ? (
                           <>
                             <p className="text-xs font-bold text-green-600 mb-2 flex items-center gap-1"><Film size={14}/> 生成的视频 ({itemFiles.length}) · 已自动存入本地视频库:</p>
                             <div className="flex gap-3 flex-wrap">
@@ -313,7 +408,8 @@ const JobItem = React.memo(({
                     );
                   })()}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -2068,7 +2164,11 @@ function MainApp() {
           .map((m) => m.url)
       : [];
 
-    if (tpl.type === 'ai_video') {
+    const applyToFlowComposer =
+      (mode === 'active' && activeTab === 'ai_video_tasks') ||
+      (mode === 'from_library' && tpl.type === 'ai_video');
+
+    if (applyToFlowComposer) {
       if (mode === 'active' && activeAiVideoTask) {
         const mergedImages = refImageUrls.length > 0
           ? Array.from(new Set([...(activeAiVideoTask.images || []), ...refImageUrls])).slice(0, 10)
@@ -2086,7 +2186,7 @@ function MainApp() {
         setAiVideoTasks(
           aiVideoTasks.map((t) =>
             t.id === emptyDraft.id
-              ? { ...t, prompt: tpl.prompt, images: refImageUrls.slice(0, 10) }
+              ? { ...t, mediaType: 'video', prompt: tpl.prompt, images: refImageUrls.slice(0, 10) }
               : t
           )
         );
@@ -2098,9 +2198,12 @@ function MainApp() {
           images: refImageUrls.slice(0, 10),
           count: 1,
           download: true,
+          mediaType: 'video',
           aspectRatio: '9:16',
           resolution: '720p',
           downloadResolution: DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
+          thinkingLevel: DEFAULT_FLOW_IMAGE_THINKING_LEVEL,
+          imageDownloadResolution: DEFAULT_FLOW_IMAGE_DOWNLOAD_RESOLUTION,
           duration: 5,
         };
         setAiVideoTasks([...aiVideoTasks, newTask]);
@@ -2330,9 +2433,12 @@ function MainApp() {
         images: [],
         count: 1,
         download: true,
+        mediaType: 'video',
         aspectRatio: '9:16',
         resolution: '720p',
         downloadResolution: DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
+        thinkingLevel: DEFAULT_FLOW_IMAGE_THINKING_LEVEL,
+        imageDownloadResolution: DEFAULT_FLOW_IMAGE_DOWNLOAD_RESOLUTION,
         duration: 5
       };
       setAiVideoTasks([fresh]);
@@ -3179,6 +3285,7 @@ function MainApp() {
   };
 
   const activeAiVideoTask = aiVideoTasks.find(t => t.id === activeAiVideoTaskId) || aiVideoTasks[0];
+  const activeFlowIsImage = activeAiVideoTask?.mediaType === 'image';
 
   const updateAiVideoTask = (updates: Partial<Task>) => {
     setAiVideoComposerError(null);
@@ -3190,9 +3297,12 @@ function MainApp() {
         images: [],
         count: 1,
         download: true,
+        mediaType: 'video',
         aspectRatio: '9:16',
         resolution: '720p',
         downloadResolution: DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
+        thinkingLevel: DEFAULT_FLOW_IMAGE_THINKING_LEVEL,
+        imageDownloadResolution: DEFAULT_FLOW_IMAGE_DOWNLOAD_RESOLUTION,
         duration: 5,
         ...updates
       };
@@ -3204,15 +3314,21 @@ function MainApp() {
   };
 
   const addAiVideoTask = () => {
+    const preservedMediaType: FlowMediaType = activeAiVideoTask?.mediaType === 'image' ? 'image' : 'video';
     const newTask: Task = {
       id: Date.now().toString(),
       prompt: '',
       images: [],
       count: 1,
       download: true,
-      aspectRatio: activeAiVideoTask?.aspectRatio || '9:16',
+      mediaType: preservedMediaType,
+      aspectRatio: preservedMediaType === 'image'
+        ? getFlowImageAspectRatio(activeAiVideoTask?.aspectRatio)
+        : (activeAiVideoTask?.aspectRatio === '16:9' ? '16:9' : '9:16'),
       resolution: activeAiVideoTask?.resolution || '720p',
       downloadResolution: getFlowDownloadResolution(activeAiVideoTask?.downloadResolution),
+      thinkingLevel: getFlowImageThinkingLevel(activeAiVideoTask?.thinkingLevel),
+      imageDownloadResolution: getFlowImageDownloadResolution(activeAiVideoTask?.imageDownloadResolution),
       duration: activeAiVideoTask?.duration || 5
     };
     setAiVideoTasks(prev => [...prev, newTask]);
@@ -3223,15 +3339,21 @@ function MainApp() {
     e.stopPropagation();
     const newTasks = aiVideoTasks.filter(t => t.id !== idToRemove);
     if (newTasks.length === 0) {
+      const preservedMediaType: FlowMediaType = activeAiVideoTask?.mediaType === 'image' ? 'image' : 'video';
       const fresh: Task = {
         id: Date.now().toString(),
         prompt: '',
         images: [],
         count: 1,
         download: true,
-        aspectRatio: activeAiVideoTask?.aspectRatio || '9:16',
+        mediaType: preservedMediaType,
+        aspectRatio: preservedMediaType === 'image'
+          ? getFlowImageAspectRatio(activeAiVideoTask?.aspectRatio)
+          : (activeAiVideoTask?.aspectRatio === '16:9' ? '16:9' : '9:16'),
         resolution: activeAiVideoTask?.resolution || '720p',
         downloadResolution: getFlowDownloadResolution(activeAiVideoTask?.downloadResolution),
+        thinkingLevel: getFlowImageThinkingLevel(activeAiVideoTask?.thinkingLevel),
+        imageDownloadResolution: getFlowImageDownloadResolution(activeAiVideoTask?.imageDownloadResolution),
         duration: activeAiVideoTask?.duration || 5
       };
       setAiVideoTasks([fresh]);
@@ -4086,9 +4208,31 @@ function MainApp() {
 
   const handleExecuteAiVideo = async () => {
     setAiVideoComposerError(null);
-    const validTasks = aiVideoTasks.filter(t => t.prompt.trim() !== '');
+    const validTasks: Task[] = aiVideoTasks
+      .filter(t => t.prompt.trim() !== '')
+      .map(t => {
+        if (t.mediaType === 'image') {
+          return {
+            ...t,
+            mediaType: 'image' as const,
+            aspectRatio: getFlowImageAspectRatio(t.aspectRatio),
+            thinkingLevel: getFlowImageThinkingLevel(t.thinkingLevel),
+            imageDownloadResolution: getFlowImageDownloadResolution(t.imageDownloadResolution),
+            count: normalizeFlowImageOutputCount(t.count),
+          };
+        }
+        return {
+          ...t,
+          mediaType: 'video' as const,
+          aspectRatio: t.aspectRatio === '16:9' ? '16:9' : '9:16',
+          resolution: t.resolution === '360p' ? '360p' : '720p',
+          downloadResolution: getFlowDownloadResolution(t.downloadResolution),
+          duration: Math.max(3, Math.min(15, Number(t.duration) || 5)),
+          count: Math.max(1, Number(t.count) || 1),
+        };
+      });
     if (validTasks.length === 0) {
-      setAiVideoComposerError('请至少输入一条 AI 视频提示词后再提交。');
+      setAiVideoComposerError('请至少输入一条 Flow 提示词后再提交。');
       return;
     }
 
@@ -4114,9 +4258,15 @@ function MainApp() {
 
     const previousTasks = [...aiVideoTasks];
     const previousActiveId = activeAiVideoTaskId;
-    const preservedAspect = activeAiVideoTask?.aspectRatio || '9:16';
+    const preservedMediaType: FlowMediaType = activeAiVideoTask?.mediaType === 'image' ? 'image' : 'video';
+    const preservedAspect: FlowImageAspectRatio =
+      preservedMediaType === 'image'
+        ? getFlowImageAspectRatio(activeAiVideoTask?.aspectRatio)
+        : (activeAiVideoTask?.aspectRatio === '16:9' ? '16:9' : '9:16');
     const preservedRes = activeAiVideoTask?.resolution || '720p';
     const preservedDownloadRes = getFlowDownloadResolution(activeAiVideoTask?.downloadResolution);
+    const preservedThinking = getFlowImageThinkingLevel(activeAiVideoTask?.thinkingLevel);
+    const preservedImageDownloadRes = getFlowImageDownloadResolution(activeAiVideoTask?.imageDownloadResolution);
     const preservedDuration = activeAiVideoTask?.duration || 5;
 
     const tempId = `submitting_aivideo_${Date.now()}`;
@@ -4135,9 +4285,12 @@ function MainApp() {
       images: [],
       count: 1,
       download: true,
+      mediaType: preservedMediaType,
       aspectRatio: preservedAspect,
       resolution: preservedRes,
       downloadResolution: preservedDownloadRes,
+      thinkingLevel: preservedThinking,
+      imageDownloadResolution: preservedImageDownloadRes,
       duration: preservedDuration
     };
 
@@ -4171,13 +4324,13 @@ function MainApp() {
         const error = await response.json().catch(() => ({}));
         setAiVideoTasks(previousTasks);
         setActiveAiVideoTaskId(previousActiveId);
-        setAiVideoComposerError(error.error || 'AI 视频任务提交失败，请检查网络。');
+        setAiVideoComposerError(error.error || 'Flow 任务提交失败，请检查网络。');
       }
     } catch (error) {
-      console.error('AI Video Execution failed:', error);
+      console.error('Flow Execution failed:', error);
       setAiVideoTasks(previousTasks);
       setActiveAiVideoTaskId(previousActiveId);
-      setAiVideoComposerError('AI 视频任务提交失败，请检查网络连接。');
+      setAiVideoComposerError('Flow 任务提交失败，请检查网络连接。');
     } finally {
       setSubmittingAiVideoJobs(prev => prev.filter(j => j.id !== tempId));
     }
@@ -4270,10 +4423,22 @@ function MainApp() {
   const importAiVideoTaskToComposer = (t: any) => {
     const promptVal = t?.prompt || '';
     const imagesVal = Array.isArray(t?.images) ? t.images : [];
-    const countVal = Math.max(1, Number(t?.count) || 1);
-    const aspectRatioVal: '16:9' | '9:16' = t?.aspectRatio === '16:9' ? '16:9' : '9:16';
+    const isImageTask =
+      t?.mediaType === 'image' ||
+      (Array.isArray(t?.downloadedFiles) &&
+        t.downloadedFiles.length > 0 &&
+        t.downloadedFiles.every((f: string) => isFlowImageFilename(f)));
+    const mediaTypeVal: FlowMediaType = isImageTask ? 'image' : 'video';
+    const countVal = isImageTask
+      ? normalizeFlowImageOutputCount(t?.count)
+      : Math.max(1, Number(t?.count) || 1);
+    const aspectRatioVal: FlowImageAspectRatio = isImageTask
+      ? getFlowImageAspectRatio(t?.aspectRatio)
+      : (t?.aspectRatio === '16:9' ? '16:9' : '9:16');
     const resolutionVal: '360p' | '720p' = t?.resolution === '360p' ? '360p' : '720p';
     const downloadResolutionVal = getFlowDownloadResolution(t?.downloadResolution);
+    const thinkingLevelVal = getFlowImageThinkingLevel(t?.thinkingLevel);
+    const imageDownloadResolutionVal = getFlowImageDownloadResolution(t?.imageDownloadResolution);
     const durationVal = Math.max(3, Math.min(15, Number(t?.duration) || 5));
 
     if (activeAiVideoTask && !activeAiVideoTask.prompt.trim() && activeAiVideoTask.images.length === 0) {
@@ -4281,9 +4446,12 @@ function MainApp() {
         prompt: promptVal,
         images: imagesVal,
         count: countVal,
+        mediaType: mediaTypeVal,
         aspectRatio: aspectRatioVal,
         resolution: resolutionVal,
         downloadResolution: downloadResolutionVal,
+        thinkingLevel: thinkingLevelVal,
+        imageDownloadResolution: imageDownloadResolutionVal,
         duration: durationVal,
       });
     } else {
@@ -4293,10 +4461,48 @@ function MainApp() {
         images: imagesVal,
         count: countVal,
         download: true,
+        mediaType: mediaTypeVal,
         aspectRatio: aspectRatioVal,
         resolution: resolutionVal,
         downloadResolution: downloadResolutionVal,
+        thinkingLevel: thinkingLevelVal,
+        imageDownloadResolution: imageDownloadResolutionVal,
         duration: durationVal,
+      };
+      setAiVideoTasks((prev) => [...prev, newTask]);
+      setActiveAiVideoTaskId(newTask.id);
+    }
+    setAiVideoComposerError(null);
+    setAiVideoComposerExpandToken((n) => n + 1);
+    setActiveTab('ai_video_tasks');
+  };
+
+  const handleUseFlowImageForVideo = (imageUrl: string) => {
+    if (!imageUrl) return;
+    if (activeAiVideoTask && !activeAiVideoTask.prompt.trim() && activeAiVideoTask.images.length === 0) {
+      updateAiVideoTask({
+        mediaType: 'video',
+        images: [imageUrl],
+        aspectRatio: activeAiVideoTask.aspectRatio === '16:9' ? '16:9' : '9:16',
+        resolution: activeAiVideoTask.resolution || '720p',
+        downloadResolution: getFlowDownloadResolution(activeAiVideoTask.downloadResolution),
+        duration: activeAiVideoTask.duration || 5,
+        count: 1,
+      });
+    } else {
+      const newTask: Task = {
+        id: Date.now().toString(),
+        prompt: '',
+        images: [imageUrl],
+        count: 1,
+        download: true,
+        mediaType: 'video',
+        aspectRatio: '9:16',
+        resolution: activeAiVideoTask?.resolution || '720p',
+        downloadResolution: getFlowDownloadResolution(activeAiVideoTask?.downloadResolution),
+        thinkingLevel: getFlowImageThinkingLevel(activeAiVideoTask?.thinkingLevel),
+        imageDownloadResolution: getFlowImageDownloadResolution(activeAiVideoTask?.imageDownloadResolution),
+        duration: activeAiVideoTask?.duration || 5,
       };
       setAiVideoTasks((prev) => [...prev, newTask]);
       setActiveAiVideoTaskId(newTask.id);
@@ -4562,8 +4768,8 @@ function MainApp() {
           <div className="pb-60 sm:pb-64">
             <TaskRecordsGallery
               scopeKey="ai_video"
-              title="AI 视频工作台"
-              emptyHint="在下方创作栏输入视频提示词与参考图，通过 Google Flow 自动生成并在此实时查看"
+              title="Flow 创作工作台"
+              emptyHint="在下方创作栏自由切换「图片 / 视频」，通过 Google Flow 自动生成并实时预览"
               importButtonLabel="复用参数到创作栏"
               isAiVideo={true}
               jobs={aiVideoJobs}
@@ -4578,11 +4784,12 @@ function MainApp() {
               onViewVideo={setViewingVideo}
               onSaveAsPrompt={handleOpenSaveRecordAsPrompt}
               onImportTask={importAiVideoTaskToComposer}
+              onUseImageForVideo={handleUseFlowImageForVideo}
               isMediaPreviewOpen={Boolean(viewingVideo || viewingImage)}
               renderLegacyList={() => (
                 <div className="space-y-4">
                   <div className="flex justify-between items-center mb-4">
-                    <h2 className="text-xl font-bold text-gray-800">AI 视频记录列表</h2>
+                    <h2 className="text-xl font-bold text-gray-800">Flow 创作记录列表</h2>
                     <div className="flex gap-2">
                       <button
                         onClick={fetchAiVideoJobs}
@@ -4643,7 +4850,7 @@ function MainApp() {
                   {aiVideoJobs.length === 0 && submittingAiVideoJobs.length === 0 ? (
                     <div className="text-center py-12 text-gray-500 bg-white rounded-2xl border border-gray-200 border-dashed">
                       <Film className="w-12 h-12 mx-auto mb-3 text-gray-300" />
-                      <p>暂无 AI 视频生成记录，请在下方创作栏发起生成</p>
+                      <p>暂无 Flow 创作记录，请在下方创作栏切换「图片 / 视频」发起生成</p>
                     </div>
                   ) : (
                     <>
@@ -4657,7 +4864,7 @@ function MainApp() {
                               <div className="flex justify-between items-start mb-4">
                                 <div>
                                   <div className="flex items-center gap-2 mb-1">
-                                    <span className="font-bold text-gray-800">正在提交 AI 视频任务...</span>
+                                    <span className="font-bold text-gray-800">正在提交 Flow 创作任务...</span>
                                     <span className="px-2 py-0.5 rounded text-xs font-bold bg-blue-100 text-blue-600 flex items-center gap-1">
                                       <Clock size={12} className="animate-spin" /> 等待中
                                     </span>
@@ -4669,7 +4876,11 @@ function MainApp() {
                                 {job.tasks.map((t, idx) => (
                                   <div key={idx} className="flex flex-col gap-1 rounded bg-gray-50 p-2 text-sm text-gray-500 sm:flex-row sm:items-baseline sm:gap-2">
                                     <p className="min-w-0 truncate">任务 {idx + 1}: {t.prompt}</p>
-                                    <span className="shrink-0 text-xs">{t.aspectRatio || '9:16'} · 下载 {getFlowDownloadResolution(t.downloadResolution)} · {t.duration || 5}秒</span>
+                                    <span className="shrink-0 text-xs">
+                                      {t.mediaType === 'image'
+                                        ? `图片 · ${getFlowImageAspectRatio(t.aspectRatio)} · 思考 ${FLOW_IMAGE_THINKING_LABELS[getFlowImageThinkingLevel(t.thinkingLevel)]} · x${normalizeFlowImageOutputCount(t.count)} · 下载 ${getFlowImageDownloadResolution(t.imageDownloadResolution)}`
+                                        : `视频 · ${t.aspectRatio || '9:16'} · 下载 ${getFlowDownloadResolution(t.downloadResolution)} · ${t.duration || 5}秒`}
+                                    </span>
                                   </div>
                                 ))}
                               </div>
@@ -4714,6 +4925,7 @@ function MainApp() {
                                     onViewImage={setViewingImage}
                                     onViewVideo={setViewingVideo}
                                     onImportTask={importAiVideoTaskToComposer}
+                                    onUseImageForVideo={handleUseFlowImageForVideo}
                                     galleryUpdateToken={galleryUpdateToken}
                                   />
                                 ))}
@@ -4744,6 +4956,7 @@ function MainApp() {
                             onViewImage={setViewingImage}
                             onViewVideo={setViewingVideo}
                             onImportTask={importAiVideoTaskToComposer}
+                            onUseImageForVideo={handleUseFlowImageForVideo}
                             galleryUpdateToken={galleryUpdateToken}
                           />
                         ))
@@ -4775,8 +4988,8 @@ function MainApp() {
               setShowGalleryPicker(true);
             }}
             onViewImage={setViewingImage}
-            templates={aiVideoTemplates}
-            onOpenPromptPicker={() => setPromptPickerType('ai_video')}
+            templates={activeFlowIsImage ? templates : aiVideoTemplates}
+            onOpenPromptPicker={() => setPromptPickerType(activeFlowIsImage ? 'image' : 'ai_video')}
             onOpenPromptLibrary={() => setActiveTab('prompt_library')}
             isRecording={isRecording}
             onStartRecording={startRecording}

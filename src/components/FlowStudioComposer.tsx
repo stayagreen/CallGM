@@ -5,6 +5,7 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  Film,
   History,
   Image as ImageIcon,
   Layers,
@@ -20,8 +21,21 @@ import {
 } from 'lucide-react';
 import {
   FLOW_DOWNLOAD_RESOLUTIONS,
+  FLOW_IMAGE_ASPECT_RATIOS,
+  FLOW_IMAGE_DOWNLOAD_RESOLUTIONS,
+  FLOW_IMAGE_OUTPUT_COUNTS,
+  FLOW_IMAGE_THINKING_LABELS,
+  FLOW_IMAGE_THINKING_LEVELS,
   getFlowDownloadResolution,
+  getFlowImageAspectRatio,
+  getFlowImageDownloadResolution,
+  getFlowImageThinkingLevel,
+  normalizeFlowImageOutputCount,
   type FlowDownloadResolution,
+  type FlowImageAspectRatio,
+  type FlowImageDownloadResolution,
+  type FlowImageThinkingLevel,
+  type FlowMediaType,
 } from '../lib/flowVideoDownload';
 import type { PromptTemplate } from '../types/promptLibrary';
 
@@ -32,10 +46,13 @@ export interface ComposerTaskItem {
   count: number;
   download: boolean;
   executor?: 'js' | 'cdp';
-  aspectRatio?: '16:9' | '9:16';
+  mediaType?: FlowMediaType;
+  aspectRatio?: FlowImageAspectRatio;
   resolution?: '360p' | '720p';
   downloadResolution?: FlowDownloadResolution;
   duration?: number;
+  thinkingLevel?: FlowImageThinkingLevel;
+  imageDownloadResolution?: FlowImageDownloadResolution;
 }
 
 export interface PoolSummaryLite {
@@ -158,12 +175,35 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
   const activeTask = tasks.find((t) => t.id === activeTaskId) || tasks[0];
   const validTasksCount = tasks.filter((t) => t.prompt.trim().length > 0).length;
   const isAiVideo = mode === 'ai_video';
+  const isFlowImage = isAiVideo && activeTask?.mediaType === 'image';
   const effectiveAiTarget: 'pool' | 'local' | 'server' =
     aiVideoExecutionTarget === 'server' && isAdmin
       ? 'server'
       : aiVideoExecutionTarget === 'local'
         ? 'local'
         : 'pool';
+
+  const handleSwitchFlowMediaType = (nextMediaType: FlowMediaType) => {
+    if (!isAiVideo) return;
+    if (nextMediaType === 'image') {
+      onUpdateTask({
+        mediaType: 'image',
+        aspectRatio: getFlowImageAspectRatio(activeTask?.aspectRatio),
+        thinkingLevel: getFlowImageThinkingLevel(activeTask?.thinkingLevel),
+        imageDownloadResolution: getFlowImageDownloadResolution(activeTask?.imageDownloadResolution),
+        count: normalizeFlowImageOutputCount(activeTask?.count),
+      });
+    } else {
+      const videoRatio: '16:9' | '9:16' = activeTask?.aspectRatio === '16:9' ? '16:9' : '9:16';
+      onUpdateTask({
+        mediaType: 'video',
+        aspectRatio: videoRatio,
+        resolution: activeTask?.resolution === '360p' ? '360p' : '720p',
+        downloadResolution: getFlowDownloadResolution(activeTask?.downloadResolution),
+        duration: Math.max(3, Math.min(15, Number(activeTask?.duration) || 5)),
+      });
+    }
+  };
 
   const [countDraft, setCountDraft] = useState<string>(String(activeTask?.count || 1));
 
@@ -353,9 +393,11 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
               <div className="text-sm text-slate-700 group-hover:text-slate-900 truncate">
                 {activeTask?.prompt?.trim()
                   ? activeTask.prompt.trim()
-                  : isAiVideo
-                    ? '输入 AI 视频提示词，开始创作...'
-                    : '输入 AI 生图提示词，开始创作...'}
+                  : isFlowImage
+                    ? '输入 Flow 生图提示词，开始创作...'
+                    : isAiVideo
+                      ? '输入 Flow 视频提示词，开始创作...'
+                      : '输入 AI 生图提示词，开始创作...'}
               </div>
               <div className="text-[11px] text-slate-400 flex items-center gap-2 tabular-nums">
                 {activeTask && activeTask.images.length > 0 && (
@@ -547,23 +589,48 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
 
           {isAiVideo ? (
             <>
-              {/* Download Resolution */}
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-xs text-slate-600 font-medium">下载清晰度</span>
-                <select
-                  value={getFlowDownloadResolution(activeTask?.downloadResolution)}
-                  onChange={(e) =>
-                    onUpdateTask({ downloadResolution: getFlowDownloadResolution(e.target.value) })
-                  }
-                  className="px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:border-blue-500"
-                >
-                  {FLOW_DOWNLOAD_RESOLUTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt === '270p' ? '270p（无声）' : opt}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {/* Download Resolution (Image 1K/2K/4K vs Video 270p/720p/1080p/4K) */}
+              {isFlowImage ? (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-slate-600 font-medium">图片下载清晰度</span>
+                  <div className="inline-flex p-0.5 bg-slate-100 rounded-lg gap-0.5">
+                    {FLOW_IMAGE_DOWNLOAD_RESOLUTIONS.map((opt) => {
+                      const active = getFlowImageDownloadResolution(activeTask?.imageDownloadResolution) === opt;
+                      return (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={() => onUpdateTask({ imageDownloadResolution: opt })}
+                          className={`px-2.5 py-1 text-xs font-semibold rounded-md transition cursor-pointer tabular-nums ${
+                            active
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-slate-600 font-medium">下载清晰度</span>
+                  <select
+                    value={getFlowDownloadResolution(activeTask?.downloadResolution)}
+                    onChange={(e) =>
+                      onUpdateTask({ downloadResolution: getFlowDownloadResolution(e.target.value) })
+                    }
+                    className="px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:border-blue-500"
+                  >
+                    {FLOW_DOWNLOAD_RESOLUTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt === '270p' ? '270p（无声）' : opt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Execution Target */}
               <div className="space-y-1.5">
@@ -769,6 +836,7 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                 >
                   <span className="tabular-nums">
                     #{idx + 1}
+                    {isAiVideo ? (t.mediaType === 'image' ? ' 图' : ' 视') : ''}
                     {hasContent ? ` · ${t.prompt.trim().slice(0, 8)}` : ''}
                   </span>
                   <button
@@ -843,9 +911,11 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
               }
             }}
             placeholder={
-              isAiVideo
-                ? '描述画面、镜头运动与动作细节...（支持 Ctrl+V 直接粘贴参考图 · Ctrl+Enter 立即生成）'
-                : '输入生图提示词...（支持 Ctrl+V 直接粘贴参考图 · Ctrl+Enter 立即生成）'
+              isFlowImage
+                ? '描述画面内容、构图与光影风格...（支持 Ctrl+V 直接粘贴参考图 · Ctrl+Enter 立即生成）'
+                : isAiVideo
+                  ? '描述画面、镜头运动与动作细节...（支持 Ctrl+V 直接粘贴参考图 · Ctrl+Enter 立即生成）'
+                  : '输入生图提示词...（支持 Ctrl+V 直接粘贴参考图 · Ctrl+Enter 立即生成）'
             }
             className="w-full pr-10 text-sm text-slate-900 placeholder:text-slate-400 bg-transparent resize-none outline-none leading-relaxed max-h-32 overflow-y-auto"
           />
@@ -945,63 +1015,161 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
             </button>
           </div>
 
-          {/* Right: Inline Parameters + Dispatch Popover + Submit CTA */}
+          {/* Right: Flow Mode Toggle + Inline Parameters + Dispatch Popover + Submit CTA */}
           <div className="flex flex-wrap items-center gap-1.5 ml-auto">
             {isAiVideo ? (
               <>
-                <select
-                  aria-label="画幅比例"
-                  value={activeTask?.aspectRatio || '9:16'}
-                  onChange={(e) =>
-                    onUpdateTask({ aspectRatio: e.target.value as '16:9' | '9:16' })
-                  }
-                  className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
-                >
-                  <option value="9:16">9:16 竖屏</option>
-                  <option value="16:9">16:9 横屏</option>
-                </select>
+                {/* Minimal Flow 图片 / 视频 Segmented Switch */}
+                <div className="inline-flex items-center p-0.5 bg-slate-200/80 rounded-lg" role="group" aria-label="Flow 创作模式">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchFlowMediaType('image')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                      isFlowImage
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <ImageIcon size={12} />
+                    <span>图片</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchFlowMediaType('video')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                      !isFlowImage
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Film size={12} />
+                    <span>视频</span>
+                  </button>
+                </div>
 
-                <select
-                  aria-label="生成时长"
-                  value={activeTask?.duration || 5}
-                  onChange={(e) =>
-                    onUpdateTask({ duration: Math.max(3, Math.min(15, parseInt(e.target.value, 10) || 5)) })
-                  }
-                  className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
-                >
-                  {DURATION_OPTIONS.map((sec) => (
-                    <option key={sec} value={sec}>
-                      {sec}秒
-                    </option>
-                  ))}
-                </select>
+                {isFlowImage ? (
+                  <>
+                    {/* 5 Aspect Ratios (16:9 / 4:3 / 1:1 / 3:4 / 9:16) */}
+                    <select
+                      aria-label="生图画幅比例"
+                      value={getFlowImageAspectRatio(activeTask?.aspectRatio)}
+                      onChange={(e) =>
+                        onUpdateTask({ aspectRatio: getFlowImageAspectRatio(e.target.value) })
+                      }
+                      className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
+                    >
+                      {FLOW_IMAGE_ASPECT_RATIOS.map((ratio) => (
+                        <option key={ratio} value={ratio}>
+                          {ratio}
+                        </option>
+                      ))}
+                    </select>
 
-                <select
-                  aria-label="生成分辨率"
-                  value={activeTask?.resolution || '720p'}
-                  onChange={(e) =>
-                    onUpdateTask({ resolution: e.target.value as '360p' | '720p' })
-                  }
-                  className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
-                >
-                  <option value="720p">720p</option>
-                  <option value="360p">360p</option>
-                </select>
+                    {/* Thinking Level (低 / 中 / 高) */}
+                    <div
+                      className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg"
+                      title="思考等级（低 / 中 / 高）"
+                    >
+                      {FLOW_IMAGE_THINKING_LEVELS.map((lvl) => {
+                        const active = getFlowImageThinkingLevel(activeTask?.thinkingLevel) === lvl;
+                        return (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => onUpdateTask({ thinkingLevel: lvl })}
+                            className={`px-2 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                              active
+                                ? 'bg-slate-900 text-white shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {FLOW_IMAGE_THINKING_LABELS[lvl]}
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                <label
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg"
-                  title="每条任务重复生成次数"
-                >
-                  <span>×</span>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={countDraft}
-                    onChange={(e) => handleCountDraftChange(e.target.value)}
-                    onBlur={handleCountDraftBlur}
-                    className="w-8 text-center font-mono font-semibold text-slate-800 outline-none tabular-nums"
-                  />
-                </label>
+                    {/* Output Count (x1 / x2 / x3 / x4) */}
+                    <div
+                      className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-lg tabular-nums"
+                      title="单次出图数量"
+                    >
+                      {FLOW_IMAGE_OUTPUT_COUNTS.map((cnt) => {
+                        const active = normalizeFlowImageOutputCount(activeTask?.count) === cnt;
+                        return (
+                          <button
+                            key={cnt}
+                            type="button"
+                            onClick={() => onUpdateTask({ count: cnt })}
+                            className={`px-2 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                              active
+                                ? 'bg-slate-900 text-white shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            x{cnt}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <select
+                      aria-label="画幅比例"
+                      value={activeTask?.aspectRatio === '16:9' ? '16:9' : '9:16'}
+                      onChange={(e) =>
+                        onUpdateTask({ aspectRatio: e.target.value as '16:9' | '9:16' })
+                      }
+                      className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
+                    >
+                      <option value="9:16">9:16 竖屏</option>
+                      <option value="16:9">16:9 横屏</option>
+                    </select>
+
+                    <select
+                      aria-label="生成时长"
+                      value={activeTask?.duration || 5}
+                      onChange={(e) =>
+                        onUpdateTask({ duration: Math.max(3, Math.min(15, parseInt(e.target.value, 10) || 5)) })
+                      }
+                      className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
+                    >
+                      {DURATION_OPTIONS.map((sec) => (
+                        <option key={sec} value={sec}>
+                          {sec}秒
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      aria-label="生成分辨率"
+                      value={activeTask?.resolution || '720p'}
+                      onChange={(e) =>
+                        onUpdateTask({ resolution: e.target.value as '360p' | '720p' })
+                      }
+                      className="px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 cursor-pointer tabular-nums"
+                    >
+                      <option value="720p">720p</option>
+                      <option value="360p">360p</option>
+                    </select>
+
+                    <label
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg"
+                      title="每条任务重复生成次数"
+                    >
+                      <span>×</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={countDraft}
+                        onChange={(e) => handleCountDraftChange(e.target.value)}
+                        onBlur={handleCountDraftBlur}
+                        className="w-8 text-center font-mono font-semibold text-slate-800 outline-none tabular-nums"
+                      />
+                    </label>
+                  </>
+                )}
               </>
             ) : (
               <>
@@ -1058,9 +1226,11 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
                   ? '提交中...'
                   : validTasksCount > 1
                     ? `批量生成 (${validTasksCount})`
-                    : isAiVideo
-                      ? '生成视频'
-                      : '生成图片'}
+                    : isFlowImage
+                      ? '生成图片'
+                      : isAiVideo
+                        ? '生成视频'
+                        : '生成图片'}
               </span>
             </button>
           </div>

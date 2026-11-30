@@ -602,12 +602,21 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                 {
                     serverUrl: currentServerUrl,
                     downloadDirectory,
-                    onVideo: async (file, taskIndex) => {
+                    onVideo: async (file, taskIndex, mediaType) => {
                         if (cancelledFlowJobIds.has(jobId)) return;
+                        const isImage = mediaType === "image" || /^flow_image_/i.test(path.basename(file)) || /\.(png|jpe?g|webp)$/i.test(file);
                         const progress = aiVideoJobProgress.get(jobId);
-                        if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: "正在将电脑上的视频回传服务器…" });
+                        if (progress) {
+                            aiVideoJobProgress.set(jobId, {
+                                ...progress,
+                                message: isImage ? "正在将电脑上的图片回传服务器…" : "正在将电脑上的视频回传服务器…"
+                            });
+                        }
                         const filename = path.basename(file);
-                        const localPath = path.join(videoDownloadDir, String(userId), filename);
+                        const baseDir = isImage ? downloadDir : videoDownloadDir;
+                        const fileDir = path.dirname(file);
+                        const safeSubdir = fileDir && fileDir !== "." ? fileDir : String(userId || 1);
+                        const localPath = path.join(baseDir, safeSubdir, filename);
                         const taskIndexQuery =
                             typeof taskIndex === "number" && Number.isInteger(taskIndex) && taskIndex >= 0
                                 ? `?taskIndex=${encodeURIComponent(String(taskIndex))}`
@@ -630,7 +639,9 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                             uploadedFiles.set(file, remotePath);
                             newlyUploadedCount++;
                         } catch (error) {
-                            message = "有视频未能回传，生成的视频已保存在电脑客户端。";
+                            message = isImage
+                                ? "有图片未能回传，生成的图片已保存在电脑客户端。"
+                                : "有视频未能回传，生成的视频已保存在电脑客户端。";
                             console.error(`[FlowAI] 上传 ${filename} 失败:`, error);
                         }
                     }
@@ -655,10 +666,14 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                     })
                 ));
                 const expected = Math.max(1, parseInt(task.count) || 1);
-                reports.push({ downloadedFiles, status: downloadedFiles.length >= expected ? "completed" : "failed" });
+                const isImageTask = task.mediaType === "image";
+                const subtaskOk =
+                    downloadedFiles.length >= expected ||
+                    (isImageTask && task.status === "completed" && downloadedFiles.length >= 1);
+                reports.push({ downloadedFiles, status: subtaskOk ? "completed" : "failed" });
             });
             if (!message && reports.some(report => report.status === "failed")) {
-                message = "部分视频未能生成，请检查电脑上的 Flow 浏览器。";
+                message = "部分 Flow 作品未能生成，请检查电脑上的 Flow 浏览器。";
             }
         } catch (error) {
             message = error instanceof Error ? error.message : String(error);

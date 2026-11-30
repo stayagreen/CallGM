@@ -171,7 +171,7 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
       : activeTab === 'video_tasks' || activeTab === 'video_records'
         ? '分镜视频'
         : activeTab === 'ai_video_tasks' || activeTab === 'ai_video_records'
-          ? 'AI视频'
+          ? 'Flow 创作'
           : null;
 
   const activeLibraryLabel =
@@ -194,8 +194,8 @@ export const WorkspaceNavBar: React.FC<WorkspaceNavBarProps> = ({
     },
     {
       tab: 'ai_video_tasks',
-      label: 'AI 视频工作台',
-      desc: 'Google Flow 式悬浮创作与成片流',
+      label: 'Flow 创作工作台',
+      desc: 'Google Flow 生图与视频一体化创作流',
       icon: runningAiVideoCount > 0 ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />,
       iconBg: 'bg-indigo-50 text-indigo-600 group-hover/item:bg-indigo-600 group-hover/item:text-white',
       runningCount: runningAiVideoCount,

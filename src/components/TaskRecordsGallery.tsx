@@ -24,10 +24,23 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import { DEFAULT_FLOW_DOWNLOAD_RESOLUTION, type FlowDownloadResolution } from '../lib/flowVideoDownload';
+import {
+  DEFAULT_FLOW_DOWNLOAD_RESOLUTION,
+  FLOW_IMAGE_THINKING_LABELS,
+  getFlowImageAspectRatio,
+  getFlowImageDownloadResolution,
+  getFlowImageThinkingLevel,
+  isFlowImageFilename,
+  type FlowDownloadResolution,
+  type FlowImageAspectRatio,
+  type FlowImageDownloadResolution,
+  type FlowImageThinkingLevel,
+  type FlowMediaType,
+} from '../lib/flowVideoDownload';
 import type { PromptMediaItem, PromptTemplateType } from '../types/promptLibrary';
 
 export interface RecordTask {
@@ -38,10 +51,13 @@ export interface RecordTask {
   download: boolean;
   downloadedFiles?: string[];
   executor?: 'js' | 'cdp';
-  aspectRatio?: '16:9' | '9:16';
+  mediaType?: FlowMediaType;
+  aspectRatio?: FlowImageAspectRatio;
   resolution?: '360p' | '720p';
   downloadResolution?: FlowDownloadResolution;
   duration?: number;
+  thinkingLevel?: FlowImageThinkingLevel;
+  imageDownloadResolution?: FlowImageDownloadResolution;
   status?: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'paused';
 }
 
@@ -89,6 +105,7 @@ interface TaskRecordsGalleryProps {
   onViewImage: (url: string) => void;
   onViewVideo?: (url: string) => void;
   onImportTask?: (task: RecordTask) => void;
+  onUseImageForVideo?: (imageUrl: string) => void;
   onSaveAsPrompt?: (payload: { type: PromptTemplateType; prompt: string; media: PromptMediaItem[] }) => void;
   onImportVideoRenderJob?: (job: RecordJob) => void;
   onBatch4GridImport?: (job: RecordJob) => void;
@@ -101,6 +118,33 @@ interface TaskRecordsGalleryProps {
 }
 
 type StatusFilter = 'all' | 'active' | 'completed' | 'failed';
+type FlowMediaFilter = 'all' | 'video' | 'image';
+
+const isRecordTaskFlowImage = (t?: RecordTask): boolean => {
+  if (!t) return false;
+  if (t.mediaType === 'image') return true;
+  if (Array.isArray(t.downloadedFiles) && t.downloadedFiles.length > 0) {
+    return t.downloadedFiles.every((f) => isFlowImageFilename(f));
+  }
+  return false;
+};
+
+const getJobFlowMediaKind = (job: RecordJob): 'image' | 'video' | 'mixed' => {
+  const tasks = Array.isArray(job.tasks) ? job.tasks : [];
+  if (tasks.length === 0) {
+    const files = Array.isArray(job.resultFiles) ? job.resultFiles : [];
+    if (files.length > 0 && files.every((f) => isFlowImageFilename(f))) return 'image';
+    return 'video';
+  }
+  let hasImage = false;
+  let hasVideo = false;
+  for (const t of tasks) {
+    if (isRecordTaskFlowImage(t)) hasImage = true;
+    else hasVideo = true;
+  }
+  if (hasImage && hasVideo) return 'mixed';
+  return hasImage ? 'image' : 'video';
+};
 
 const formatTimeHHMM = (ts: number): string => {
   const d = new Date(ts);
@@ -236,6 +280,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
   onViewImage,
   onViewVideo,
   onImportTask,
+  onUseImageForVideo,
   onSaveAsPrompt,
   onImportVideoRenderJob,
   onBatch4GridImport,
@@ -258,6 +303,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [mediaFilter, setMediaFilter] = useState<FlowMediaFilter>('all');
   const [userFilter, setUserFilter] = useState<string>('all');
   const [selectMode, setSelectMode] = useState(false);
   const [collapsedDates, setCollapsedDates] = useState<Set<string>>(new Set());
@@ -328,27 +374,36 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
     });
   }, [combinedJobs, isAdmin, userFilter, searchQuery, isVideoRender]);
 
+  const mediaScopedJobs = useMemo(() => {
+    if (!isAiVideo || mediaFilter === 'all') return searchScopedJobs;
+    return searchScopedJobs.filter((j) => {
+      const kind = getJobFlowMediaKind(j);
+      if (mediaFilter === 'image') return kind === 'image' || kind === 'mixed';
+      return kind === 'video' || kind === 'mixed';
+    });
+  }, [searchScopedJobs, isAiVideo, mediaFilter]);
+
   const counts = useMemo(() => {
     let active = 0;
     let completed = 0;
     let failed = 0;
-    for (const j of searchScopedJobs) {
+    for (const j of mediaScopedJobs) {
       if (isJobActive(j.status)) active++;
       else if (j.status === 'completed') completed++;
       else if (isJobFailed(j.status)) failed++;
     }
-    return { all: searchScopedJobs.length, active, completed, failed };
-  }, [searchScopedJobs]);
+    return { all: mediaScopedJobs.length, active, completed, failed };
+  }, [mediaScopedJobs]);
 
   const filteredJobs = useMemo(() => {
-    if (statusFilter === 'all') return searchScopedJobs;
-    return searchScopedJobs.filter((j) => {
+    if (statusFilter === 'all') return mediaScopedJobs;
+    return mediaScopedJobs.filter((j) => {
       if (statusFilter === 'active') return isJobActive(j.status);
       if (statusFilter === 'completed') return j.status === 'completed';
       if (statusFilter === 'failed') return isJobFailed(j.status);
       return true;
     });
-  }, [searchScopedJobs, statusFilter]);
+  }, [mediaScopedJobs, statusFilter]);
 
   // Date-grouped sections (ordered newest date first)
   const dateGroups = useMemo(() => {
@@ -577,44 +632,74 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
           </div>
         </div>
 
-        {/* Status Segmented Tabs + Conditional Multi-Select Action Strip */}
+        {/* Status + Flow Media Segmented Tabs + Conditional Multi-Select Action Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-          <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
-            {(
-              [
-                { key: 'all', label: '全部', count: counts.all },
-                { key: 'active', label: '进行中', count: counts.active },
-                { key: 'completed', label: '已完成', count: counts.completed },
-                { key: 'failed', label: '失败', count: counts.failed },
-              ] as Array<{ key: StatusFilter; label: string; count: number }>
-            ).map((tab) => {
-              const active = statusFilter === tab.key;
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  onClick={() => setStatusFilter(tab.key)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                    active
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                  <span
-                    className={`tabular-nums text-[11px] ${
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { key: 'all', label: '全部', count: counts.all },
+                  { key: 'active', label: '进行中', count: counts.active },
+                  { key: 'completed', label: '已完成', count: counts.completed },
+                  { key: 'failed', label: '失败', count: counts.failed },
+                ] as Array<{ key: StatusFilter; label: string; count: number }>
+              ).map((tab) => {
+                const active = statusFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setStatusFilter(tab.key)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
                       active
-                        ? tab.key === 'failed' && tab.count > 0
-                          ? 'text-rose-600 font-semibold'
-                          : 'text-slate-500'
-                        : 'text-slate-400'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {tab.count}
-                  </span>
-                </button>
-              );
-            })}
+                    <span>{tab.label}</span>
+                    <span
+                      className={`tabular-nums text-[11px] ${
+                        active
+                          ? tab.key === 'failed' && tab.count > 0
+                            ? 'text-rose-600 font-semibold'
+                            : 'text-slate-500'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {isAiVideo && (
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg" role="group" aria-label="按类型筛选">
+                {(
+                  [
+                    { key: 'all', label: '全部作品' },
+                    { key: 'video', label: '视频' },
+                    { key: 'image', label: '图片' },
+                  ] as Array<{ key: FlowMediaFilter; label: string }>
+                ).map((item) => {
+                  const active = mediaFilter === item.key;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setMediaFilter(item.key)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {selectMode && (
@@ -673,7 +758,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
             <ImageIcon className="w-10 h-10 mx-auto mb-2.5 text-slate-300" />
           )}
           <p className="text-sm font-medium text-slate-600">
-            {isAiVideo ? '暂无 AI 视频生成记录' : '暂无任务记录'}
+            {isAiVideo ? '暂无 Flow 创作记录' : '暂无任务记录'}
           </p>
           {emptyHint && (
             <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto px-4">{emptyHint}</p>
@@ -687,6 +772,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
             onClick={() => {
               setSearchQuery('');
               setStatusFilter('all');
+              setMediaFilter('all');
               setUserFilter('all');
             }}
             className="text-xs font-medium text-blue-600 hover:text-blue-700 underline cursor-pointer"
@@ -751,15 +837,21 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                       const paused = job.status === 'paused';
                       const storyboardCount = isVideoRender ? (job.data?.storyboards?.length || 0) : 0;
 
+                      const flowKind = isAiVideo ? getJobFlowMediaKind(job) : 'video';
+                      const firstIsFlowImage = Boolean(
+                        isAiVideo && ((firstFile && isFlowImageFilename(firstFile)) || flowKind === 'image')
+                      );
+
                       let mediaThumbUrl: string | null = null;
                       if (isVideoRender && getCustomCoverSrc) {
                         mediaThumbUrl = getCustomCoverSrc(job) || null;
                       } else if (firstFile) {
-                        if (isAiVideo) {
+                        if (isAiVideo && !firstIsFlowImage) {
                           const cleanVid = firstFile.replace(/^downloads\/videos\//, '');
                           mediaThumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
                         } else {
-                          mediaThumbUrl = `/api/thumbnails/downloads/${firstFile}?t=${galleryUpdateToken}`;
+                          const cleanImg = firstFile.replace(/^downloads\//, '');
+                          mediaThumbUrl = `/api/thumbnails/downloads/${cleanImg}?t=${galleryUpdateToken}`;
                         }
                       }
                       const thumbBroken = mediaThumbUrl ? failedThumbs.has(mediaThumbUrl) : false;
@@ -1031,15 +1123,19 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                             />
                           ) : (
                             <div className="absolute inset-0 bg-gradient-to-b from-slate-700 to-slate-900 flex flex-col items-center justify-center p-2 text-slate-300">
-                              {isAiVideo || isVideoRender ? <Film size={20} /> : <ImageIcon size={20} />}
+                              {(isAiVideo && !firstIsFlowImage) || isVideoRender ? <Film size={20} /> : <ImageIcon size={20} />}
                               <span className="mt-1 text-[10px] text-slate-400">已完成</span>
                             </div>
                           )}
 
-                          {/* Subtle Video Play Affordance (top-right, unboxed) */}
+                          {/* Subtle Video Play / Flow Image Affordance (top-right, unboxed) */}
                           {(isAiVideo || isVideoRender) && !selectMode && (
                             <div className="absolute top-1.5 right-1.5 z-10 w-5 h-5 rounded-full bg-black/45 flex items-center justify-center text-white/95 pointer-events-none">
-                              <Play size={10} className="fill-current ml-0.5" />
+                              {firstIsFlowImage ? (
+                                <ImageIcon size={10} />
+                              ) : (
+                                <Play size={10} className="fill-current ml-0.5" />
+                              )}
                             </div>
                           )}
 
@@ -1413,6 +1509,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         ? activeJob.resultFiles
                         : [];
                   const copyId = `${activeJob.id}_${idx}`;
+                  const isTaskFlowImage = isAiVideo && isRecordTaskFlowImage(t);
 
                   return (
                     <div key={idx} className={idx > 0 ? 'pt-5 mt-5 space-y-3.5' : 'space-y-3.5'}>
@@ -1420,7 +1517,20 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
                           <span className="font-semibold text-slate-800">任务 {idx + 1}</span>
-                          {isAiVideo && (
+                          {isAiVideo && isTaskFlowImage ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-indigo-700 font-medium">Flow 生图</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{getFlowImageAspectRatio(t.aspectRatio)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>思考 {FLOW_IMAGE_THINKING_LABELS[getFlowImageThinkingLevel(t.thinkingLevel)]}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>下载 {getFlowImageDownloadResolution(t.imageDownloadResolution)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>x{t.count || 1}</span>
+                            </>
+                          ) : isAiVideo ? (
                             <>
                               <span aria-hidden="true">·</span>
                               <span>{t.aspectRatio === '9:16' ? '竖屏 9:16' : '横屏 16:9'}</span>
@@ -1430,10 +1540,15 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               <span>下载 {t.downloadResolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}</span>
                               <span aria-hidden="true">·</span>
                               <span>{t.duration || 5} 秒</span>
+                              <span aria-hidden="true">·</span>
+                              <span>循环 {t.count || 1} 次</span>
+                            </>
+                          ) : (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>循环 {t.count || 1} 次</span>
                             </>
                           )}
-                          <span aria-hidden="true">·</span>
-                          <span>循环 {t.count || 1} 次</span>
                           <span aria-hidden="true">·</span>
                           <span
                             className={
@@ -1478,7 +1593,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                 };
 
                                 itemFiles.forEach((f, fIdx) => {
-                                  if (isAiVideo) {
+                                  if (isAiVideo && !isTaskFlowImage && !isFlowImageFilename(f)) {
                                     const cleanVid = f.replace(/^downloads\/videos\//, '').replace(/^\/+/, '');
                                     pushMedia({
                                       id: `rec_vid_${Date.now()}_${fIdx}`,
@@ -1516,7 +1631,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                 });
 
                                 onSaveAsPrompt({
-                                  type: isAiVideo ? 'ai_video' : 'image',
+                                  type: isAiVideo && !isTaskFlowImage ? 'ai_video' : 'image',
                                   prompt: t.prompt,
                                   media: packedMedia,
                                 });
@@ -1541,57 +1656,121 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         </div>
                       </div>
 
-                      {/* For non-AI-video (image tasks), keep prompt above outputs; for AI video, move outputs & ref images up and put prompt at the bottom */}
+                      {/* For non-AI-video (image tasks), keep prompt above outputs; for Flow studio, move outputs & ref images up and put prompt at the bottom */}
                       {!isAiVideo && (
                         <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words bg-slate-50 rounded-xl p-3.5 border border-slate-100">
                           {t.prompt || '（无提示词）'}
                         </p>
                       )}
 
-                      {/* AI Video: Generated Videos first so results are immediately visible */}
+                      {/* Flow Studio: Generated Images or Videos first so results are immediately visible */}
                       {isAiVideo && itemFiles.length > 0 && (
-                        <div>
-                          <p className="text-xs font-medium text-emerald-700 mb-2">
-                            生成的视频 ({itemFiles.length}) · 已自动存入本地视频库
-                          </p>
-                          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
-                            {itemFiles.map((vid, i) => {
-                              const cleanVid = vid.replace(/^downloads\/videos\//, '');
-                              const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
-                              const videoUrl = `/downloads/videos/${cleanVid}`;
-                              return (
-                                <div key={i} className="space-y-1.5">
-                                  <div
-                                    onClick={() => onViewVideo?.(videoUrl)}
-                                    className="aspect-[9/16] rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition relative group cursor-pointer bg-slate-900 flex items-center justify-center"
-                                  >
-                                    <img
-                                      src={thumbUrl}
-                                      alt={`视频 ${i + 1}`}
-                                      referrerPolicy="no-referrer"
-                                      className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition"
-                                      loading="lazy"
-                                      onError={(e) => {
-                                        e.currentTarget.style.display = 'none';
-                                      }}
-                                    />
-                                    <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition flex items-center justify-center">
-                                      <PlayCircle className="text-white drop-shadow" size={34} />
+                        isTaskFlowImage ? (
+                          <div>
+                            <p className="text-xs font-medium text-emerald-700 mb-2">
+                              生成的图片 ({itemFiles.length}) · 已自动存入本地图库
+                            </p>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
+                              {itemFiles.map((img, i) => {
+                                const cleanImg = img.replace(/^\/?downloads\//, '').replace(/^\/+/, '');
+                                const fullImgUrl = `/downloads/${cleanImg}`;
+                                const ratioVal = getFlowImageAspectRatio(t.aspectRatio);
+                                const aspectClass =
+                                  ratioVal === '16:9'
+                                    ? 'aspect-video'
+                                    : ratioVal === '4:3'
+                                      ? 'aspect-[4/3]'
+                                      : ratioVal === '1:1'
+                                        ? 'aspect-square'
+                                        : ratioVal === '3:4'
+                                          ? 'aspect-[3/4]'
+                                          : 'aspect-[9/16]';
+                                return (
+                                  <div key={i} className="space-y-1.5">
+                                    <div
+                                      onClick={() => onViewImage(fullImgUrl)}
+                                      className={`${aspectClass} rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition cursor-pointer bg-slate-100`}
+                                    >
+                                      <img
+                                        src={`/api/thumbnails/downloads/${cleanImg}?t=${galleryUpdateToken}`}
+                                        alt={`成品图片 ${i + 1}`}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-cover"
+                                        loading="lazy"
+                                      />
+                                    </div>
+                                    <div className="flex flex-col gap-1">
+                                      {onUseImageForVideo && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onUseImageForVideo(fullImgUrl);
+                                            setActiveJobId(null);
+                                          }}
+                                          className="w-full py-1.5 px-2 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition flex items-center justify-center gap-1 cursor-pointer"
+                                        >
+                                          <Sparkles size={12} /> 一键转视频
+                                        </button>
+                                      )}
+                                      <a
+                                        href={fullImgUrl}
+                                        download
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="w-full py-1 px-2 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition flex items-center justify-center gap-1"
+                                      >
+                                        <Download size={11} /> 下载原图
+                                      </a>
                                     </div>
                                   </div>
-                                  <a
-                                    href={`/api/video/download-apple?videoPath=${encodeURIComponent(cleanVid)}`}
-                                    download
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="w-full py-1.5 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition flex items-center justify-center gap-1"
-                                  >
-                                    <Download size={12} /> 下载视频
-                                  </a>
-                                </div>
-                              );
-                            })}
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
+                        ) : (
+                          <div>
+                            <p className="text-xs font-medium text-emerald-700 mb-2">
+                              生成的视频 ({itemFiles.length}) · 已自动存入本地视频库
+                            </p>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
+                              {itemFiles.map((vid, i) => {
+                                const cleanVid = vid.replace(/^downloads\/videos\//, '');
+                                const thumbUrl = `/api/thumbnails/videos/${cleanVid.replace(/\.[^/.]+$/, '.jpg')}?t=${galleryUpdateToken}`;
+                                const videoUrl = `/downloads/videos/${cleanVid}`;
+                                return (
+                                  <div key={i} className="space-y-1.5">
+                                    <div
+                                      onClick={() => onViewVideo?.(videoUrl)}
+                                      className="aspect-[9/16] rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 transition relative group cursor-pointer bg-slate-900 flex items-center justify-center"
+                                    >
+                                      <img
+                                        src={thumbUrl}
+                                        alt={`视频 ${i + 1}`}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-cover opacity-90 group-hover:opacity-100 transition"
+                                        loading="lazy"
+                                        onError={(e) => {
+                                          e.currentTarget.style.display = 'none';
+                                        }}
+                                      />
+                                      <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition flex items-center justify-center">
+                                        <PlayCircle className="text-white drop-shadow" size={34} />
+                                      </div>
+                                    </div>
+                                    <a
+                                      href={`/api/video/download-apple?videoPath=${encodeURIComponent(cleanVid)}`}
+                                      download
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-full py-1.5 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition flex items-center justify-center gap-1"
+                                    >
+                                      <Download size={12} /> 下载视频
+                                    </a>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )
                       )}
 
                       {/* Reference Images */}

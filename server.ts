@@ -12,7 +12,13 @@ import sharp from "sharp";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import session from "express-session";
 import { checkAccess, getUserStoragePath } from "./src/lib/auth-security.js";
-import { getFlowDownloadResolution } from "./src/lib/flowVideoDownload.js";
+import {
+  getFlowDownloadResolution,
+  getFlowImageAspectRatio,
+  getFlowImageDownloadResolution,
+  getFlowImageThinkingLevel,
+  normalizeFlowImageOutputCount,
+} from "./src/lib/flowVideoDownload.js";
 import { normalizeSelfHealConfig, sanitizePoolGroup } from "./src/lib/flowPoolErrorClassifier.js";
 import bcrypt from "bcryptjs";
 import db from "./src/db/db.js";
@@ -1054,7 +1060,7 @@ async function startServer() {
   const videoHistoryDir = path.join(videoTaskDir, "history");
   const videoDownloadDir = path.join(__dirname, "download", "videos");
   const videoThumbDir = path.join(__dirname, "thumbnails", "videos");
-  registerAiVideoWorkerRoutes(app, videoDownloadDir, videoThumbDir);
+  registerAiVideoWorkerRoutes(app, videoDownloadDir, videoThumbDir, downloadDir);
   const bgmDir = path.join(__dirname, "bgm");
   
   const tempZipsDir = path.join(uploadsDir, "temp_zips");
@@ -2056,7 +2062,16 @@ async function startServer() {
     if (!fs.existsSync(userUploadsDir)) fs.mkdirSync(userUploadsDir, { recursive: true });
 
     tasks.forEach((task: any) => {
-      task.downloadResolution = getFlowDownloadResolution(task.downloadResolution);
+      if (task.mediaType === 'image') {
+        task.mediaType = 'image';
+        task.aspectRatio = getFlowImageAspectRatio(task.aspectRatio);
+        task.thinkingLevel = getFlowImageThinkingLevel(task.thinkingLevel);
+        task.imageDownloadResolution = getFlowImageDownloadResolution(task.imageDownloadResolution);
+        task.count = normalizeFlowImageOutputCount(task.count);
+      } else {
+        task.mediaType = 'video';
+        task.downloadResolution = getFlowDownloadResolution(task.downloadResolution);
+      }
       if (task.images && Array.isArray(task.images)) {
         task.images = task.images.map((img: string) => {
           if (img.startsWith('data:image')) {

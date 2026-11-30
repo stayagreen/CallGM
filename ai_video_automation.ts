@@ -9,8 +9,22 @@ import { randomUUID } from 'crypto';
 import CDP from 'chrome-remote-interface';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import db from './src/db/db.js';
-import { ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig, jobProgress, restartControlledFlowBrowser } from './automation.js';
-import { getFlowDownloadResolution, matchesFlowDownloadOption, type FlowDownloadResolution } from './src/lib/flowVideoDownload.js';
+import { downloadDir, ensureBrowserLaunched, FLOW_CHROME_PORT, getAutomationConfig, jobProgress, restartControlledFlowBrowser } from './automation.js';
+import {
+  getFlowDownloadResolution,
+  getFlowImageAspectRatio,
+  getFlowImageDownloadResolution,
+  getFlowImageThinkingLevel,
+  isFlowImageFilename,
+  matchesFlowDownloadOption,
+  matchesFlowImageDownloadOption,
+  normalizeFlowImageOutputCount,
+  type FlowDownloadResolution,
+  type FlowImageAspectRatio,
+  type FlowImageDownloadResolution,
+  type FlowImageThinkingLevel,
+  type FlowMediaType,
+} from './src/lib/flowVideoDownload.js';
 import {
   classifyFlowError,
   isCdpOrBrowserCrashError,
@@ -69,7 +83,7 @@ interface RectBox {
 interface WorkerFlowOptions {
   serverUrl: string;
   downloadDirectory: string;
-  onVideo: (file: string, taskIndex?: number) => Promise<void>;
+  onVideo: (file: string, taskIndex?: number, mediaType?: FlowMediaType) => Promise<void>;
 }
 
 async function moveTo(Input: any, rect: RectBox) {
@@ -496,6 +510,52 @@ function validateDownloadedMediaFile(
   return { valid: false, ext: '.mp4', size: stat.size, reason: `未知媒体文件头 (${header.subarray(0, 8).toString('hex')})` };
 }
 
+function validateDownloadedImageFile(filePath: string): { valid: boolean; ext: string; size: number; reason?: string } {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { valid: false, ext: '.png', size: 0, reason: '文件不存在' };
+  }
+  if (stat.size < 2048) {
+    return { valid: false, ext: '.png', size: stat.size, reason: `图片文件过小 (${stat.size} B)` };
+  }
+
+  const header = Buffer.alloc(16);
+  const fd = fs.openSync(filePath, 'r');
+  let bytesRead = 0;
+  try {
+    bytesRead = fs.readSync(fd, header, 0, 16, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (bytesRead < 12) {
+    return { valid: false, ext: '.png', size: stat.size, reason: '图片文件头不完整' };
+  }
+
+  const textHead = header.toString('utf8', 0, Math.min(bytesRead, 16)).trimStart().toLowerCase();
+  if (textHead.startsWith('<!doctype') || textHead.startsWith('<html') || textHead.startsWith('<?xml') || textHead.startsWith('{')) {
+    return { valid: false, ext: '.png', size: stat.size, reason: '返回内容为网页或 JSON 而非图片' };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
+    header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a
+  ) {
+    return { valid: true, ext: '.png', size: stat.size };
+  }
+  // JPEG: FF D8 FF
+  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return { valid: true, ext: '.jpg', size: stat.size };
+  }
+  // WebP: RIFF....WEBP
+  if (header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP') {
+    return { valid: true, ext: '.webp', size: stat.size };
+  }
+  return { valid: false, ext: '.png', size: stat.size, reason: `未知图片文件头 (${header.subarray(0, 8).toString('hex')})` };
+}
+
 /**
  * 在浏览器上下文内通过 fetch + 分片流式读取下载直链（自动复用 Chrome Cookie、TLS 与代理，并支持 blob: URL）
  */
@@ -749,6 +809,52 @@ async function downloadFlowMediaDirectly(
   }
 }
 
+async function downloadFlowImageDirectly(
+  client: any,
+  url: string,
+  userImageDir: string,
+  checkCancel?: () => void
+): Promise<string> {
+  if (!fs.existsSync(userImageDir)) {
+    fs.mkdirSync(userImageDir, { recursive: true });
+  }
+  const tempPartPath = path.join(userImageDir, `.tmp_img_${randomUUID().slice(0, 8)}.part`);
+  try {
+    try {
+      await downloadUrlViaBrowserContext(client.Runtime, url, tempPartPath, checkCancel);
+    } catch (err: any) {
+      if (err?.message === 'CANCELLED') throw err;
+      const browserErr = err?.message || String(err);
+      await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+      if (!/^https?:\/\//i.test(url)) {
+        throw new Error(`浏览器图片直链拉取失败: ${browserErr}`);
+      }
+      console.log(`[FlowAI-生图直链] 浏览器上下文 fetch 受限 (${browserErr})，切换 Node 携带 Cookie 拉取...`);
+      await downloadUrlViaNodeWithCookies(client, url, tempPartPath, checkCancel);
+    }
+
+    const check = validateDownloadedImageFile(tempPartPath);
+    if (!check.valid) {
+      throw new Error(`图片直链校验失败 (${check.reason || '非有效图片'})`);
+    }
+
+    const targetFilename = `flow_image_${Date.now()}_${randomInt(100, 999)}${check.ext}`;
+    const targetPath = path.join(userImageDir, targetFilename);
+    try {
+      fs.renameSync(tempPartPath, targetPath);
+    } catch {
+      fs.copyFileSync(tempPartPath, targetPath);
+      await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+    }
+
+    console.log(`[FlowAI-生图直链] ✅ Flow 图片直链已落盘 (${(check.size / 1024).toFixed(0)} KB): ${targetFilename}`);
+    return targetFilename;
+  } catch (err) {
+    await fs.promises.rm(tempPartPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 /**
  * 关闭页面上可能残存的 CDK 浮层遮罩
  */
@@ -834,6 +940,84 @@ export async function activateFlowDownloadOption(Runtime: any, Input: any, resol
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   throw new Error(`Flow 未提供可用的 ${resolution} 下载选项，请检查模型和账号权限`);
+}
+
+export async function activateFlowImageDownloadOption(
+  Runtime: any,
+  Input: any,
+  resolution: FlowImageDownloadResolution,
+  checkCancel: () => void
+): Promise<{ triggered: boolean; label: string }> {
+  const fallbackOrder: FlowImageDownloadResolution[] =
+    resolution === '4K' ? ['4K', '2K', '1K'] : resolution === '2K' ? ['2K', '1K', '4K'] : ['1K', '2K', '4K'];
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    checkCancel();
+    const response = await Runtime.evaluate({
+      expression: `(${flowDownloadMenuItems}).map(({ item, label }) => {
+        const r = item.getBoundingClientRect();
+        return { label, rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height } };
+      })`,
+      returnByValue: true
+    });
+    const entries: Array<{ label: string; rect: RectBox }> = response.result?.value || [];
+
+    // 若点击「下载」后菜单直接关闭且无二级分辨率选项，说明 Flow 已直接开始下载
+    if (entries.length === 0 && attempt >= 2) {
+      return { triggered: true, label: 'direct-download' };
+    }
+
+    let matched = entries.find(entry => matchesFlowImageDownloadOption(entry.label, resolution));
+    if (!matched && attempt >= 5) {
+      for (const altRes of fallbackOrder) {
+        matched = entries.find(entry => matchesFlowImageDownloadOption(entry.label, altRes));
+        if (matched) break;
+      }
+      if (!matched) {
+        matched = entries.find(entry => /(?:original|原图|原始|full|png|jpeg|jpg|download|下载|下載)/i.test(entry.label));
+      }
+    }
+
+    if (matched) {
+      checkCancel();
+      if (matched.rect && (matched.rect.width || 0) > 0 && (matched.rect.height || 0) > 0) {
+        await click(Input, matched.rect);
+        await new Promise(resolve => setTimeout(resolve, 260));
+        const stillOpenRes = await Runtime.evaluate({
+          expression: `(${flowDownloadMenuItems}).some(entry => entry.label === ${JSON.stringify(matched.label)})`,
+          returnByValue: true
+        });
+        if (!stillOpenRes.result?.value) {
+          return { triggered: true, label: matched.label };
+        }
+      }
+      const selection = await Runtime.evaluate({
+        expression: `(() => {
+          const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(matched.label)});
+          if (!match) return null;
+          const { item } = match;
+          if (item.matches('button, a[href]')) {
+            item.focus({ preventScroll: true });
+            if (item.isConnected && document.activeElement === item) return 'focused';
+            if (!item.isConnected || item.checkVisibility?.({ visibilityProperty: true }) === false) return null;
+          }
+          item.click();
+          return 'clicked';
+        })()`,
+        returnByValue: true,
+        userGesture: true
+      });
+      if (selection.result?.value === 'focused') {
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+        await Input.dispatchKeyEvent({ type: 'keyDown', text: '\r', unmodifiedText: '\r', ...enter });
+        await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
+        return { triggered: true, label: matched.label };
+      }
+      if (selection.result?.value === 'clicked') return { triggered: true, label: matched.label };
+    }
+    await new Promise(resolve => setTimeout(resolve, 220));
+  }
+  return { triggered: false, label: '' };
 }
 
 async function checkFlowVerification(Runtime: any) {
@@ -1079,7 +1263,8 @@ async function configureFlowVideoSettings(
     }
   };
 
-  // 2. 切换至「视频」模式 (图标名固定为 videocam，兼容中英文)
+  // 2. 切换至「视频」模式 (图标名固定为 videocam，同时兼容中英文文案，确保从生图模式切回视频模式稳定生效)
+  await selectToggleByKeyword('videocam', '视频');
   await selectToggleByKeyword('videocam', 'Video');
 
   // 3. 切换视频类型为「素材 / Ingredients」(图标名固定为 chrome_extension)
@@ -1134,6 +1319,137 @@ async function configureFlowVideoSettings(
   await selectToggleByKeyword('x1');
 
   // 8. 关闭设置浮层
+  await closeOverlayIfPresent(Runtime, Input);
+}
+
+/**
+ * 打开设置浮层并配置 Flow 生图参数：
+ * 图片模式(image)、宽高比(16:9 / 4:3 / 1:1 / 3:4 / 9:16)、思考等级(低/中/高)、单次输出数量(x1~x4)
+ * 注意：生图模型固定保留 Flow 默认值（Nano Banana 2.1），绝不修改模型下拉框。
+ */
+async function configureFlowImageSettings(
+  Runtime: any,
+  Input: any,
+  options: { aspectRatio: FlowImageAspectRatio; thinkingLevel: FlowImageThinkingLevel; outputCount: number },
+  checkCancel: () => void
+) {
+  checkCancel();
+  await closeOverlayIfPresent(Runtime, Input);
+
+  const triggerRes = await Runtime.evaluate({
+    expression: `(() => {
+      const btn = document.querySelector('.settings-trigger-button');
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+    })()`,
+    returnByValue: true
+  });
+
+  if (!triggerRes.result?.value) {
+    throw new Error('找不到 Flow 参数设置触发按钮 (.settings-trigger-button)');
+  }
+
+  await click(Input, triggerRes.result.value);
+  await new Promise(r => setTimeout(r, randomInt(750, 1200)));
+
+  const selectToggleByPredicate = async (predicateJs: string) => {
+    checkCancel();
+    const toggleRes = await Runtime.evaluate({
+      expression: `(() => {
+        const toggles = Array.from(document.querySelectorAll('.cdk-overlay-container mat-button-toggle'));
+        const matcher = (${predicateJs});
+        const target = toggles.find(t => {
+          const rawTxt = (t.innerText || '').replace(/\\s+/g, ' ').trim();
+          const aria = (t.getAttribute('aria-label') || t.querySelector('button')?.getAttribute('aria-label') || '').trim();
+          const iconTxt = Array.from(t.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined'))
+            .map(el => (el.textContent || '').trim()).join(' ');
+          return matcher(rawTxt, aria, iconTxt);
+        });
+        if (!target) return { found: false };
+        const isChecked = target.classList.contains('mat-button-toggle-checked') ||
+          target.querySelector('button')?.getAttribute('aria-checked') === 'true' ||
+          target.querySelector('button')?.getAttribute('aria-pressed') === 'true';
+        if (isChecked) return { found: true, alreadyChecked: true };
+        const btn = target.querySelector('button[role="radio"], button') || target;
+        const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return { found: false };
+        return {
+          found: true,
+          alreadyChecked: false,
+          rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
+        };
+      })()`,
+      returnByValue: true
+    });
+
+    const info = toggleRes.result?.value;
+    if (info?.found && !info.alreadyChecked && info.rect) {
+      await click(Input, info.rect);
+      await new Promise(r => setTimeout(r, randomInt(500, 850)));
+    }
+    return Boolean(info?.found);
+  };
+
+  // 1. 切换至「图片」模式（匹配 图片 / Image / image 图标，显式排除 videocam / 视频 / Video）
+  await selectToggleByPredicate(`(txt, aria, icon) => {
+    const combined = (txt + ' ' + aria + ' ' + icon).toLowerCase();
+    if (combined.includes('videocam') || combined.includes('视频') || combined.includes('影片') || /\\bvideo\\b/.test(combined)) return false;
+    return /(?:^|\\s)(?:图片|圖片|图像|圖像|image|photo)(?:$|\\s)/i.test(combined) ||
+      icon.toLowerCase().includes('image') ||
+      txt.includes('图片') || txt.includes('圖片');
+  }`);
+
+  // 2. 选择宽高比 (16:9 / 4:3 / 1:1 / 3:4 / 9:16)
+  // 优先精确匹配比例文本（避免 16:9 与 4:3 共用 crop_landscape 图标时误点 16:9），未命中时再按图标名兜底
+  const ratio = getFlowImageAspectRatio(options.aspectRatio);
+  const ratioExactMatched = await selectToggleByPredicate(`(txt, aria) => {
+    const target = ${JSON.stringify(ratio)};
+    const clean = (txt + ' ' + aria).replace(/\\s+/g, ' ').trim();
+    return new RegExp('(^|[^0-9])' + target.replace(':', '\\\\s*[:：]\\\\s*') + '($|[^0-9])').test(clean);
+  }`);
+  if (!ratioExactMatched) {
+    const ratioIconMap: Record<FlowImageAspectRatio, string[]> = {
+      '16:9': ['crop_16_9'],
+      '4:3': ['crop_3_2', 'crop_landscape'],
+      '1:1': ['crop_square'],
+      '3:4': ['crop_5_4', 'crop_portrait'],
+      '9:16': ['crop_9_16'],
+    };
+    const ratioTokens = ratioIconMap[ratio];
+    await selectToggleByPredicate(`(txt, aria, icon) => {
+      const tokens = ${JSON.stringify(ratioTokens)};
+      const combined = (txt + ' ' + aria + ' ' + icon).toLowerCase();
+      return tokens.some(tok => combined.includes(tok.toLowerCase()));
+    }`);
+  }
+
+  // 3. 模型固定不修改（保留 Flow 默认模型 Nano Banana 2.1）
+
+  // 4. 选择思考等级 (低 / 中 / 高)
+  const level = getFlowImageThinkingLevel(options.thinkingLevel);
+  const levelAliases: Record<FlowImageThinkingLevel, string[]> = {
+    low: ['低', 'low'],
+    medium: ['中', 'medium', 'med'],
+    high: ['高', 'high'],
+  };
+  const targetLevels = levelAliases[level];
+  await selectToggleByPredicate(`(txt, aria) => {
+    const clean = txt.replace(/\\s+/g, ' ').trim().toLowerCase();
+    const cleanAria = aria.replace(/\\s+/g, ' ').trim().toLowerCase();
+    const aliases = ${JSON.stringify(targetLevels)};
+    return aliases.some(a => clean === a || cleanAria === a || new RegExp('(^|\\\\s)' + a + '($|\\\\s)', 'i').test(clean));
+  }`);
+
+  // 5. 设置单次输出数量 (x1 / x2 / x3 / x4)
+  const outputCount = normalizeFlowImageOutputCount(options.outputCount);
+  const countToken = `x${outputCount}`;
+  await selectToggleByPredicate(`(txt, aria) => {
+    const clean = (txt + ' ' + aria).replace(/\\s+/g, ' ').trim().toLowerCase();
+    return clean === ${JSON.stringify(countToken)} || new RegExp('(^|\\\\s)' + ${JSON.stringify(countToken)} + '($|\\\\s)', 'i').test(clean);
+  }`);
+
+  // 6. 关闭设置浮层
   await closeOverlayIfPresent(Runtime, Input);
 }
 
@@ -1487,16 +1803,31 @@ class DynamicSemaphore {
 
 interface FlowMultiCardRegistryHandle {
   ping: () => Promise<boolean>;
-  beginSubmission: (slotId: string) => Promise<{ beforeCount: number }>;
-  claimNewCard: (slotId: string, apiTokens?: string[]) => Promise<{ claimed: boolean; immediateFailure?: string | null; toastError?: string | null }>;
+  beginSubmission: (slotId: string, mode?: FlowMediaType, expectedCount?: number) => Promise<{ beforeCount: number }>;
+  claimNewCard: (
+    slotId: string,
+    apiTokens?: string[],
+    mode?: FlowMediaType,
+    expectedCount?: number,
+    allowPartial?: boolean
+  ) => Promise<{ claimed: boolean; claimedCount?: number; immediateFailure?: string | null; toastError?: string | null }>;
   cancelSubmission: (slotId: string) => Promise<void>;
   attachApiTokens: (slotId: string, tokens: string[]) => Promise<void>;
   inspectSlot: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; failure?: string }>;
   locateSlot: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; tileRect?: RectBox; failure?: string }>;
   getSlotMediaInfo: (slotId: string) => Promise<{ status: 'ready' | 'waiting' | 'failed'; videoUrls?: string[]; tileRect?: RectBox; failure?: string }>;
+  getSlotImageCardsInfo: (slotId: string) => Promise<{
+    status: 'ready' | 'waiting' | 'failed';
+    cards: Array<{ index: number; ready: boolean; failure?: string; imageUrls: string[]; tileRect?: RectBox }>;
+    failure?: string;
+  }>;
+  locateSlotImageCard: (slotId: string, cardIndex: number) => Promise<{ status: 'ready' | 'waiting' | 'failed'; tileRect?: RectBox; failure?: string }>;
   getSlotMenuRect: (slotId: string) => Promise<RectBox | null>;
   openSlotMenu: (slotId: string) => Promise<boolean>;
+  getSlotImageCardMenuRect: (slotId: string, cardIndex: number) => Promise<RectBox | null>;
+  openSlotImageCardMenu: (slotId: string, cardIndex: number) => Promise<boolean>;
   listAllVideoUrls: () => Promise<string[]>;
+  listAllImageUrls: () => Promise<string[]>;
   readToast: () => Promise<string | null>;
   releaseSlot: (slotId: string) => Promise<void>;
   dispose: () => Promise<void>;
@@ -1515,11 +1846,12 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
         ? gridEntries : 'flow-tile-container';
       const cards = () => Array.from(document.querySelectorAll(cardSelector()));
       const videoTile = card => card.querySelector('flow-video-tile');
-      const mediaKeys = card => Array.from(card.querySelectorAll('video[src], video source[src], img.thumbnail[src], flow-image-tile img[src]'))
+      const imageTile = card => card.querySelector('flow-image-tile');
+      const mediaKeys = card => Array.from(card.querySelectorAll('video[src], video source[src], img.thumbnail[src], flow-image-tile img[src], img[src]'))
         .flatMap(item => {
           try {
             const src = item.getAttribute('src');
-            if (!src) return [];
+            if (!src || src.startsWith('data:')) return [];
             const url = new URL(src, location.href);
             if (url.protocol !== 'https:' && url.protocol !== 'http:') return [];
             const p = url.hostname === 'flow.google.com' && url.pathname.startsWith('/api/')
@@ -1528,6 +1860,10 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           } catch { return []; }
         });
       const menuOf = card => videoTile(card)?.querySelector('flow-video-hotbar button.mat-mdc-menu-trigger');
+      const imageMenuOf = card => {
+        const scope = imageTile(card) || card;
+        return scope.querySelector('flow-image-hotbar button.mat-mdc-menu-trigger, flow-video-hotbar button.mat-mdc-menu-trigger, button.mat-mdc-menu-trigger, button[aria-haspopup="menu"]');
+      };
       const failureOf = card => {
         const errorTile = card.querySelector('flow-error-tile');
         const title = errorTile?.querySelector('.error-title');
@@ -1536,10 +1872,15 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
         return (detail?.textContent || title.textContent || '失败').replace(/\\s+/g, ' ').trim() || '失败';
       };
       const isGenerating = card => !!card.querySelector(
-        'flow-generating-tile, flow-pending-tile, flow-generation-placeholder, flow-video-placeholder, .generation-progress, [aria-busy="true"], [role="progressbar"][aria-valuenow]'
-      ) || /^(?:正在生成|生成中|排队中|generating(?: video)?|rendering(?: video)?|queued)[\\s.…0-9%]*$/i.test(card.getAttribute('aria-label') || '');
+        'flow-generating-tile, flow-pending-tile, flow-generation-placeholder, flow-video-placeholder, flow-image-placeholder, .generation-progress, [aria-busy="true"], [role="progressbar"][aria-valuenow]'
+      ) || /^(?:正在生成|生成中|排队中|generating(?: video| image)?|rendering(?: video)?|queued)[\\s.…0-9%]*$/i.test(card.getAttribute('aria-label') || '');
       const isEmptyVideoPlaceholder = card => !card.querySelector('flow-image-tile, [src]') &&
         (videoTile(card) && !menuOf(card) || card.firstElementChild?.matches('flow-tile-container') && !videoTile(card));
+      const isEmptyImagePlaceholder = card => !videoTile(card) && !card.querySelector('video[src]') && (
+        isGenerating(card) ||
+        (!!imageTile(card) && !Array.from(imageTile(card).querySelectorAll('img[src]')).some(img => img.complete && img.naturalWidth > 64)) ||
+        (!card.querySelector('[src]') && !!card.firstElementChild?.matches('flow-tile-container'))
+      );
       const ready = card => {
         const tile = videoTile(card);
         if (!tile || !menuOf(card) || isGenerating(card)) return false;
@@ -1548,7 +1889,16 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           media.complete && media.naturalWidth > 0
         )) && mediaKeys(tile).length > 0;
       };
-      const isPureImageCard = card => !!card.querySelector('flow-image-tile') && !videoTile(card);
+      const imageReady = card => {
+        if (videoTile(card) || isGenerating(card)) return false;
+        const tile = imageTile(card) || card;
+        const imgs = Array.from(tile.querySelectorAll('img[src]')).filter(img => {
+          const src = img.getAttribute('src') || '';
+          return src && !src.startsWith('data:image/svg');
+        });
+        return imgs.some(img => img.complete && img.naturalWidth >= 64) && mediaKeys(tile).length > 0;
+      };
+      const isPureImageCard = card => !!imageTile(card) && !videoTile(card);
       const readErrorToast = () => {
         const nodes = Array.from(document.querySelectorAll('mat-snack-bar-container, .mdc-snackbar__label, [role="alert"], .mat-mdc-snack-bar-label'));
         for (const el of nodes) {
@@ -1592,42 +1942,97 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
 
       snapshotBaselineNow();
 
-      const getActiveCandidates = () => {
+      const getActiveLeadingCards = () => {
         const entries = cards();
         const baselineIdx = entries.findIndex(isBaseline);
         const leading = baselineIdx >= 0 ? entries.slice(0, baselineIdx) : entries;
-        return leading.filter(c => !isBaseline(c) && !isReleased(c) && !isPureImageCard(c));
+        return leading.filter(c => !isBaseline(c) && !isReleased(c));
       };
+
+      const getActiveCandidates = (mode = 'video') => {
+        const leading = getActiveLeadingCards();
+        if (mode === 'image') {
+          return leading.filter(c => !videoTile(c));
+        }
+        return leading.filter(c => !isPureImageCard(c));
+      };
+
+      const cardMatchesMode = (card, mode) => mode === 'image' ? !videoTile(card) : !isPureImageCard(card);
 
       const bindSlotToCard = (slot, card) => {
         if (slot.card && slot.card !== card) {
           ownedCards.delete(slot.card);
         }
         slot.card = card;
+        slot.cards = [card];
         slot.detachedAt = 0;
-        try { card.dataset.callgmSlot = slot.id; } catch {}
+        try { card.dataset.callgmSlot = slot.id; card.dataset.callgmSlotIdx = '0'; } catch {}
         ownedCards.add(card);
         for (const k of mediaKeys(card)) slot.mediaKeys.add(k);
       };
 
+      const bindSlotToCards = (slot, cardList) => {
+        for (const oldCard of (slot.cards || [])) {
+          if (!cardList.includes(oldCard)) ownedCards.delete(oldCard);
+        }
+        slot.cards = [...cardList];
+        slot.card = cardList[0] || null;
+        slot.detachedAt = 0;
+        cardList.forEach((c, idx) => {
+          try { c.dataset.callgmSlot = slot.id; c.dataset.callgmSlotIdx = String(idx); } catch {}
+          ownedCards.add(c);
+          for (const k of mediaKeys(c)) slot.mediaKeys.add(k);
+        });
+      };
+
       const reconcile = () => {
-        const candidates = getActiveCandidates();
-        const candidateSet = new Set(candidates);
+        const allCandidates = getActiveLeadingCards();
+        const candidateSet = new Set(allCandidates);
         const assignedCards = new Set();
         const assignedSlots = new Set();
 
-        // Pass 1: 保留仍然挂载在 DOM 且位于活跃区的有效绑定（或 data-callgm-slot 精确匹配）
+        // Pass 1: 保留仍然挂载在 DOM 且位于活跃区的有效绑定
         for (const slot of slots.values()) {
-          if (slot.card && slot.card.isConnected && candidateSet.has(slot.card) && !assignedCards.has(slot.card)) {
-            slot.detachedAt = 0;
-            for (const k of mediaKeys(slot.card)) slot.mediaKeys.add(k);
-            assignedCards.add(slot.card);
-            assignedSlots.add(slot);
+          if (slot.mode === 'image') {
+            const kept = [];
+            for (const c of (slot.cards || [])) {
+              if (c && c.isConnected && candidateSet.has(c) && cardMatchesMode(c, 'image') && !assignedCards.has(c)) {
+                kept.push(c);
+                assignedCards.add(c);
+                for (const k of mediaKeys(c)) slot.mediaKeys.add(k);
+              }
+            }
+            // 补充通过 data-callgm-slot 匹配回来的图片卡片
+            if (kept.length < slot.expectedCount) {
+              for (const c of allCandidates) {
+                if (kept.length >= slot.expectedCount) break;
+                if (!assignedCards.has(c) && cardMatchesMode(c, 'image') && c.getAttribute('data-callgm-slot') === slot.id) {
+                  kept.push(c);
+                  assignedCards.add(c);
+                  for (const k of mediaKeys(c)) slot.mediaKeys.add(k);
+                }
+              }
+            }
+            slot.cards = kept;
+            slot.card = kept[0] || null;
+            if (kept.length >= slot.expectedCount) {
+              slot.detachedAt = 0;
+              assignedSlots.add(slot);
+            }
+          } else {
+            if (slot.card && slot.card.isConnected && candidateSet.has(slot.card) && cardMatchesMode(slot.card, 'video') && !assignedCards.has(slot.card)) {
+              slot.detachedAt = 0;
+              slot.cards = [slot.card];
+              for (const k of mediaKeys(slot.card)) slot.mediaKeys.add(k);
+              assignedCards.add(slot.card);
+              assignedSlots.add(slot);
+            }
           }
         }
+
         for (const slot of slots.values()) {
-          if (assignedSlots.has(slot)) continue;
-          const byAttr = candidates.find(c => !assignedCards.has(c) && c.getAttribute('data-callgm-slot') === slot.id);
+          if (assignedSlots.has(slot) || slot.mode === 'image') continue;
+          const byAttr = allCandidates.find(c => !assignedCards.has(c) && cardMatchesMode(c, 'video') && c.getAttribute('data-callgm-slot') === slot.id);
           if (byAttr) {
             bindSlotToCard(slot, byAttr);
             assignedCards.add(byAttr);
@@ -1635,11 +2040,29 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           }
         }
 
-        // Pass 2: 通过永久 mediaKey 或唯一 apiToken 重新绑定（排除项目 URL 共用 UUID，避免跨卡片误匹配）
+        // Pass 2: 通过永久 mediaKey 或唯一 apiToken 重新绑定
         const pageUrl = location.href;
         for (const slot of slots.values()) {
           if (assignedSlots.has(slot)) continue;
-          const byMedia = candidates.find(c => !assignedCards.has(c) && mediaKeys(c).some(k => slot.mediaKeys.has(k)));
+          const modeCandidates = allCandidates.filter(c => !assignedCards.has(c) && cardMatchesMode(c, slot.mode));
+          if (slot.mode === 'image') {
+            const matched = [...slot.cards];
+            for (const c of modeCandidates) {
+              if (matched.length >= slot.expectedCount) break;
+              if (mediaKeys(c).some(k => slot.mediaKeys.has(k))) {
+                matched.push(c);
+                assignedCards.add(c);
+              }
+            }
+            if (matched.length > slot.cards.length) {
+              bindSlotToCards(slot, matched);
+            }
+            if (slot.cards.length >= slot.expectedCount) {
+              assignedSlots.add(slot);
+            }
+            continue;
+          }
+          const byMedia = modeCandidates.find(c => mediaKeys(c).some(k => slot.mediaKeys.has(k)));
           if (byMedia) {
             bindSlotToCard(slot, byMedia);
             assignedCards.add(byMedia);
@@ -1647,8 +2070,7 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
             continue;
           }
           if (slot.apiTokens.size > 0) {
-            const unassigned = candidates.filter(c => !assignedCards.has(c));
-            const hays = unassigned.map(c => ({ card: c, hay: mediaKeys(c).join(' ') + ' ' + (c.innerHTML || '').slice(0, 6000) }));
+            const hays = modeCandidates.map(c => ({ card: c, hay: mediaKeys(c).join(' ') + ' ' + (c.innerHTML || '').slice(0, 6000) }));
             let uniqueMatch = null;
             for (const tok of slot.apiTokens) {
               if (!tok || pageUrl.includes(tok)) continue;
@@ -1666,28 +2088,41 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           }
         }
 
-        // Pass 3: 当没有正在等待认领的新提交时，对因 Angular 网格整体重绘而断连的槽位按“最新在前”顺序 1 对 1 还原绑定
+        // Pass 3: 当没有正在等待认领的新提交时，对因 Angular 网格整体重绘而断连的槽位按“最新在前”顺序还原绑定
         if (pendingSnapshots.size === 0) {
-          const unboundSlots = Array.from(slots.values())
-            .filter(s => !assignedSlots.has(s))
-            .sort((a, b) => b.seq - a.seq);
-          const unassignedCards = candidates.filter(c => !assignedCards.has(c));
-          if (unboundSlots.length > 0 && unboundSlots.length === unassignedCards.length) {
-            for (let i = 0; i < unboundSlots.length; i++) {
-              bindSlotToCard(unboundSlots[i], unassignedCards[i]);
-              assignedCards.add(unassignedCards[i]);
-              assignedSlots.add(unboundSlots[i]);
+          for (const targetMode of ['video', 'image']) {
+            const unboundSlots = Array.from(slots.values())
+              .filter(s => s.mode === targetMode && !assignedSlots.has(s))
+              .sort((a, b) => b.seq - a.seq);
+            const unassignedCards = allCandidates.filter(c => !assignedCards.has(c) && cardMatchesMode(c, targetMode));
+            const neededTotal = unboundSlots.reduce((sum, s) => sum + Math.max(0, s.expectedCount - (s.cards?.length || 0)), 0);
+            if (unboundSlots.length > 0 && neededTotal > 0 && neededTotal === unassignedCards.length) {
+              let cursor = 0;
+              for (const s of unboundSlots) {
+                const need = Math.max(0, s.expectedCount - (s.cards?.length || 0));
+                const take = unassignedCards.slice(cursor, cursor + need);
+                cursor += need;
+                if (targetMode === 'image') {
+                  bindSlotToCards(s, [...(s.cards || []), ...take]);
+                } else if (take[0]) {
+                  bindSlotToCard(s, take[0]);
+                }
+                for (const c of take) assignedCards.add(c);
+                assignedSlots.add(s);
+              }
             }
           }
         }
 
         ownedCards.clear();
         for (const slot of slots.values()) {
-          if (slot.card && slot.card.isConnected && candidateSet.has(slot.card)) {
-            ownedCards.add(slot.card);
+          for (const c of (slot.cards || [])) {
+            if (c && c.isConnected && candidateSet.has(c)) {
+              ownedCards.add(c);
+            }
           }
         }
-        return { candidates, candidateSet };
+        return { candidates: allCandidates, candidateSet };
       };
 
       const findCardInNode = node => {
@@ -1707,8 +2142,15 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
             const inserted = addedCards[0];
             if (!isBaseline(inserted) && !isReleased(inserted) && !ownedCards.has(inserted)) {
               for (const slot of slots.values()) {
-                if (slot.card === removed) {
-                  bindSlotToCard(slot, inserted);
+                const idx = (slot.cards || []).indexOf(removed);
+                if (idx >= 0) {
+                  if (slot.mode === 'image') {
+                    const nextCards = [...slot.cards];
+                    nextCards[idx] = inserted;
+                    bindSlotToCards(slot, nextCards);
+                  } else {
+                    bindSlotToCard(slot, inserted);
+                  }
                   break;
                 }
               }
@@ -1719,10 +2161,61 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'aria-busy', 'src'] });
 
+      const collectCardImageUrls = card => {
+        const urls = [];
+        const seen = new Set();
+        const scope = imageTile(card) || card;
+        for (const img of Array.from(scope.querySelectorAll('img[src]'))) {
+          const raw = img.currentSrc || img.getAttribute('src') || '';
+          if (!raw || raw.startsWith('data:image/svg')) continue;
+          try {
+            const resolved = raw.startsWith('blob:') ? raw : new URL(raw, location.href).href;
+            if (!/^(?:https?:|blob:)/i.test(resolved)) continue;
+            if (seen.has(resolved)) continue;
+            seen.add(resolved);
+            urls.push(resolved);
+          } catch {}
+        }
+        return urls;
+      };
+
       const inspectInternal = slotId => {
         const slot = slots.get(slotId);
         if (!slot) return { status: 'failed', failure: '未找到该任务的 Flow 卡片绑定记录' };
         const { candidateSet } = reconcile();
+
+        if (slot.mode === 'image') {
+          const validCards = (slot.cards || []).filter(c => c && c.isConnected && candidateSet.has(c));
+          if (validCards.length === 0) {
+            if (!slot.detachedAt) slot.detachedAt = Date.now();
+            if (Date.now() - slot.detachedAt > 25000) {
+              return { status: 'failed', failure: 'Flow 生图卡片已从页面消失（可能被审核拦截或限流）' };
+            }
+            return { status: 'waiting', cards: [] };
+          }
+          slot.detachedAt = 0;
+          let readyCount = 0;
+          let failedCount = 0;
+          let firstFailure = null;
+          for (const c of validCards) {
+            for (const key of mediaKeys(c)) slot.mediaKeys.add(key);
+            const f = failureOf(c);
+            if (f) {
+              failedCount++;
+              if (!firstFailure) firstFailure = f;
+            } else if (imageReady(c)) {
+              readyCount++;
+            }
+          }
+          if (failedCount === validCards.length) {
+            return { status: 'failed', failure: firstFailure || '生图失败', cards: validCards };
+          }
+          if (readyCount + failedCount >= validCards.length && readyCount > 0) {
+            return { status: 'ready', cards: validCards };
+          }
+          return { status: 'waiting', cards: validCards };
+        }
+
         if (!slot.card || !slot.card.isConnected || !candidateSet.has(slot.card)) {
           if (!slot.detachedAt) slot.detachedAt = Date.now();
           if (Date.now() - slot.detachedAt > 25000) {
@@ -1740,49 +2233,96 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
 
       return {
         ping() { return true; },
-        beginSubmission(slotId) {
-          // 仅在当前没有任何并发槽位运行时刷新基线；并发波次进行中绝不把未认领/重绘中的活跃卡片误标为旧基线
+        beginSubmission(slotId, mode = 'video', expectedCount = 1) {
+          const normalizedMode = mode === 'image' ? 'image' : 'video';
+          const count = normalizedMode === 'image' ? Math.max(1, Math.min(4, Number(expectedCount) || 1)) : 1;
           if (slots.size === 0) {
             snapshotBaselineNow();
           } else {
             reconcile();
           }
-          const activeBefore = getActiveCandidates();
+          const activeBefore = getActiveCandidates(normalizedMode);
           pendingSnapshots.set(slotId, {
+            mode: normalizedMode,
+            expectedCount: count,
             beforeCount: activeBefore.length,
             beforeCards: new Set(activeBefore)
           });
           return { beforeCount: activeBefore.length };
         },
-        claimNewCard(slotId, apiTokens) {
-          const snap = pendingSnapshots.get(slotId) || { beforeCount: slots.size, beforeCards: new Set() };
-          const { candidates } = reconcile();
+        claimNewCard(slotId, apiTokens, mode = 'video', expectedCount = 1, allowPartial = false) {
+          const snap = pendingSnapshots.get(slotId) || {
+            mode: mode === 'image' ? 'image' : 'video',
+            expectedCount: mode === 'image' ? Math.max(1, Math.min(4, Number(expectedCount) || 1)) : 1,
+            beforeCount: 0,
+            beforeCards: new Set()
+          };
+          const targetMode = snap.mode || (mode === 'image' ? 'image' : 'video');
+          const needCount = targetMode === 'image' ? Math.max(1, Math.min(4, Number(snap.expectedCount || expectedCount) || 1)) : 1;
+          reconcile();
+          const candidates = getActiveCandidates(targetMode);
+
+          if (targetMode === 'image') {
+            const eligible = candidates.filter(c =>
+              isGenerating(c) || isEmptyImagePlaceholder(c) || !!failureOf(c) || !!imageTile(c) || imageReady(c)
+            );
+            const unassigned = eligible.filter(c => !ownedCards.has(c));
+            const freshFirst = unassigned.filter(c => !snap.beforeCards.has(c));
+            const pool = freshFirst.length > 0 ? freshFirst : unassigned;
+            const minRequired = allowPartial ? 1 : needCount;
+
+            if (pool.length >= minRequired) {
+              const claimedCards = pool.slice(0, needCount);
+              const slot = {
+                id: slotId,
+                mode: 'image',
+                expectedCount: claimedCards.length,
+                seq: ++nextSeq,
+                card: claimedCards[0],
+                cards: claimedCards,
+                mediaKeys: new Set(),
+                apiTokens: new Set(Array.isArray(apiTokens) ? apiTokens : []),
+                detachedAt: 0
+              };
+              bindSlotToCards(slot, claimedCards);
+              slots.set(slotId, slot);
+              pendingSnapshots.delete(slotId);
+              reconcile();
+              const allFailures = claimedCards.map(failureOf).filter(Boolean);
+              const immediateFailure = allFailures.length === claimedCards.length ? allFailures[0] : null;
+              return { claimed: true, claimedCount: claimedCards.length, immediateFailure, toastError: null };
+            }
+            return { claimed: false, claimedCount: pool.length, immediateFailure: null, toastError: readErrorToast() };
+          }
+
           const eligible = candidates.filter(c =>
             isGenerating(c) || isEmptyVideoPlaceholder(c) || !!failureOf(c) || !!videoTile(c)
           );
-          const expectedCount = Math.max(snap.beforeCount + 1, slots.size + 1);
+          const videoSlotsCount = Array.from(slots.values()).filter(s => s.mode === 'video').length;
+          const expectedTotal = Math.max(snap.beforeCount + 1, videoSlotsCount + 1);
           const unassigned = eligible.filter(c => !ownedCards.has(c));
 
-          if (eligible.length >= expectedCount && unassigned.length >= 1) {
-            // 优先选不在点击前快照中的全新最靠前卡片；若 Angular 整体重绘导致所有节点换新，则取最顶部(index 0)卡片
+          if (eligible.length >= expectedTotal && unassigned.length >= 1) {
             const freshFirst = unassigned.find(c => !snap.beforeCards.has(c)) || unassigned[0];
             const slot = {
               id: slotId,
+              mode: 'video',
+              expectedCount: 1,
               seq: ++nextSeq,
               card: freshFirst,
+              cards: [freshFirst],
               mediaKeys: new Set(mediaKeys(freshFirst)),
               apiTokens: new Set(Array.isArray(apiTokens) ? apiTokens : []),
               detachedAt: 0
             };
-            try { freshFirst.dataset.callgmSlot = slotId; } catch {}
+            try { freshFirst.dataset.callgmSlot = slotId; freshFirst.dataset.callgmSlotIdx = '0'; } catch {}
             ownedCards.add(freshFirst);
             slots.set(slotId, slot);
             pendingSnapshots.delete(slotId);
-            // 认领完新卡后立刻触发一次全量对账，把因新卡插入而被 Angular 一起重绘的旧槽位瞬间还原绑定
             reconcile();
-            return { claimed: true, immediateFailure: failureOf(freshFirst) || null, toastError: null };
+            return { claimed: true, claimedCount: 1, immediateFailure: failureOf(freshFirst) || null, toastError: null };
           }
-          return { claimed: false, immediateFailure: null, toastError: readErrorToast() };
+          return { claimed: false, claimedCount: 0, immediateFailure: null, toastError: readErrorToast() };
         },
         cancelSubmission(slotId) {
           pendingSnapshots.delete(slotId);
@@ -1847,6 +2387,44 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
             : undefined;
           return { status: 'ready', videoUrls: urls, tileRect };
         },
+        getSlotImageCardsInfo(slotId) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !Array.isArray(res.cards)) {
+            return { status: res.status, cards: [], failure: res.failure };
+          }
+          const cardInfos = res.cards.map((card, index) => {
+            const tile = imageTile(card) || card;
+            const box = tile.getBoundingClientRect();
+            const tileRect = box && box.width > 0 && box.height > 0
+              ? { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height }
+              : undefined;
+            const fail = failureOf(card);
+            return {
+              index,
+              ready: !fail && imageReady(card),
+              failure: fail || undefined,
+              imageUrls: collectCardImageUrls(card),
+              tileRect
+            };
+          });
+          return { status: 'ready', cards: cardInfos };
+        },
+        locateSlotImageCard(slotId, cardIndex) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !Array.isArray(res.cards)) {
+            return { status: res.status, failure: res.failure };
+          }
+          const card = res.cards[cardIndex];
+          if (!card || !card.isConnected) return { status: 'failed', failure: '图片卡片已消失' };
+          card.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const tile = imageTile(card) || card;
+          const box = tile.getBoundingClientRect();
+          if (!box || box.width <= 0 || box.height <= 0) return { status: 'waiting' };
+          return {
+            status: 'ready',
+            tileRect: { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height }
+          };
+        },
         getSlotMenuRect(slotId) {
           const res = inspectInternal(slotId);
           if (res.status !== 'ready' || !res.card) return null;
@@ -1868,12 +2446,53 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           button.click();
           return true;
         },
+        getSlotImageCardMenuRect(slotId, cardIndex) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !Array.isArray(res.cards)) return null;
+          const card = res.cards[cardIndex];
+          if (!card || !card.isConnected) return null;
+          const button = imageMenuOf(card);
+          if (!button) return null;
+          const box = button.getBoundingClientRect();
+          if (button.disabled || button.getAttribute('aria-disabled') === 'true' || box.width <= 0 || box.height <= 0 ||
+              button.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return null;
+          return { x: box.left + box.width / 2, y: box.top + box.height / 2, width: box.width, height: box.height };
+        },
+        openSlotImageCardMenu(slotId, cardIndex) {
+          const res = inspectInternal(slotId);
+          if (res.status !== 'ready' || !Array.isArray(res.cards)) return false;
+          const card = res.cards[cardIndex];
+          if (!card || !card.isConnected) return false;
+          const button = imageMenuOf(card);
+          if (!button) return false;
+          const box = button.getBoundingClientRect();
+          if (button.disabled || button.getAttribute('aria-disabled') === 'true' || box.width <= 0 || box.height <= 0 ||
+              button.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return false;
+          button.click();
+          return true;
+        },
         listAllVideoUrls() {
           const urls = [];
           const seen = new Set();
           for (const el of Array.from(document.querySelectorAll('video, video source[src]'))) {
             const raw = el.currentSrc || el.getAttribute('src') || '';
             if (!raw) continue;
+            try {
+              const resolved = raw.startsWith('blob:') ? raw : new URL(raw, location.href).href;
+              if (!seen.has(resolved)) {
+                seen.add(resolved);
+                urls.push(resolved);
+              }
+            } catch {}
+          }
+          return urls;
+        },
+        listAllImageUrls() {
+          const urls = [];
+          const seen = new Set();
+          for (const el of Array.from(document.querySelectorAll('flow-image-tile img[src], flow-grid-tile-container img[src], flow-tile-container img[src]'))) {
+            const raw = el.currentSrc || el.getAttribute('src') || '';
+            if (!raw || raw.startsWith('data:image/svg')) continue;
             try {
               const resolved = raw.startsWith('blob:') ? raw : new URL(raw, location.href).href;
               if (!seen.has(resolved)) {
@@ -1898,17 +2517,18 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           const slot = slots.get(slotId);
           if (!slot) return;
           slots.delete(slotId);
-          if (slot.card) {
-            ownedCards.delete(slot.card);
-            releasedCards.add(slot.card);
-            for (const k of mediaKeys(slot.card)) releasedMedia.add(k);
+          const allSlotCards = Array.isArray(slot.cards) && slot.cards.length > 0 ? slot.cards : (slot.card ? [slot.card] : []);
+          for (const c of allSlotCards) {
+            ownedCards.delete(c);
+            releasedCards.add(c);
+            for (const k of mediaKeys(c)) releasedMedia.add(k);
             try {
-              delete slot.card.dataset.callgmSlot;
-              slot.card.dataset.callgmReleased = '1';
+              delete c.dataset.callgmSlot;
+              delete c.dataset.callgmSlotIdx;
+              c.dataset.callgmReleased = '1';
             } catch {}
           }
           for (const k of slot.mediaKeys) releasedMedia.add(k);
-          // 只有整波并发全部结束且没有等待认领的新提交时，才把已释放卡片并入基线，绝不截断同波次较早的活跃卡片
           if (slots.size === 0 && pendingSnapshots.size === 0) {
             for (const c of releasedCards) {
               baselineCards.add(c);
@@ -1922,7 +2542,13 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
         dispose() {
           observer.disconnect();
           for (const slot of slots.values()) {
-            try { if (slot.card) delete slot.card.dataset.callgmSlot; } catch {}
+            const allSlotCards = Array.isArray(slot.cards) && slot.cards.length > 0 ? slot.cards : (slot.card ? [slot.card] : []);
+            for (const c of allSlotCards) {
+              try {
+                delete c.dataset.callgmSlot;
+                delete c.dataset.callgmSlotIdx;
+              } catch {}
+            }
           }
           slots.clear();
           ownedCards.clear();
@@ -1960,16 +2586,23 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
         return false;
       }
     },
-    beginSubmission: (slotId: string) => call('beginSubmission', [slotId]),
-    claimNewCard: (slotId: string, apiTokens?: string[]) => call('claimNewCard', [slotId, apiTokens || []]),
+    beginSubmission: (slotId: string, mode: FlowMediaType = 'video', expectedCount = 1) =>
+      call('beginSubmission', [slotId, mode, expectedCount]),
+    claimNewCard: (slotId: string, apiTokens?: string[], mode: FlowMediaType = 'video', expectedCount = 1, allowPartial = false) =>
+      call('claimNewCard', [slotId, apiTokens || [], mode, expectedCount, allowPartial]),
     cancelSubmission: async (slotId: string) => { await call('cancelSubmission', [slotId]).catch(() => {}); },
     attachApiTokens: async (slotId: string, tokens: string[]) => { await call('attachApiTokens', [slotId, tokens]).catch(() => {}); },
     inspectSlot: (slotId: string) => call('inspectSlot', [slotId]),
     locateSlot: (slotId: string) => call('locateSlot', [slotId]),
     getSlotMediaInfo: (slotId: string) => call('getSlotMediaInfo', [slotId]),
+    getSlotImageCardsInfo: (slotId: string) => call('getSlotImageCardsInfo', [slotId]),
+    locateSlotImageCard: (slotId: string, cardIndex: number) => call('locateSlotImageCard', [slotId, cardIndex]),
     getSlotMenuRect: (slotId: string) => call('getSlotMenuRect', [slotId]),
     openSlotMenu: (slotId: string) => call('openSlotMenu', [slotId], true),
+    getSlotImageCardMenuRect: (slotId: string, cardIndex: number) => call('getSlotImageCardMenuRect', [slotId, cardIndex]),
+    openSlotImageCardMenu: (slotId: string, cardIndex: number) => call('openSlotImageCardMenu', [slotId, cardIndex], true),
     listAllVideoUrls: async () => (await call('listAllVideoUrls').catch(() => [])) || [],
+    listAllImageUrls: async () => (await call('listAllImageUrls').catch(() => [])) || [],
     readToast: async () => (await call('readToast').catch(() => null)) || null,
     releaseSlot: async (slotId: string) => { await call('releaseSlot', [slotId]).catch(() => {}); },
     dispose: async () => {
@@ -1998,7 +2631,8 @@ interface CapturedDirectDownloadUrl {
 }
 
 interface ActiveDownloadCaptureSession {
-  resolution: FlowDownloadResolution;
+  mediaType: FlowMediaType;
+  resolution: FlowDownloadResolution | FlowImageDownloadResolution;
   startedAt: number;
   preClickUrls: Set<string>;
   browserDownloads: Map<string, BrowserDownloadRecord>;
@@ -2039,6 +2673,30 @@ function extractVideoDownloadUrlsFromJson(text: string, resolution: FlowDownload
       /\.(?:mp4|webm|mov)(?:$|[?#])/i.test(lower) ||
       (resolution === '270p' && /\.gif(?:$|[?#])/i.test(lower));
     if (!isMediaHost) continue;
+    seen.add(cleaned);
+    results.push(cleaned);
+  }
+  return results;
+}
+
+function extractImageDownloadUrlsFromJson(text: string): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const urlRegex = /https:\/\/[^\s"'\\<>]+/gi;
+  const matches = text.match(urlRegex) || [];
+  for (const rawMatch of matches) {
+    const cleaned = rawMatch.replace(/\\u0026/g, '&').replace(/\\u003d/g, '=').replace(/[),.;]+$/, '');
+    if (seen.has(cleaned)) continue;
+    const lower = cleaned.toLowerCase();
+    if (/\.(?:svg|ico|css|js|woff2?|mp4|webm|mov)(?:$|[?#])/i.test(lower)) continue;
+    if (/avatar|lh3\.googleusercontent\.com\/a\//i.test(lower)) continue;
+    const isImageHost =
+      lower.includes('storage.googleapis.com/') ||
+      lower.includes('storage.cloud.google.com/') ||
+      lower.includes('.googleusercontent.com/') ||
+      lower.includes('flow.google.com/api/') ||
+      /\.(?:png|jpe?g|webp)(?:$|[?#])/i.test(lower);
+    if (!isImageHost) continue;
     seen.add(cleaned);
     results.push(cleaned);
   }
@@ -2149,13 +2807,18 @@ class FlowSessionCoordinator {
     }
   }
 
-  startDownloadCapture(resolution: FlowDownloadResolution, preClickUrls: string[]): ActiveDownloadCaptureSession {
+  startDownloadCapture(
+    resolution: FlowDownloadResolution | FlowImageDownloadResolution,
+    preClickUrls: string[],
+    mediaType: FlowMediaType = 'video'
+  ): ActiveDownloadCaptureSession {
     const normalizedPre = new Set<string>();
     for (const u of preClickUrls) {
       normalizedPre.add(u);
       normalizedPre.add(normalizeUrlForCompare(u));
     }
     const session: ActiveDownloadCaptureSession = {
+      mediaType,
       resolution,
       startedAt: Date.now(),
       preClickUrls: normalizedPre,
@@ -2183,8 +2846,12 @@ class FlowSessionCoordinator {
     if (!url || !/^(?:https?:|blob:)/i.test(url)) return;
     if (session.seenCapturedUrls.has(url)) return;
     if (source !== 'browser') {
-      const norm = normalizeUrlForCompare(url);
-      if (session.preClickUrls.has(url) || session.preClickUrls.has(norm)) return;
+      if (session.mediaType === 'image') {
+        if (session.preClickUrls.has(url)) return;
+      } else {
+        const norm = normalizeUrlForCompare(url);
+        if (session.preClickUrls.has(url) || session.preClickUrls.has(norm)) return;
+      }
     }
     session.seenCapturedUrls.add(url);
     session.capturedUrls.push({
@@ -2295,8 +2962,11 @@ class FlowSessionCoordinator {
           if (dlSession && status >= 200 && status < 300) {
             const isExplicitAttachment = disposition.includes('attachment') && !mime.includes('html') && !mime.includes('json');
             const isUpsampleMedia =
-              (mime.startsWith('video/') || (dlSession.resolution === '270p' && mime === 'image/gif')) &&
-              /(?:upsampl|upscal|download|export|1080|2160|4k|gif|alt=media)/i.test(url);
+              dlSession.mediaType === 'image'
+                ? /^image\/(?:png|jpeg|jpg|webp)$/i.test(mime) &&
+                  /(?:upsampl|upscal|download|export|1k|2k|4k|alt=media|storage\.googleapis\.com|googleusercontent\.com)/i.test(url)
+                : (mime.startsWith('video/') || (dlSession.resolution === '270p' && mime === 'image/gif')) &&
+                  /(?:upsampl|upscal|download|export|1080|2160|4k|gif|alt=media)/i.test(url);
 
             if (isExplicitAttachment || isUpsampleMedia) {
               this.recordCapturedDownloadUrl(dlSession, url, 'network-media');
@@ -2349,7 +3019,10 @@ class FlowSessionCoordinator {
             }
 
             if (isDownloadJson && dlSession && this.activeDownloadSession === dlSession) {
-              const foundUrls = extractVideoDownloadUrlsFromJson(text, dlSession.resolution);
+              const foundUrls =
+                dlSession.mediaType === 'image'
+                  ? extractImageDownloadUrlsFromJson(text)
+                  : extractVideoDownloadUrlsFromJson(text, dlSession.resolution as FlowDownloadResolution);
               for (const foundUrl of foundUrls) {
                 this.recordCapturedDownloadUrl(dlSession, foundUrl, 'network-json');
               }
@@ -2744,8 +3417,181 @@ async function waitForFlowDownloadOrDirectPull(
   };
 }
 
+async function moveCompletedImageDownloadToLibrary(
+  sourceFile: string,
+  systemDownloadsDir: string,
+  userImageDir: string
+): Promise<string | null> {
+  if (!fs.existsSync(userImageDir)) {
+    fs.mkdirSync(userImageDir, { recursive: true });
+  }
+  const oldPath = path.join(systemDownloadsDir, sourceFile);
+  if (!fs.existsSync(oldPath)) return null;
+
+  await new Promise(r => setTimeout(r, 700));
+  if (!fs.existsSync(oldPath)) return null;
+
+  const check = validateDownloadedImageFile(oldPath);
+  if (!check.valid) {
+    console.warn(`[FlowAI-生图下载] ⚠️ 忽略无效落盘图片 ${sourceFile}: ${check.reason}`);
+    return null;
+  }
+
+  const targetFilename = `flow_image_${Date.now()}_${randomInt(100, 999)}${check.ext}`;
+  const newPath = path.join(userImageDir, targetFilename);
+  try {
+    fs.renameSync(oldPath, newPath);
+  } catch {
+    fs.copyFileSync(oldPath, newPath);
+    await fs.promises.rm(oldPath, { force: true }).catch(() => {});
+  }
+  console.log(`[FlowAI-生图下载] 📦 Flow 图片已移入本地图库: ${newPath}`);
+  return targetFilename;
+}
+
+async function waitForFlowImageDownloadOrDirectPull(
+  client: any,
+  registry: FlowMultiCardRegistryHandle,
+  dlSession: ActiveDownloadCaptureSession,
+  clickTime: number,
+  systemDownloadsDir: string,
+  userImageDir: string,
+  existingFiles: Set<string>,
+  resolution: FlowImageDownloadResolution,
+  stepPrefix: string,
+  checkCancel?: () => void
+): Promise<{ file: string | null; retryableError?: string }> {
+  const maxWaitSeconds = resolution === '4K' ? 120 : resolution === '2K' ? 60 : 35;
+  const attemptedDirectUrls = new Set<string>();
+  const lastDirectPullError: string[] = [];
+
+  for (let attempt = 1; attempt <= maxWaitSeconds; attempt++) {
+    checkCancel?.();
+    await new Promise(r => setTimeout(r, 1000));
+    checkCancel?.();
+
+    const browserRecords = Array.from(dlSession.browserDownloads.values());
+    const anyBrowserInProgress = browserRecords.some(r => r.state === 'inProgress');
+
+    const completedRec = browserRecords.find(r => r.state === 'completed');
+    if (completedRec) {
+      let candidateName: string | null = null;
+      if (completedRec.suggestedFilename && fs.existsSync(path.join(systemDownloadsDir, completedRec.suggestedFilename))) {
+        candidateName = completedRec.suggestedFilename;
+      }
+      if (!candidateName && fs.existsSync(systemDownloadsDir)) {
+        const nowFiles = fs.readdirSync(systemDownloadsDir);
+        let newestName: string | null = null;
+        let newestMtime = 0;
+        for (const f of nowFiles) {
+          if (existingFiles.has(f) || f.startsWith('.') || /\.(crdownload|part|tmp)$/i.test(f)) continue;
+          if (!/\.(png|jpe?g|webp)$/i.test(f)) continue;
+          try {
+            const st = fs.statSync(path.join(systemDownloadsDir, f));
+            const mt = Math.max(st.ctimeMs, st.mtimeMs, st.birthtimeMs || 0);
+            if (st.size > 0 && mt > newestMtime) {
+              newestMtime = mt;
+              newestName = f;
+            }
+          } catch {}
+        }
+        candidateName = newestName;
+      }
+      if (candidateName) {
+        const moved = await moveCompletedImageDownloadToLibrary(candidateName, systemDownloadsDir, userImageDir);
+        if (moved) return { file: moved };
+      }
+    }
+
+    const canceledWithUrl = browserRecords.find(r => r.state === 'canceled' && r.url && !attemptedDirectUrls.has(r.url));
+    if (canceledWithUrl) {
+      attemptedDirectUrls.add(canceledWithUrl.url);
+      try {
+        const file = await downloadFlowImageDirectly(client, canceledWithUrl.url, userImageDir, checkCancel);
+        return { file };
+      } catch (err: any) {
+        if (err?.message === 'CANCELLED') throw err;
+        lastDirectPullError.push(err?.message || String(err));
+      }
+    }
+
+    const now = Date.now();
+    const readyCaptured = dlSession.capturedUrls.find(entry => {
+      if (attemptedDirectUrls.has(entry.url)) return false;
+      if (!anyBrowserInProgress) {
+        return now - entry.capturedAt >= 3000 || browserRecords.some(r => r.state === 'canceled');
+      }
+      return false;
+    });
+    if (readyCaptured) {
+      attemptedDirectUrls.add(readyCaptured.url);
+      try {
+        console.log(`${stepPrefix} 🚀 [生图直链拉取] 已捕获 ${resolution} 图片直链 (${readyCaptured.source})...`);
+        const file = await downloadFlowImageDirectly(client, readyCaptured.url, userImageDir, checkCancel);
+        return { file };
+      } catch (err: any) {
+        if (err?.message === 'CANCELLED') throw err;
+        lastDirectPullError.push(err?.message || String(err));
+      }
+    }
+
+    if (fs.existsSync(systemDownloadsDir)) {
+      try {
+        const currentFiles = fs.readdirSync(systemDownloadsDir);
+        let newestFile: string | null = null;
+        let newestTime = 0;
+        let hasTempDownload = false;
+
+        for (const file of currentFiles) {
+          if (existingFiles.has(file) || file.startsWith('.')) continue;
+          if (file.endsWith('.crdownload') || file.endsWith('.part') || file.endsWith('.tmp') || file.includes('.com.google.Chrome')) {
+            try {
+              const st = fs.statSync(path.join(systemDownloadsDir, file));
+              const ft = Math.max(st.ctimeMs, st.mtimeMs, st.birthtimeMs || 0);
+              if (ft > clickTime - 60000) hasTempDownload = true;
+            } catch {
+              hasTempDownload = true;
+            }
+            continue;
+          }
+          if (!/\.(png|jpe?g|webp)$/i.test(file)) continue;
+          try {
+            const st = fs.statSync(path.join(systemDownloadsDir, file));
+            if (st.size <= 0) continue;
+            const ft = Math.max(st.ctimeMs, st.mtimeMs, st.birthtimeMs || 0);
+            if (ft > newestTime) {
+              newestTime = ft;
+              newestFile = file;
+            }
+          } catch {}
+        }
+
+        if (!hasTempDownload && newestFile && newestTime >= clickTime - 1000) {
+          const moved = await moveCompletedImageDownloadToLibrary(newestFile, systemDownloadsDir, userImageDir);
+          if (moved) return { file: moved };
+        }
+      } catch {}
+    }
+
+    if (!anyBrowserInProgress && attempt >= 4 && attempt % 3 === 0) {
+      const toast = await registry.readToast();
+      if (toast && /(?:download.*fail|fail.*download|unable to (?:download|upscal|export)|something went wrong|try again|下载失败|无法下载|超分失败|导出失败)/i.test(toast)) {
+        return { file: null, retryableError: `Flow 页面提示图片下载失败: ${toast}` };
+      }
+      if (browserRecords.length > 0 && browserRecords.every(r => r.state === 'canceled') && dlSession.capturedUrls.every(c => attemptedDirectUrls.has(c.url))) {
+        return { file: null, retryableError: lastDirectPullError.at(-1) || '浏览器取消图片下载' };
+      }
+    }
+  }
+
+  return {
+    file: null,
+    retryableError: lastDirectPullError.at(-1) || `等待 ${resolution} 图片下载超时`
+  };
+}
+
 /**
- * 批量执行 Flow AI 视频生成任务（支持单账号同项目 2～3 并发流水线：提交串行确认出卡 -> 渲染并发等待 -> 下载串行落盘）
+ * 批量执行 Flow 创作任务（支持生图 & 生视频，以及同项目 2～3 并发流水线）
  */
 export async function executeAiVideoBatch(input: any, filename: string, userId?: string | number, worker?: WorkerFlowOptions) {
   const jobId = filename.replace('.json', '');
@@ -2784,19 +3630,44 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     delete t.lastErrorStage;
   });
 
-  const workItems: Array<{ tIdx: number; loopIdx: number; loopCount: number; task: any }> = [];
+  const workItems: Array<{
+    tIdx: number;
+    loopIdx: number;
+    loopCount: number;
+    task: any;
+    mediaType: FlowMediaType;
+    outputCount: number;
+  }> = [];
   let totalLoops = 0;
   let completedLoops = 0;
   for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
     const task = tasks[tIdx];
-    const loopCount = Math.max(1, parseInt(task.count) || 1);
-    totalLoops += loopCount;
-    const alreadyDoneCount = preserveCompletedSubtasks ? Math.min(loopCount, task.downloadedFiles.length) : 0;
-    completedLoops += alreadyDoneCount;
-    for (let loopIdx = alreadyDoneCount; loopIdx < loopCount; loopIdx++) {
-      workItems.push({ tIdx, loopIdx, loopCount, task });
+    const mediaType: FlowMediaType = task.mediaType === 'image' ? 'image' : 'video';
+    task.mediaType = mediaType;
+    if (mediaType === 'image') {
+      const targetCount = normalizeFlowImageOutputCount(task.count);
+      task.count = targetCount;
+      totalLoops += targetCount;
+      const alreadyDoneCount = preserveCompletedSubtasks ? Math.min(targetCount, task.downloadedFiles.length) : 0;
+      completedLoops += alreadyDoneCount;
+      const remaining = targetCount - alreadyDoneCount;
+      if (remaining > 0) {
+        workItems.push({ tIdx, loopIdx: 0, loopCount: 1, task, mediaType: 'image', outputCount: remaining });
+      }
+    } else {
+      const loopCount = Math.max(1, parseInt(task.count) || 1);
+      totalLoops += loopCount;
+      const alreadyDoneCount = preserveCompletedSubtasks ? Math.min(loopCount, task.downloadedFiles.length) : 0;
+      completedLoops += alreadyDoneCount;
+      for (let loopIdx = alreadyDoneCount; loopIdx < loopCount; loopIdx++) {
+        workItems.push({ tIdx, loopIdx, loopCount, task, mediaType: 'video', outputCount: 1 });
+      }
     }
   }
+
+  const allTasksAreImage = tasks.every((t: any) => t.mediaType === 'image');
+  const allTasksAreVideo = tasks.every((t: any) => t.mediaType !== 'image');
+  const unitLabel = allTasksAreImage ? '张图片' : allTasksAreVideo ? '个视频' : '项 Flow 作品';
 
   let failedLoops = 0;
   let firstErrorMessage = '';
@@ -2820,7 +3691,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       } else if (activeCount === 1) {
         message = labels[0];
       } else {
-        message = `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`;
+        message = `✅ 已完成 ${completedLoops}/${totalLoops} ${unitLabel}生成`;
       }
     }
     aiVideoJobProgress.set(jobId, {
@@ -2837,7 +3708,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       completed: totalLoops,
       total: totalLoops,
       status: 'completed',
-      message: `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`
+      message: `✅ 已完成 ${completedLoops}/${totalLoops} ${unitLabel}生成`
     });
     return Array.isArray(input) ? tasks : { ...input, tasks };
   }
@@ -2848,7 +3719,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
     status: 'running',
     message: preserveCompletedSubtasks && completedLoops > 0
       ? `🔄 正在补跑剩余 ${workItems.length} 个未完成子任务（已保留 ${completedLoops}/${totalLoops} 条成品）...`
-      : `🚀 正在初始化 Google Flow 视频引擎 (并发数: ${requestedConcurrency})...`
+      : `🚀 正在初始化 Google Flow 创作引擎 (并发数: ${requestedConcurrency})...`
   });
 
   const checkCancel = () => {
@@ -2863,14 +3734,12 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
   const config = await getAutomationConfig();
   const selfHeal = normalizeSelfHealConfig(input?.selfHealConfig || input?.systemConfig || config);
-  // 多节点号池中存在其他健康备选节点时，本机只做轻量 1 次软自愈，失败即立刻交由服务端秒切健康节点（同时后台自愈本节点浏览器）
   const preferPoolFailover = input?.preferPoolFailover === true;
   const maxLocalRetries = preferPoolFailover
     ? Math.min(1, selfHeal.aiVideoMaxAutoRetries)
     : selfHeal.aiVideoMaxAutoRetries;
 
   try {
-    // 若首次拉起或连接受控 Chrome 失败，且允许自动重启受控浏览器，先执行一次安全重启自愈再连接
     try {
       await coordinator.acquireSession(worker);
       sessionAcquired = true;
@@ -2905,22 +3774,43 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       path.join(os.homedir(), 'Downloads');
     if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
 
-    const runWorkItem = async (item: { tIdx: number; loopIdx: number; loopCount: number; task: any }) => {
-      const { tIdx, loopIdx, loopCount, task } = item;
-      const stepPrefix = `[AI-VIDEO-${jobId}][Task-${tIdx + 1}][Loop-${loopIdx + 1}/${loopCount}]`;
+    const runWorkItem = async (item: {
+      tIdx: number;
+      loopIdx: number;
+      loopCount: number;
+      task: any;
+      mediaType: FlowMediaType;
+      outputCount: number;
+    }) => {
+      const { tIdx, loopIdx, loopCount, task, mediaType, outputCount } = item;
+      const isImageItem = mediaType === 'image';
+      const stepPrefix = isImageItem
+        ? `[FLOW-IMG-${jobId}][Task-${tIdx + 1}][x${outputCount}]`
+        : `[AI-VIDEO-${jobId}][Task-${tIdx + 1}][Loop-${loopIdx + 1}/${loopCount}]`;
 
-      const aspectRatio: '16:9' | '9:16' = task.aspectRatio === '9:16' ? '9:16' : '16:9';
-      const resolution: '360p' | '720p' = task.resolution === '360p' ? '360p' : '720p';
+      const videoAspectRatio: '16:9' | '9:16' = task.aspectRatio === '9:16' ? '9:16' : '16:9';
+      const videoResolution: '360p' | '720p' = task.resolution === '360p' ? '360p' : '720p';
       const downloadResolution = getFlowDownloadResolution(task.downloadResolution);
-      task.downloadResolution = downloadResolution;
       const duration = Math.max(3, Math.min(15, parseInt(task.duration) || 5));
+
+      const imageAspectRatio = getFlowImageAspectRatio(task.aspectRatio);
+      const imageThinkingLevel = getFlowImageThinkingLevel(task.thinkingLevel);
+      const imageDownloadResolution = getFlowImageDownloadResolution(task.imageDownloadResolution);
+
+      if (isImageItem) {
+        task.aspectRatio = imageAspectRatio;
+        task.thinkingLevel = imageThinkingLevel;
+        task.imageDownloadResolution = imageDownloadResolution;
+      } else {
+        task.downloadResolution = downloadResolution;
+      }
 
       let localAttempt = 0;
       let hasRetriedCloudGenFailure = false;
       let lastStage: FlowExecutionStage = 'pre_submit';
 
       while (true) {
-        const slotId = `${jobId}_t${tIdx + 1}_l${loopIdx + 1}_a${localAttempt}_${randomUUID().slice(0, 6)}`;
+        const slotId = `${jobId}_t${tIdx + 1}_${isImageItem ? 'img' : `l${loopIdx + 1}`}_a${localAttempt}_${randomUUID().slice(0, 6)}`;
         let releaseSlotSemaphore: (() => void) | null = null;
         let registry: FlowMultiCardRegistryHandle | null = null;
         let claimedInRegistry = false;
@@ -2930,7 +3820,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           checkCancel();
           await coordinator.waitUntilNotDraining(checkCancel);
           releaseSlotSemaphore = await coordinator.slotSemaphore.acquire(() => requestedConcurrency, checkCancel);
-          // 拿到槽位后再次确认未进入排空态
           if (coordinator.drainingForRestart) {
             releaseSlotSemaphore();
             releaseSlotSemaphore = null;
@@ -2940,7 +3829,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
           coordinator.registerActiveSlot(slotId);
           slotProgressMap.set(slotId, {
-            fraction: 0.03,
+            fraction: 0.03 * outputCount,
             label: localAttempt > 0 ? `🔄 第 ${localAttempt}/${maxLocalRetries} 次自愈重试，排队进入提交区...` : `排队进入提交区...`
           });
           publishJobProgress();
@@ -2952,18 +3841,21 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           let immediateFailure: string | null = null;
           await coordinator.uiInteractionLock.runExclusive(async () => {
             checkCancel();
-            console.log(`\n${stepPrefix} 🎬 开始提交 AI 视频 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${aspectRatio}, ${resolution}, ${duration}s)`);
+            if (isImageItem) {
+              console.log(`\n${stepPrefix} 🖼️ 开始提交 Flow 生图 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${imageAspectRatio}, 思考:${imageThinkingLevel}, x${outputCount}, 下载:${imageDownloadResolution})`);
+            } else {
+              console.log(`\n${stepPrefix} 🎬 开始提交 AI 视频 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${videoAspectRatio}, ${videoResolution}, ${duration}s)`);
+            }
 
             try {
               await Page.bringToFront();
             } catch {}
 
-            slotProgressMap.set(slotId, { fraction: 0.06, label: `🌐 正在进入 Flow Archive 项目...` });
+            slotProgressMap.set(slotId, { fraction: 0.06 * outputCount, label: `🌐 正在进入 Flow Archive 项目...` });
             publishJobProgress();
 
             if (worker) await checkFlowVerification(Runtime);
 
-            // 已有其他槽位在渲染时，避免离开当前 Archive 工作区
             if (coordinator.activeSlotsCount > 1) {
               const wsState = await readFlowProjects(Runtime);
               if (wsState?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
@@ -2976,14 +3868,36 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
             registry = await coordinator.ensureRegistry();
 
-            slotProgressMap.set(slotId, { fraction: 0.14, label: `⚙️ 配置参数 (${aspectRatio} · ${resolution} · ${duration}秒)...` });
-            publishJobProgress();
-            await configureFlowVideoSettings(Runtime, Input, { aspectRatio, resolution, duration }, checkCancel);
+            if (isImageItem) {
+              slotProgressMap.set(slotId, {
+                fraction: 0.14 * outputCount,
+                label: `⚙️ 配置生图参数 (${imageAspectRatio} · x${outputCount})...`
+              });
+              publishJobProgress();
+              await configureFlowImageSettings(
+                Runtime,
+                Input,
+                { aspectRatio: imageAspectRatio, thinkingLevel: imageThinkingLevel, outputCount },
+                checkCancel
+              );
+            } else {
+              slotProgressMap.set(slotId, {
+                fraction: 0.14,
+                label: `⚙️ 配置参数 (${videoAspectRatio} · ${videoResolution} · ${duration}秒)...`
+              });
+              publishJobProgress();
+              await configureFlowVideoSettings(
+                Runtime,
+                Input,
+                { aspectRatio: videoAspectRatio, resolution: videoResolution, duration },
+                checkCancel
+              );
+            }
 
             await clearPromptBox(Runtime, Input);
 
             if (task.images && task.images.length > 0) {
-              slotProgressMap.set(slotId, { fraction: 0.22, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
+              slotProgressMap.set(slotId, { fraction: 0.22 * outputCount, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
               publishJobProgress();
               await coordinator.acquireFocusEmulation();
               try {
@@ -2993,7 +3907,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               }
             }
 
-            slotProgressMap.set(slotId, { fraction: 0.30, label: `📋 粘贴提示词并提交...` });
+            slotProgressMap.set(slotId, { fraction: 0.30 * outputCount, label: `📋 粘贴提示词并提交...` });
             publishJobProgress();
 
             const editorRectRes = await Runtime.evaluate({
@@ -3032,25 +3946,24 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
             }
 
-            // 提交前锁定快照 + 开启 API ID 捕获
-            await registry.beginSubmission(slotId);
+            await registry.beginSubmission(slotId, mediaType, outputCount);
             coordinator.startApiCapture(slotId);
             try {
               await click(Input, genBtnRes.result.value.rect);
               console.log(`${stepPrefix} 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
 
-              // 必须等待 Flow 明确生成 1 张新的占位卡片并绑定成功，才释放提交锁给下一条并发任务
               let lastToastError: string | null = null;
               for (let waitSpawn = 0; waitSpawn < 36; waitSpawn++) {
                 checkCancel();
                 await new Promise(r => setTimeout(r, 500));
                 const tokens = coordinator.getCapturedTokens(slotId);
-                const claim = await registry.claimNewCard(slotId, tokens);
+                const allowPartial = isImageItem && outputCount > 1 && waitSpawn >= 24;
+                const claim = await registry.claimNewCard(slotId, tokens, mediaType, outputCount, allowPartial);
                 if (claim.toastError) lastToastError = claim.toastError;
                 if (claim.claimed) {
                   claimedInRegistry = true;
                   immediateFailure = claim.immediateFailure || null;
-                  console.log(`${stepPrefix} 📌 已锁定专属视频卡片 (${slotId})，释放提交锁供并发任务继续提交`);
+                  console.log(`${stepPrefix} 📌 已锁定专属${isImageItem ? `图片卡片 (${claim.claimedCount || 1}/${outputCount})` : '视频卡片'} (${slotId})，释放提交锁`);
                   break;
                 }
               }
@@ -3066,11 +3979,9 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               coordinator.stopApiCapture(slotId);
             }
 
-            // 适度间隔，降低连续点击触发风控的概率
             await new Promise(r => setTimeout(r, randomInt(1000, 1800)));
           }, checkCancel);
 
-          // 一旦确认卡片已生成并绑定，即进入 generating 阶段（已消耗积分，防重复扣费保护生效）
           stage = 'generating';
           lastStage = 'generating';
 
@@ -3078,21 +3989,30 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             throw new Error(`Flow 生成失败：${immediateFailure}`);
           }
 
-          // ===== 阶段 2：无锁并发轮询各自绑定的专属视频卡片 =====
-          slotProgressMap.set(slotId, { fraction: 0.38, label: `🎬 云端渲染中...` });
+          // ===== 阶段 2：无锁并发轮询各自绑定的专属卡片 =====
+          slotProgressMap.set(slotId, {
+            fraction: 0.38 * outputCount,
+            label: isImageItem ? `🖼️ Flow 生图中...` : `🎬 云端渲染中...`
+          });
           publishJobProgress();
 
-          const maxPollAttempts = 120; // 120 * 4s = 最多等待 8 分钟
+          const pollIntervalMs = isImageItem ? 3000 : 4000;
+          const maxPollAttempts = isImageItem ? 80 : 120; // 图片最多 4 分钟，视频最多 8 分钟
           let cardReady = false;
           let consecutivePollErrors = 0;
 
           for (let attempt = 1; attempt <= maxPollAttempts; attempt++) {
             checkCancel();
-            await new Promise(r => setTimeout(r, 4000));
+            await new Promise(r => setTimeout(r, pollIntervalMs));
             checkCancel();
 
             const miniProgress = Math.min(0.85, 0.38 + (attempt / maxPollAttempts) * 0.47);
-            slotProgressMap.set(slotId, { fraction: miniProgress, label: `🎬 渲染中 [${attempt * 4}s]` });
+            slotProgressMap.set(slotId, {
+              fraction: miniProgress * outputCount,
+              label: isImageItem
+                ? `🖼️ 生图中 [${attempt * 3}s]`
+                : `🎬 渲染中 [${attempt * 4}s]`
+            });
             publishJobProgress();
 
             let detected: { status: 'ready' | 'waiting' | 'failed'; failure?: string };
@@ -3106,7 +4026,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               if (consecutivePollErrors >= 3) {
                 throw new Error(`渲染轮询与浏览器连接中断（为避免重复扣积分，已停止重复提交）: ${pollMsg}`);
               }
-              // 尝试静默校验/重连 CDP，不重新提交任务
               await coordinator.ensureLiveClient(worker).catch(() => {});
               continue;
             }
@@ -3122,222 +4041,396 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           }
 
           if (!cardReady) {
-            throw new Error('等待 Flow 视频渲染超时（8 分钟内未完成）');
+            throw new Error(isImageItem ? '等待 Flow 生图超时（4 分钟内未完成）' : '等待 Flow 视频渲染超时（8 分钟内未完成）');
           }
 
-          // ===== 阶段 3：方案 A 串行直链下载（已生成成品，绝不再回退重新生成） =====
+          // ===== 阶段 3 & 4：串行下载落盘 & 写入图库/视频库 =====
           stage = 'downloading';
           lastStage = 'downloading';
           const client = liveClient;
-        const targetUserId = userId || task.userId || 1;
-        const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
-        const userThumbDir = path.join(videoThumbDir, String(targetUserId));
+          const targetUserId = userId || task.userId || 1;
 
-        let movedVideos: string[] = [];
+          if (isImageItem) {
+            const userImageDir = path.join(downloadDir, String(targetUserId));
+            const movedImages: string[] = [];
 
-        await coordinator.downloadDirLock.runExclusive(async () => {
-          checkCancel();
-          if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
-          await coordinator.acquireFocusEmulation();
+            await coordinator.downloadDirLock.runExclusive(async () => {
+              checkCancel();
+              if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
+              if (!fs.existsSync(userImageDir)) fs.mkdirSync(userImageDir, { recursive: true });
+              await coordinator.acquireFocusEmulation();
 
-          try {
-            // --- 方案 A 快速通道：720p 原片直接提取页面 <video src> 拉取，完全绕开浏览器下载菜单与拦截 ---
-            if (downloadResolution === '720p') {
               try {
-                let mediaInfo = await registry!.getSlotMediaInfo(slotId);
-                if (mediaInfo.status === 'ready' && (!mediaInfo.videoUrls || mediaInfo.videoUrls.length === 0) && mediaInfo.tileRect) {
-                  // 若 <video> 尚未懒加载 src，短暂悬停卡片触发加载后再取直链
-                  await coordinator.uiInteractionLock.runExclusive(async () => {
-                    checkCancel();
-                    const fresh = await registry!.getSlotMediaInfo(slotId);
-                    if (fresh.tileRect) {
-                      await moveTo(Input, fresh.tileRect);
-                      await new Promise(r => setTimeout(r, 700));
-                    }
-                  }, checkCancel);
-                  mediaInfo = await registry!.getSlotMediaInfo(slotId);
+                await coordinator.setDownloadBehavior(sysDir);
+                const cardsInfo = await registry!.getSlotImageCardsInfo(slotId);
+                if (cardsInfo.status !== 'ready' || !Array.isArray(cardsInfo.cards) || cardsInfo.cards.length === 0) {
+                  throw new Error(cardsInfo.failure || '未能读取已生成的 Flow 图片卡片');
+                }
+                const readyCards = cardsInfo.cards.filter(c => c.ready);
+                if (readyCards.length === 0) {
+                  throw new Error(cardsInfo.cards[0]?.failure || 'Flow 图片卡片均未就绪');
                 }
 
-                if (mediaInfo.status === 'ready' && mediaInfo.videoUrls && mediaInfo.videoUrls.length > 0) {
-                  slotProgressMap.set(slotId, { fraction: 0.90, label: `⚡ 直链拉取 720p 原片...` });
-                  publishJobProgress();
-                  for (const directUrl of mediaInfo.videoUrls) {
-                    try {
-                      console.log(`${stepPrefix} ⚡ [方案A] 720p 跳过下载菜单，直接拉取视频直链...`);
-                      const directFile = await downloadFlowMediaDirectly(client, directUrl, userVideoDir, '720p', checkCancel);
-                      movedVideos = [directFile];
-                      break;
-                    } catch (directErr: any) {
-                      if (directErr?.message === 'CANCELLED') throw directErr;
-                      console.warn(`${stepPrefix} ⚠️ 720p 直链拉取失败，将自动降级菜单下载: ${directErr?.message || directErr}`);
-                    }
-                  }
-                }
-              } catch (fastPathErr: any) {
-                if (fastPathErr?.message === 'CANCELLED') throw fastPathErr;
-                console.warn(`${stepPrefix} ⚠️ 720p 快速直链通道异常，降级菜单下载: ${fastPathErr?.message || fastPathErr}`);
-              }
-            }
-
-            // --- 1080p / 4K / 270p（及 720p 降级）：菜单真实点击 + Browser.downloadWillBegin + 网络直链拦截 + 自动重试 ---
-            if (movedVideos.length === 0) {
-              await coordinator.setDownloadBehavior(sysDir);
-              await new Promise(r => setTimeout(r, 200));
-
-              let lastDownloadError = '';
-              for (let dlRetry = 1; dlRetry <= 2 && movedVideos.length === 0; dlRetry++) {
-                checkCancel();
-                if (dlRetry > 1) {
-                  console.log(`${stepPrefix} 🔄 第 ${dlRetry} 次重试 ${downloadResolution} 下载...`);
-                  await new Promise(r => setTimeout(r, 2000));
-                }
-
-                let clickTime = Date.now();
-                let existingDownloads = new Set<string>();
-                const preClickUrls = await registry!.listAllVideoUrls();
-                const dlSession = coordinator.startDownloadCapture(downloadResolution, preClickUrls);
-
-                try {
-                  // 在 UI 锁内定位并以真实鼠标事件触发下载菜单
-                  await coordinator.uiInteractionLock.runExclusive(async () => {
-                    checkCancel();
-                    try {
-                      await Page.bringToFront();
-                    } catch {}
-                    if (worker) await checkFlowVerification(Runtime);
-
-                    let downloadTriggered = false;
-                    for (let menuAttempt = 1; menuAttempt <= 3 && !downloadTriggered; menuAttempt++) {
-                      checkCancel();
-                      await closeOverlayIfPresent(Runtime, Input);
-
-                      const located = await registry!.locateSlot(slotId);
-                      if (located.status === 'failed') {
-                        throw new Error(`Flow 生成失败：${located.failure}`);
-                      }
-                      if (located.status !== 'ready' || !located.tileRect) {
-                        await new Promise(r => setTimeout(r, 1000));
-                        continue;
-                      }
-
-                      await moveTo(Input, located.tileRect);
-                      await new Promise(r => setTimeout(r, 500));
-                      checkCancel();
-
-                      const menuRect = await registry!.getSlotMenuRect(slotId);
-                      let menuOpened = false;
-                      if (menuRect) {
-                        await click(Input, menuRect);
-                        menuOpened = true;
-                      } else {
-                        menuOpened = await registry!.openSlotMenu(slotId);
-                      }
-                      if (!menuOpened) {
-                        await new Promise(r => setTimeout(r, 700));
-                        continue;
-                      }
-
-                      slotProgressMap.set(slotId, { fraction: 0.89, label: `⬇️ 打开下载菜单...` });
-                      publishJobProgress();
-                      await new Promise(r => setTimeout(r, 650));
-
-                      const dlMenuItemRes = await Runtime.evaluate({
-                        expression: `(() => {
-                          const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
-                          const dlItem = items.find(el => {
-                            const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
-                            return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
-                              el.checkVisibility?.({ visibilityProperty: true }) !== false &&
-                              !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
-                          });
-                          if (!dlItem) return null;
-                          const r = dlItem.getBoundingClientRect();
-                          return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
-                        })()`,
-                        returnByValue: true
-                      });
-
-                      if (dlMenuItemRes.result?.value) {
-                        existingDownloads = new Set(await fs.promises.readdir(sysDir));
-                        await click(Input, dlMenuItemRes.result.value);
-                        clickTime = Date.now();
-                        const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
-                        console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
-                        downloadTriggered = true;
-                      } else {
-                        await closeOverlayIfPresent(Runtime, Input);
-                      }
-                    }
-
-                    if (!downloadTriggered) {
-                      throw new Error('未能打开本轮视频的下载菜单');
-                    }
-                  }, checkCancel);
-
-                  // UI 锁已释放，其他并发任务可继续提交；此时监听原生下载事件 + 捕获直链拉取 + 目录兜底
+                for (let cIdx = 0; cIdx < readyCards.length; cIdx++) {
+                  checkCancel();
+                  const cardInfo = readyCards[cIdx];
+                  let savedFile: string | null = null;
                   slotProgressMap.set(slotId, {
-                    fraction: 0.94,
-                    label: dlRetry > 1 ? `⬇️ 重试拉取 ${downloadResolution} 视频...` : `⬇️ 等待 ${downloadResolution} 下载/直链拉取...`
+                    fraction: (0.86 + (cIdx / Math.max(1, readyCards.length)) * 0.12) * outputCount,
+                    label: `⬇️ 下载图片 (${cIdx + 1}/${readyCards.length} · ${imageDownloadResolution})...`
                   });
                   publishJobProgress();
 
-                  const outcome = await waitForFlowDownloadOrDirectPull(
-                    client,
-                    registry!,
-                    dlSession,
-                    clickTime,
-                    sysDir,
-                    userVideoDir,
-                    existingDownloads,
-                    downloadResolution,
-                    stepPrefix,
-                    checkCancel
-                  );
-                  if (outcome.files.length > 0) {
-                    movedVideos = outcome.files;
-                  } else if (outcome.retryableError) {
-                    lastDownloadError = outcome.retryableError;
-                    console.warn(`${stepPrefix} ⚠️ 第 ${dlRetry} 次下载未完成: ${lastDownloadError}`);
+                  // 1. 优先尝试点击图片卡片菜单按目标清晰度（1K / 2K / 4K）下载
+                  let clickTime = Date.now();
+                  let existingDownloads = new Set<string>();
+                  const preClickUrls = await registry!.listAllImageUrls();
+                  const dlSession = coordinator.startDownloadCapture(imageDownloadResolution, preClickUrls, 'image');
+                  let menuTriggered = false;
+
+                  try {
+                    await coordinator.uiInteractionLock.runExclusive(async () => {
+                      checkCancel();
+                      try { await Page.bringToFront(); } catch {}
+                      if (worker) await checkFlowVerification(Runtime);
+
+                      for (let menuAttempt = 1; menuAttempt <= 2 && !menuTriggered; menuAttempt++) {
+                        checkCancel();
+                        await closeOverlayIfPresent(Runtime, Input);
+                        const located = await registry!.locateSlotImageCard(slotId, cardInfo.index);
+                        if (located.status !== 'ready' || !located.tileRect) {
+                          await new Promise(r => setTimeout(r, 600));
+                          continue;
+                        }
+                        await moveTo(Input, located.tileRect);
+                        await new Promise(r => setTimeout(r, 450));
+                        checkCancel();
+
+                        const menuRect = await registry!.getSlotImageCardMenuRect(slotId, cardInfo.index);
+                        let menuOpened = false;
+                        if (menuRect) {
+                          await click(Input, menuRect);
+                          menuOpened = true;
+                        } else {
+                          menuOpened = await registry!.openSlotImageCardMenu(slotId, cardInfo.index);
+                        }
+                        if (!menuOpened) {
+                          await new Promise(r => setTimeout(r, 500));
+                          continue;
+                        }
+
+                        await new Promise(r => setTimeout(r, 550));
+                        const dlMenuItemRes = await Runtime.evaluate({
+                          expression: `(() => {
+                            const items = Array.from(document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item'));
+                            const dlItem = items.find(el => {
+                              const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+                              return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
+                                el.checkVisibility?.({ visibilityProperty: true }) !== false &&
+                                !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
+                            });
+                            if (!dlItem) return null;
+                            const r = dlItem.getBoundingClientRect();
+                            return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+                          })()`,
+                          returnByValue: true
+                        });
+
+                        if (dlMenuItemRes.result?.value) {
+                          existingDownloads = new Set(await fs.promises.readdir(sysDir));
+                          await click(Input, dlMenuItemRes.result.value);
+                          clickTime = Date.now();
+                          const optRes = await activateFlowImageDownloadOption(Runtime, Input, imageDownloadResolution, checkCancel);
+                          if (optRes.triggered) {
+                            console.log(`${stepPrefix} 已触发第 ${cIdx + 1} 张图片 ${imageDownloadResolution} 下载：${optRes.label.replace(/\s+/g, ' ')}`);
+                            menuTriggered = true;
+                          } else {
+                            await closeOverlayIfPresent(Runtime, Input);
+                          }
+                        } else {
+                          await closeOverlayIfPresent(Runtime, Input);
+                        }
+                      }
+                    }, checkCancel);
+
+                    if (menuTriggered) {
+                      const dlOutcome = await waitForFlowImageDownloadOrDirectPull(
+                        client,
+                        registry!,
+                        dlSession,
+                        clickTime,
+                        sysDir,
+                        userImageDir,
+                        existingDownloads,
+                        imageDownloadResolution,
+                        stepPrefix,
+                        checkCancel
+                      );
+                      if (dlOutcome.file) {
+                        savedFile = dlOutcome.file;
+                      } else if (dlOutcome.retryableError) {
+                        console.warn(`${stepPrefix} ⚠️ 第 ${cIdx + 1} 张图片菜单下载未落盘 (${dlOutcome.retryableError})，降级直链拉取原图...`);
+                      }
+                    }
+                  } finally {
+                    coordinator.stopDownloadCapture(dlSession);
                   }
-                } finally {
-                  coordinator.stopDownloadCapture(dlSession);
+
+                  // 2. 降级直链拉取卡片 img[src] 原图
+                  if (!savedFile) {
+                    const freshCardsInfo = await registry!.getSlotImageCardsInfo(slotId);
+                    const freshCard = freshCardsInfo.cards?.find(c => c.index === cardInfo.index) || cardInfo;
+                    const candidateUrls = freshCard.imageUrls || [];
+                    for (const imgUrl of candidateUrls) {
+                      try {
+                        savedFile = await downloadFlowImageDirectly(client, imgUrl, userImageDir, checkCancel);
+                        break;
+                      } catch (directErr: any) {
+                        if (directErr?.message === 'CANCELLED') throw directErr;
+                        console.warn(`${stepPrefix} ⚠️ 第 ${cIdx + 1} 张图片直链拉取失败: ${directErr?.message || directErr}`);
+                      }
+                    }
+                  }
+
+                  if (savedFile) {
+                    movedImages.push(savedFile);
+                  }
+                }
+
+                if (movedImages.length === 0) {
+                  throw new Error(`未能下载任何 Flow 生成的图片（目标清晰度 ${imageDownloadResolution}）`);
+                }
+              } finally {
+                await coordinator.releaseFocusEmulation();
+              }
+            }, checkCancel);
+
+            for (const imgFile of movedImages) {
+              const relativePath = `${targetUserId}/${imgFile}`.replace(/\\/g, '/');
+              task.downloadedFiles.push(relativePath);
+              if (worker) {
+                await worker.onVideo(relativePath, tIdx, 'image');
+              } else {
+                try {
+                  db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
+                    targetUserId, jobId, 'image', relativePath
+                  );
+                } catch (dbErr: any) {
+                  console.warn(`${stepPrefix} 写入图片 assets 表警告: ${dbErr.message}`);
+                }
+              }
+            }
+
+            completedLoops += movedImages.length;
+            slotProgressMap.delete(slotId);
+            publishJobProgress();
+            return;
+          }
+
+          // --- 视频下载通道 ---
+          const userVideoDir = path.join(videoDownloadDir, String(targetUserId));
+          const userThumbDir = path.join(videoThumbDir, String(targetUserId));
+
+          let movedVideos: string[] = [];
+
+          await coordinator.downloadDirLock.runExclusive(async () => {
+            checkCancel();
+            if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
+            await coordinator.acquireFocusEmulation();
+
+            try {
+              if (downloadResolution === '720p') {
+                try {
+                  let mediaInfo = await registry!.getSlotMediaInfo(slotId);
+                  if (mediaInfo.status === 'ready' && (!mediaInfo.videoUrls || mediaInfo.videoUrls.length === 0) && mediaInfo.tileRect) {
+                    await coordinator.uiInteractionLock.runExclusive(async () => {
+                      checkCancel();
+                      const fresh = await registry!.getSlotMediaInfo(slotId);
+                      if (fresh.tileRect) {
+                        await moveTo(Input, fresh.tileRect);
+                        await new Promise(r => setTimeout(r, 700));
+                      }
+                    }, checkCancel);
+                    mediaInfo = await registry!.getSlotMediaInfo(slotId);
+                  }
+
+                  if (mediaInfo.status === 'ready' && mediaInfo.videoUrls && mediaInfo.videoUrls.length > 0) {
+                    slotProgressMap.set(slotId, { fraction: 0.90, label: `⚡ 直链拉取 720p 原片...` });
+                    publishJobProgress();
+                    for (const directUrl of mediaInfo.videoUrls) {
+                      try {
+                        console.log(`${stepPrefix} ⚡ [方案A] 720p 跳过下载菜单，直接拉取视频直链...`);
+                        const directFile = await downloadFlowMediaDirectly(client, directUrl, userVideoDir, '720p', checkCancel);
+                        movedVideos = [directFile];
+                        break;
+                      } catch (directErr: any) {
+                        if (directErr?.message === 'CANCELLED') throw directErr;
+                        console.warn(`${stepPrefix} ⚠️ 720p 直链拉取失败，将自动降级菜单下载: ${directErr?.message || directErr}`);
+                      }
+                    }
+                  }
+                } catch (fastPathErr: any) {
+                  if (fastPathErr?.message === 'CANCELLED') throw fastPathErr;
+                  console.warn(`${stepPrefix} ⚠️ 720p 快速直链通道异常，降级菜单下载: ${fastPathErr?.message || fastPathErr}`);
                 }
               }
 
               if (movedVideos.length === 0) {
-                throw new Error(
-                  lastDownloadError || `等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`
+                await coordinator.setDownloadBehavior(sysDir);
+                await new Promise(r => setTimeout(r, 200));
+
+                let lastDownloadError = '';
+                for (let dlRetry = 1; dlRetry <= 2 && movedVideos.length === 0; dlRetry++) {
+                  checkCancel();
+                  if (dlRetry > 1) {
+                    console.log(`${stepPrefix} 🔄 第 ${dlRetry} 次重试 ${downloadResolution} 下载...`);
+                    await new Promise(r => setTimeout(r, 2000));
+                  }
+
+                  let clickTime = Date.now();
+                  let existingDownloads = new Set<string>();
+                  const preClickUrls = await registry!.listAllVideoUrls();
+                  const dlSession = coordinator.startDownloadCapture(downloadResolution, preClickUrls, 'video');
+
+                  try {
+                    await coordinator.uiInteractionLock.runExclusive(async () => {
+                      checkCancel();
+                      try {
+                        await Page.bringToFront();
+                      } catch {}
+                      if (worker) await checkFlowVerification(Runtime);
+
+                      let downloadTriggered = false;
+                      for (let menuAttempt = 1; menuAttempt <= 3 && !downloadTriggered; menuAttempt++) {
+                        checkCancel();
+                        await closeOverlayIfPresent(Runtime, Input);
+
+                        const located = await registry!.locateSlot(slotId);
+                        if (located.status === 'failed') {
+                          throw new Error(`Flow 生成失败：${located.failure}`);
+                        }
+                        if (located.status !== 'ready' || !located.tileRect) {
+                          await new Promise(r => setTimeout(r, 1000));
+                          continue;
+                        }
+
+                        await moveTo(Input, located.tileRect);
+                        await new Promise(r => setTimeout(r, 500));
+                        checkCancel();
+
+                        const menuRect = await registry!.getSlotMenuRect(slotId);
+                        let menuOpened = false;
+                        if (menuRect) {
+                          await click(Input, menuRect);
+                          menuOpened = true;
+                        } else {
+                          menuOpened = await registry!.openSlotMenu(slotId);
+                        }
+                        if (!menuOpened) {
+                          await new Promise(r => setTimeout(r, 700));
+                          continue;
+                        }
+
+                        slotProgressMap.set(slotId, { fraction: 0.89, label: `⬇️ 打开下载菜单...` });
+                        publishJobProgress();
+                        await new Promise(r => setTimeout(r, 650));
+
+                        const dlMenuItemRes = await Runtime.evaluate({
+                          expression: `(() => {
+                            const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+                            const dlItem = items.find(el => {
+                              const txt = [el.innerText, el.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+                              return (txt.includes('download') || txt.includes('下载') || txt.includes('下載')) &&
+                                el.checkVisibility?.({ visibilityProperty: true }) !== false &&
+                                !el.matches(':disabled, [aria-disabled="true"]') && el.getBoundingClientRect().width > 0;
+                            });
+                            if (!dlItem) return null;
+                            const r = dlItem.getBoundingClientRect();
+                            return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+                          })()`,
+                          returnByValue: true
+                        });
+
+                        if (dlMenuItemRes.result?.value) {
+                          existingDownloads = new Set(await fs.promises.readdir(sysDir));
+                          await click(Input, dlMenuItemRes.result.value);
+                          clickTime = Date.now();
+                          const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
+                          console.log(`${stepPrefix} 已触发 ${downloadResolution} 下载：${selectedLabel.replace(/\s+/g, ' ')}`);
+                          downloadTriggered = true;
+                        } else {
+                          await closeOverlayIfPresent(Runtime, Input);
+                        }
+                      }
+
+                      if (!downloadTriggered) {
+                        throw new Error('未能打开本轮视频的下载菜单');
+                      }
+                    }, checkCancel);
+
+                    slotProgressMap.set(slotId, {
+                      fraction: 0.94,
+                      label: dlRetry > 1 ? `⬇️ 重试拉取 ${downloadResolution} 视频...` : `⬇️ 等待 ${downloadResolution} 下载/直链拉取...`
+                    });
+                    publishJobProgress();
+
+                    const outcome = await waitForFlowDownloadOrDirectPull(
+                      client,
+                      registry!,
+                      dlSession,
+                      clickTime,
+                      sysDir,
+                      userVideoDir,
+                      existingDownloads,
+                      downloadResolution,
+                      stepPrefix,
+                      checkCancel
+                    );
+                    if (outcome.files.length > 0) {
+                      movedVideos = outcome.files;
+                    } else if (outcome.retryableError) {
+                      lastDownloadError = outcome.retryableError;
+                      console.warn(`${stepPrefix} ⚠️ 第 ${dlRetry} 次下载未完成: ${lastDownloadError}`);
+                    }
+                  } finally {
+                    coordinator.stopDownloadCapture(dlSession);
+                  }
+                }
+
+                if (movedVideos.length === 0) {
+                  throw new Error(
+                    lastDownloadError || `等待 ${downloadResolution} 视频下载超时，请在 Flow 中查看下载状态`
+                  );
+                }
+              }
+            } finally {
+              await coordinator.releaseFocusEmulation();
+            }
+          }, checkCancel);
+
+          // ===== 阶段 4：无锁生成缩略图 & 写入视频库 / 回传服务器 =====
+          for (const vidFile of movedVideos) {
+            const fullVideoPath = path.join(userVideoDir, vidFile);
+            const thumbFile = vidFile.replace(/\.[^/.]+$/, '.jpg');
+            const fullThumbPath = path.join(userThumbDir, thumbFile);
+
+            if (!worker) await generateVideoThumbnail(fullVideoPath, fullThumbPath);
+
+            const relativePath = `${targetUserId}/${vidFile}`.replace(/\\/g, '/');
+            task.downloadedFiles.push(relativePath);
+
+            if (worker) {
+              await worker.onVideo(relativePath, tIdx, 'video');
+            } else {
+              try {
+                db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
+                  targetUserId, jobId, 'video', relativePath
                 );
+              } catch (dbErr: any) {
+                console.warn(`${stepPrefix} 写入 assets 表警告: ${dbErr.message}`);
               }
             }
-          } finally {
-            await coordinator.releaseFocusEmulation();
           }
-        }, checkCancel);
-
-        // ===== 阶段 4：无锁生成缩略图 & 写入视频库 / 回传服务器 =====
-        for (const vidFile of movedVideos) {
-          const fullVideoPath = path.join(userVideoDir, vidFile);
-          const thumbFile = vidFile.replace(/\.[^/.]+$/, '.jpg');
-          const fullThumbPath = path.join(userThumbDir, thumbFile);
-
-          if (!worker) await generateVideoThumbnail(fullVideoPath, fullThumbPath);
-
-          const relativePath = `${targetUserId}/${vidFile}`.replace(/\\/g, '/');
-          task.downloadedFiles.push(relativePath);
-
-          if (worker) {
-            await worker.onVideo(relativePath, tIdx);
-          } else {
-            try {
-              db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
-                targetUserId, jobId, 'video', relativePath
-              );
-            } catch (dbErr: any) {
-              console.warn(`${stepPrefix} 写入 assets 表警告: ${dbErr.message}`);
-            }
-          }
-        }
 
           completedLoops++;
           slotProgressMap.delete(slotId);
@@ -3350,16 +4443,11 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           const isExplicitFlowGenFail = stage === 'generating' && /^Flow 生成失败/.test(msg);
           const cdpCrashed = isCdpOrBrowserCrashError(msg);
 
-          // 释放本次尝试的卡片槽位绑定与信号量
           if (registry && claimedInRegistry) {
             await registry.releaseSlot(slotId).catch(() => {});
             claimedInRegistry = false;
           }
 
-          // 判断是否允许本机分级自愈重试：
-          // 1. pre_submit（提交前，0 扣费风险）：所有 TRANSIENT 均可按阶梯自愈（Tier 1 刷新重试 -> Tier 2 排空重启受控浏览器）
-          // 2. generating（已提交）：仅 Flow 明确返回非政策性生成失败时允许最多重试 1 次；CDP 断连绝不盲目重提交
-          // 3. downloading（已出片）：绝不回到 Stage 1 重复生成
           const canRetryPreSubmit = stage === 'pre_submit' && classified.category === 'TRANSIENT' && localAttempt < maxLocalRetries;
           const canRetryExplicitGenFail =
             isExplicitFlowGenFail &&
@@ -3374,7 +4462,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             if (canRetryExplicitGenFail) {
               hasRetriedCloudGenFailure = true;
               console.warn(`🔄 ${stepPrefix} Flow 云端偶发生成失败，准备 10s 后自动重试 ${retryLabel}: ${msg}`);
-              slotProgressMap.set(slotId, { fraction: 0.08, label: `🔄 云端生成偶发异常，10秒后自动重试 ${retryLabel}...` });
+              slotProgressMap.set(slotId, { fraction: 0.08 * outputCount, label: `🔄 云端生成偶发异常，10秒后自动重试 ${retryLabel}...` });
               publishJobProgress();
               coordinator.unregisterActiveSlot(slotId);
               if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
@@ -3383,10 +4471,9 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               continue;
             }
 
-            // Tier 1：首次 pre_submit 非崩溃异常 -> 轻量页内软自愈（不重启浏览器，不干扰兄弟并发任务）
             if (!cdpCrashed && localAttempt === 0) {
               console.warn(`🔄 ${stepPrefix} 提交前瞬态异常，启动 Tier 1 页内软自愈 ${retryLabel}: ${msg}`);
-              slotProgressMap.set(slotId, { fraction: 0.05, label: `🔄 页面加载/提交超时，刷新重试中 ${retryLabel}...` });
+              slotProgressMap.set(slotId, { fraction: 0.05 * outputCount, label: `🔄 页面加载/提交超时，刷新重试中 ${retryLabel}...` });
               publishJobProgress();
 
               try {
@@ -3394,7 +4481,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 if (liveClient) {
                   await closeOverlayIfPresent(liveClient.Runtime, liveClient.Input).catch(() => {});
                   if (coordinator.activeSlotsCount <= 1) {
-                    // 单槽位独占页面时可直接刷新或回到 Flow 首页清理卡死 DOM
                     await coordinator.uiInteractionLock.runExclusive(async () => {
                       try {
                         await liveClient.Page.reload({ ignoreCache: true });
@@ -3404,7 +4490,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                     }, checkCancel).catch(() => {});
                     await new Promise(r => setTimeout(r, 5000));
                   } else {
-                    // 同机有其他并发任务在渲染，不刷新页面，等待 6s 后重试提交
                     await new Promise(r => setTimeout(r, 6000));
                   }
                 } else {
@@ -3418,11 +4503,10 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               continue;
             }
 
-            // Tier 2：二次失败或 CDP 断连/崩溃 -> 排空同机并发后安全重启受控 Chrome（仅单机/无健康备机模式启用）
             if (!preferPoolFailover && selfHeal.aiVideoAutoRestartBrowser) {
               console.warn(`🔄 ${stepPrefix} 升级为 Tier 2 安全重启受控浏览器 ${retryLabel}: ${msg}`);
               slotProgressMap.set(slotId, {
-                fraction: 0.05,
+                fraction: 0.05 * outputCount,
                 label: `⏳ 等待并发结束后安全重启浏览器 ${retryLabel}...`
               });
               publishJobProgress();
@@ -3431,7 +4515,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 excludeSlotId: slotId,
                 reason: msg,
                 onStatus: (statusText) => {
-                  slotProgressMap.set(slotId, { fraction: 0.05, label: `${statusText} ${retryLabel}` });
+                  slotProgressMap.set(slotId, { fraction: 0.05 * outputCount, label: `${statusText} ${retryLabel}` });
                   publishJobProgress();
                 }
               });
@@ -3442,7 +4526,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               if (restartRes.ok) {
                 const backoffMs = nextAttempt <= 1 ? 6000 : 15_000;
                 slotProgressMap.set(slotId, {
-                  fraction: 0.06,
+                  fraction: 0.06 * outputCount,
                   label: `🔄 受控浏览器已重启就绪，${Math.round(backoffMs / 1000)}秒后重新执行 ${retryLabel}...`
                 });
                 publishJobProgress();
@@ -3455,7 +4539,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             }
           }
 
-          // 不可重试或重试次数已耗尽 -> 记录失败并退出
           failedLoops++;
           taskFailedFlags[tIdx] = true;
           task.lastErrorStage = lastStage;
@@ -3505,24 +4588,26 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
   // 汇总每个子任务的最终状态
   tasks.forEach((t: any, idx: number) => {
-    const requested = Math.max(1, parseInt(t.count) || 1);
-    const ok = !taskFailedFlags[idx] && (t.downloadedFiles?.length || 0) >= requested;
+    const isImg = t.mediaType === 'image';
+    const requested = isImg ? normalizeFlowImageOutputCount(t.count) : Math.max(1, parseInt(t.count) || 1);
+    const gotCount = t.downloadedFiles?.length || 0;
+    const ok = !taskFailedFlags[idx] && (isImg ? gotCount >= 1 : gotCount >= requested);
     t.status = ok ? 'completed' : 'failed';
   });
 
-  const allCompleted = failedLoops === 0 && completedLoops >= totalLoops && tasks.every((t: any) => t.status === 'completed');
+  const allCompleted = failedLoops === 0 && tasks.every((t: any) => t.status === 'completed');
   if (allCompleted) {
     aiVideoJobProgress.set(jobId, {
-      completed: totalLoops,
+      completed: Math.max(completedLoops, totalLoops),
       total: totalLoops,
       status: 'completed',
-      message: `✅ 已完成 ${completedLoops}/${totalLoops} 个视频生成`
+      message: `✅ 已完成 ${completedLoops}/${totalLoops} ${unitLabel}生成`
     });
   } else {
     const finalMsg =
       firstErrorMessage === 'CANCELLED'
         ? '🛑 任务已手动取消'
-        : (firstErrorMessage || '部分或全部 AI 视频生成失败').slice(0, 480);
+        : (firstErrorMessage || '部分或全部 Flow 任务生成失败').slice(0, 480);
     aiVideoJobProgress.set(jobId, {
       completed: completedLoops,
       total: totalLoops,
@@ -3623,15 +4708,17 @@ export function startAiVideoAutomationWatcher() {
       const finalStatus = progress?.status === 'failed' || !resultFiles.length || finishedTasks.some((task: any) => task.status === 'failed')
         ? 'failed' : 'completed';
 
-      // 确保所有生成的视频都已登记在 assets 表 (type = 'video')
+      // 确保所有生成的视频/图片都已按实际类型登记在 assets 表
       if (resultFiles.length > 0) {
         for (const file of resultFiles) {
           try {
+            const normalizedPath = file.replace(/\\/g, '/');
+            const assetType = isFlowImageFilename(normalizedPath) ? 'image' : 'video';
             db.prepare('INSERT OR IGNORE INTO assets (user_id, job_id, type, file_path) VALUES (?, ?, ?, ?)').run(
               taskData.userId || 1,
               jobId,
-              'video',
-              file.replace(/\\/g, '/')
+              assetType,
+              normalizedPath
             );
           } catch (e) {}
         }
@@ -3641,7 +4728,7 @@ export function startAiVideoAutomationWatcher() {
         const currentRow = db.prepare('SELECT status, worker_id FROM tasks WHERE id = ?').get(jobId) as any;
         const statusToSave = currentRow && currentRow.status === 'paused' ? 'paused' : finalStatus;
         const isPoolTask = taskData?.executionTarget === 'pool' || currentRow?.worker_id === 'local-server-id';
-        const errorMsg = progress?.status === 'failed' ? (progress.message || '执行失败') : (finalStatus === 'failed' ? '未生成有效视频' : '');
+        const errorMsg = progress?.status === 'failed' ? (progress.message || '执行失败') : (finalStatus === 'failed' ? '未生成有效作品' : '');
 
         if (isPoolTask && statusToSave === 'failed' && serverPoolTaskCallback) {
           const lastErrorStage = !Array.isArray(updatedTaskData) ? updatedTaskData?.lastErrorStage : undefined;
