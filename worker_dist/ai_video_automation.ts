@@ -1528,6 +1528,10 @@ export async function ensureInArchiveWorkspace(
   knownProjectUrl?: string | null,
   options?: {
     projectCreateLock?: AsyncMutex;
+    laneWarmupLock?: AsyncMutex;
+    alreadyNavigatingUrl?: string | null;
+    onBeforeForegroundWait?: () => Promise<void>;
+    onAfterForegroundWait?: () => Promise<void>;
     onProjectUrlDiscovered?: (url: string) => void;
     onKnownUrlInvalid?: () => void;
   }
@@ -1551,7 +1555,7 @@ export async function ensureInArchiveWorkspace(
   }
   if (initial?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
 
-  // 1. 当前标签页已经在本槽位专属项目中：直接秒进，绝不重新导航或新建项目
+  // 1. 快速通道：当前标签页已经在本槽位专属项目中且已渲染就绪 -> 直接秒进，零排队、不抢前台、绝不重新导航
   if (initial?.url && isFlowPage(initial.url) && initial.workspaceReady) {
     if (expectedKnownPath && initial.projectPath === expectedKnownPath) {
       if (!initial.archiveWorkspace) {
@@ -1565,161 +1569,237 @@ export async function ensureInArchiveWorkspace(
     }
   }
 
-  // 2. 若已持久化/缓存该槽位专属项目地址，直接导航进入（以 projectPath + workspaceReady 为准，不因标题尚未改名而误判失效）
-  if (knownProjectUrl && expectedKnownPath) {
+  // 冷启动加载阶段：仅对尚未就绪的标签页按顺序短暂切到前台全速加载（避开 Chrome 后台标签渲染冻结与资源降级），
+  // 一旦出现工作区输入框立即放锁交接给下一个并发标签页！
+  const runColdLoad = async (): Promise<string | null> => {
+    if (options?.onBeforeForegroundWait) {
+      await options.onBeforeForegroundWait().catch(() => {});
+    }
     try {
-      await Page.navigate({ url: knownProjectUrl });
-      const directState = await waitForFlowProject(
-        Runtime,
-        checkCancel,
-        state => state.projectPath === expectedKnownPath && state.workspaceReady,
-        `直达 ${targetName} 项目超时`,
-        undefined,
-        20,
-        targetName
-      );
-      if (directState?.url) {
-        if (!directState.archiveWorkspace) {
-          await tryRenameCurrentFlowProjectInEditor(Runtime, Input, targetName, checkCancel).catch(() => {});
-        }
-        return directState.url;
-      }
-    } catch (directErr: any) {
-      if (directErr?.message === 'CANCELLED' || /登录/.test(directErr?.message || '')) throw directErr;
-      console.warn(`[FlowAI-多标签] ⚠️ 缓存项目地址 (${targetName}) 不可用，清理缓存并重新查找: ${directErr?.message || directErr}`);
-      options?.onKnownUrlInvalid?.();
-    }
-  }
-
-  const navigateHomeAndScan = async () => {
-    await Page.navigate({ url: FLOW_HOME_URL });
-    let readyScans = 0;
-    return waitForFlowProject(Runtime, checkCancel, state => {
-      if (state.archiveEntry) return true;
-      readyScans = state.newProject && !state.busy ? readyScans + 1 : 0;
-      return readyScans >= 3;
-    }, '未能加载 Flow 项目列表或找到新建项目按钮', undefined, 90, targetName);
-  };
-
-  let home = await navigateHomeAndScan();
-  if (home.archiveEntry) {
-    if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
-    else await click(Input, home.archiveEntry);
-    const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-      `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
-    if (readyState?.url) options?.onProjectUrlDiscovered?.(readyState.url);
-    return readyState?.url || null;
-  }
-
-  // 3. 首次创建固定复用项目（仅此一步使用 projectCreateLock 防多槽位同时点新建，创建后立刻落盘复用，绝不反复新建）
-  const createOnce = async (): Promise<string | null> => {
-    // 拿到锁后再快速复查一次当前首页，防止刚刚已被其他流程建好
-    const recheck = await readFlowProjects(Runtime, undefined, false, targetName).catch(() => null);
-    if (recheck?.archiveEntry) {
-      if (recheck.archiveHref && isFlowPage(recheck.archiveHref)) await Page.navigate({ url: recheck.archiveHref });
-      else await click(Input, recheck.archiveEntry);
-      const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-        `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
-      if (readyState?.url) options?.onProjectUrlDiscovered?.(readyState.url);
-      return readyState?.url || null;
-    }
-
-    const createBtn = recheck?.newProject || home.newProject;
-    if (!createBtn) {
-      home = await navigateHomeAndScan();
-    }
-    if (home.archiveEntry) {
-      if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
-      else await click(Input, home.archiveEntry);
-      const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-        `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
-      if (readyState?.url) options?.onProjectUrlDiscovered?.(readyState.url);
-      return readyState?.url || null;
-    }
-
-    console.log(`[FlowAI-多标签] 🆕 首次创建固定复用项目 ${targetName}...`);
-    await click(Input, createBtn || home.newProject);
-    const created = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-      `Flow 未打开新建的 ${targetName} 项目`, undefined, 120, targetName);
-
-    const createdUrl: string | null = created?.url && isFlowPage(created.url) ? created.url : null;
-    if (createdUrl) {
-      // 第一时间落盘记住该槽位专属项目 URL，即使后续改名入口变化也绝不会反复新建项目！
-      options?.onProjectUrlDiscovered?.(createdUrl);
-    }
-
-    // 优先在项目页顶部栏原地改名（1~2 秒完成，无需离开工作区）
-    let renamed = await tryRenameCurrentFlowProjectInEditor(Runtime, Input, targetName, checkCancel);
-
-    // 若项目页内未找到改名框，再回首页卡片尝试一次（兼容悬停按钮和 ⋮ 菜单，绝不因改名失败而丢弃已建项目）
-    if (!renamed && created?.projectPath && createdUrl) {
+      // 切到前台后复查一次当前状态，可能已经完成渲染
+      let currentState: any = null;
       try {
-        await Page.navigate({ url: home.url || FLOW_HOME_URL });
-        let card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref,
-          `在 Flow 项目列表中未找到新建项目 ${targetName}`, created.projectPath, 25, targetName);
-
-        if (!card.targetIsArchive) {
-          if (!card.renameButton && !card.renameInput && card.targetCardRect) {
-            await moveTo(Input, card.targetCardRect);
-            await new Promise(r => setTimeout(r, 450));
-            card = await readFlowProjects(Runtime, created.projectPath, false, targetName) || card;
+        currentState = await readFlowProjects(Runtime, undefined, false, targetName);
+      } catch {
+        currentState = null;
+      }
+      if (currentState?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
+      if (currentState?.url && isFlowPage(currentState.url) && currentState.workspaceReady) {
+        if (expectedKnownPath && currentState.projectPath === expectedKnownPath) {
+          if (!currentState.archiveWorkspace) {
+            await tryRenameCurrentFlowProjectInEditor(Runtime, Input, targetName, checkCancel).catch(() => {});
           }
-          if (!card.renameButton && !card.renameInput && card.moreButton) {
-            await click(Input, card.moreButton);
-            await new Promise(r => setTimeout(r, 450));
-            card = await readFlowProjects(Runtime, created.projectPath, false, targetName) || card;
-            if (card.menuRenameItem) {
-              await click(Input, card.menuRenameItem);
-              await new Promise(r => setTimeout(r, 450));
-            }
-          } else if (card.renameButton && !card.renameInput) {
-            await click(Input, card.renameButton);
-            await new Promise(r => setTimeout(r, 450));
-          }
-
-          const field = await waitForFlowProject(Runtime, checkCancel, state => !!state.renameInput,
-            'Flow 未打开项目名称输入框', created.projectPath, 10, targetName).catch(() => null);
-          if (field?.renameInput) {
-            await click(Input, field.renameInput);
-            await readFlowProjects(Runtime, created.projectPath, true, targetName).catch(() => {});
-            await selectAllAndReplaceInputText(Input, targetName);
-            const editing = await readFlowProjects(Runtime, created.projectPath, false, targetName).catch(() => null);
-            if (editing?.saveRename) {
-              await click(Input, editing.saveRename);
-            } else {
-              const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
-              await Input.dispatchKeyEvent({ type: 'keyDown', ...enter });
-              await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
-            }
-            const confirmed = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref && state.targetIsArchive && !state.renameInput,
-              `Flow 未确认 ${targetName} 项目名称`, created.projectPath, 12, targetName).catch(() => null);
-            if (confirmed) {
-              renamed = true;
-              console.log(`[FlowAI-多标签] ✅ 已在首页卡片将项目重命名为 ${targetName}`);
-            }
-          }
-        } else {
-          renamed = true;
+          return currentState.url;
         }
-      } catch (renameErr: any) {
-        if (renameErr?.message === 'CANCELLED' || /登录/.test(renameErr?.message || '')) throw renameErr;
-        console.warn(`[FlowAI-多标签] ⚠️ 首页改名 ${targetName} 未确认，但已锁定该槽位专属项目 URL 并直接进入执行: ${renameErr?.message || renameErr}`);
+        if (!expectedKnownPath && currentState.archiveWorkspace) {
+          options?.onProjectUrlDiscovered?.(currentState.url);
+          return currentState.url;
+        }
       }
 
-      // 无论首页改名是否确认，直接进入该新建的专属项目继续执行（彻底杜绝无限新建项目）
-      await Page.navigate({ url: createdUrl });
-      const readyAgain = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-        `未能重新加载 ${targetName} 项目编辑器`, undefined, 90, targetName);
-      return readyAgain?.url || createdUrl;
-    }
+      // 2. 若已持久化/缓存该槽位专属项目地址，直接进入（绝不打断刚通过 CDP.New 发起的同路径加载）
+      if (knownProjectUrl && expectedKnownPath) {
+        try {
+          const curUrl = String(currentState?.url || '');
+          const alreadyOnTargetPath = currentState?.projectPath === expectedKnownPath;
+          const alreadyOpeningTarget =
+            Boolean(options?.alreadyNavigatingUrl && options.alreadyNavigatingUrl === knownProjectUrl) &&
+            (!curUrl || curUrl === 'about:blank' || alreadyOnTargetPath);
 
-    return createdUrl;
+          if (!alreadyOnTargetPath && !alreadyOpeningTarget) {
+            await Page.navigate({ url: knownProjectUrl });
+          } else {
+            console.log(`[FlowAI-多标签] ⚡ ${targetName} 已在加载目标项目页，前台全速等待渲染完成（跳过重复刷新）...`);
+          }
+
+          const directState = await waitForFlowProject(
+            Runtime,
+            checkCancel,
+            state => state.projectPath === expectedKnownPath && state.workspaceReady,
+            `直达 ${targetName} 项目超时`,
+            undefined,
+            45,
+            targetName
+          );
+          if (directState?.url) {
+            if (!directState.archiveWorkspace) {
+              await tryRenameCurrentFlowProjectInEditor(Runtime, Input, targetName, checkCancel).catch(() => {});
+            }
+            return directState.url;
+          }
+        } catch (directErr: any) {
+          if (directErr?.message === 'CANCELLED' || /登录/.test(directErr?.message || '')) throw directErr;
+          // 区分“真失效（被 Flow 重定向回首页 / 404 无权访问）”与“纯网络加载慢”，避免误删有效项目缓存导致反复绕首页
+          const afterState = await readFlowProjects(Runtime, undefined, false, targetName).catch(() => null);
+          const afterUrl = String(afterState?.url || '');
+          const redirectedAwayFromProject =
+            Boolean(afterUrl && isFlowPage(afterUrl) && afterState?.projectPath !== expectedKnownPath);
+          const pageErrorRes = await Runtime.evaluate({
+            expression: `(() => {
+              const txt = String(document.body?.innerText || '').slice(0, 2000);
+              return /not found|404|doesn'?t exist|no access|permission denied|找不到|不存在|无权访问/i.test(txt);
+            })()`,
+            returnByValue: true
+          }).catch(() => ({ result: { value: false } }));
+          const confirmedInvalid = redirectedAwayFromProject || Boolean(pageErrorRes?.result?.value);
+
+          if (confirmedInvalid) {
+            console.warn(`[FlowAI-多标签] ⚠️ 缓存项目地址 (${targetName}) 已失效或被重定向，清理缓存并回首页重新查找: ${directErr?.message || directErr}`);
+            options?.onKnownUrlInvalid?.();
+          } else {
+            console.warn(`[FlowAI-多标签] ⚠️ ${targetName} 项目页加载较慢（保留缓存 URL 不误删），尝试回首页快速定位: ${directErr?.message || directErr}`);
+          }
+        }
+      }
+
+      const navigateHomeAndScan = async (allowSkipNavigate = false) => {
+        const cur = allowSkipNavigate ? await readFlowProjects(Runtime, undefined, false, targetName).catch(() => null) : null;
+        const curUrl = String(cur?.url || '');
+        const alreadyLoadingHome =
+          allowSkipNavigate &&
+          Boolean(options?.alreadyNavigatingUrl && options.alreadyNavigatingUrl === FLOW_HOME_URL) &&
+          (!curUrl || curUrl === 'about:blank' || (isFlowPage(curUrl) && !cur?.projectPath));
+        if (!alreadyLoadingHome) {
+          await Page.navigate({ url: FLOW_HOME_URL });
+        }
+        let readyScans = 0;
+        return waitForFlowProject(Runtime, checkCancel, state => {
+          if (state.archiveEntry) return true;
+          readyScans = state.newProject && !state.busy ? readyScans + 1 : 0;
+          return readyScans >= 3;
+        }, '未能加载 Flow 项目列表或找到新建项目按钮', undefined, 90, targetName);
+      };
+
+      let home = await navigateHomeAndScan(true);
+      if (home.archiveEntry) {
+        if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
+        else await click(Input, home.archiveEntry);
+        const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+          `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
+        if (readyState?.url) options?.onProjectUrlDiscovered?.(readyState.url);
+        return readyState?.url || null;
+      }
+
+      // 3. 首次创建固定复用项目（仅此一步使用 projectCreateLock 防多槽位同时点新建，创建后立刻落盘复用，绝不反复新建）
+      const createOnce = async (): Promise<string | null> => {
+        // 拿到锁后再快速复查一次当前首页，防止刚刚已被其他流程建好
+        const recheck = await readFlowProjects(Runtime, undefined, false, targetName).catch(() => null);
+        if (recheck?.archiveEntry) {
+          if (recheck.archiveHref && isFlowPage(recheck.archiveHref)) await Page.navigate({ url: recheck.archiveHref });
+          else await click(Input, recheck.archiveEntry);
+          const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+            `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
+          if (readyState?.url) options?.onProjectUrlDiscovered?.(readyState.url);
+          return readyState?.url || null;
+        }
+
+        const createBtn = recheck?.newProject || home.newProject;
+        if (!createBtn) {
+          home = await navigateHomeAndScan(false);
+        }
+        if (home.archiveEntry) {
+          if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
+          else await click(Input, home.archiveEntry);
+          const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+            `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
+          if (readyState?.url) options?.onProjectUrlDiscovered?.(readyState.url);
+          return readyState?.url || null;
+        }
+
+        console.log(`[FlowAI-多标签] 🆕 首次创建固定复用项目 ${targetName}...`);
+        await click(Input, createBtn || home.newProject);
+        const created = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+          `Flow 未打开新建的 ${targetName} 项目`, undefined, 120, targetName);
+
+        const createdUrl: string | null = created?.url && isFlowPage(created.url) ? created.url : null;
+        if (createdUrl) {
+          // 第一时间落盘记住该槽位专属项目 URL，即使后续改名入口变化也绝不会反复新建项目！
+          options?.onProjectUrlDiscovered?.(createdUrl);
+        }
+
+        // 优先在项目页顶部栏原地改名（1~2 秒完成，无需离开工作区）
+        let renamed = await tryRenameCurrentFlowProjectInEditor(Runtime, Input, targetName, checkCancel);
+
+        // 若项目页内未找到改名框，再回首页卡片尝试一次（兼容悬停按钮和 ⋮ 菜单，绝不因改名失败而丢弃已建项目）
+        if (!renamed && created?.projectPath && createdUrl) {
+          try {
+            await Page.navigate({ url: home.url || FLOW_HOME_URL });
+            let card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref,
+              `在 Flow 项目列表中未找到新建项目 ${targetName}`, created.projectPath, 25, targetName);
+
+            if (!card.targetIsArchive) {
+              if (!card.renameButton && !card.renameInput && card.targetCardRect) {
+                await moveTo(Input, card.targetCardRect);
+                await new Promise(r => setTimeout(r, 450));
+                card = await readFlowProjects(Runtime, created.projectPath, false, targetName) || card;
+              }
+              if (!card.renameButton && !card.renameInput && card.moreButton) {
+                await click(Input, card.moreButton);
+                await new Promise(r => setTimeout(r, 450));
+                card = await readFlowProjects(Runtime, created.projectPath, false, targetName) || card;
+                if (card.menuRenameItem) {
+                  await click(Input, card.menuRenameItem);
+                  await new Promise(r => setTimeout(r, 450));
+                }
+              } else if (card.renameButton && !card.renameInput) {
+                await click(Input, card.renameButton);
+                await new Promise(r => setTimeout(r, 450));
+              }
+
+              const field = await waitForFlowProject(Runtime, checkCancel, state => !!state.renameInput,
+                'Flow 未打开项目名称输入框', created.projectPath, 10, targetName).catch(() => null);
+              if (field?.renameInput) {
+                await click(Input, field.renameInput);
+                await readFlowProjects(Runtime, created.projectPath, true, targetName).catch(() => {});
+                await selectAllAndReplaceInputText(Input, targetName);
+                const editing = await readFlowProjects(Runtime, created.projectPath, false, targetName).catch(() => null);
+                if (editing?.saveRename) {
+                  await click(Input, editing.saveRename);
+                } else {
+                  const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+                  await Input.dispatchKeyEvent({ type: 'keyDown', ...enter });
+                  await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
+                }
+                const confirmed = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref && state.targetIsArchive && !state.renameInput,
+                  `Flow 未确认 ${targetName} 项目名称`, created.projectPath, 12, targetName).catch(() => null);
+                if (confirmed) {
+                  renamed = true;
+                  console.log(`[FlowAI-多标签] ✅ 已在首页卡片将项目重命名为 ${targetName}`);
+                }
+              }
+            } else {
+              renamed = true;
+            }
+          } catch (renameErr: any) {
+            if (renameErr?.message === 'CANCELLED' || /登录/.test(renameErr?.message || '')) throw renameErr;
+            console.warn(`[FlowAI-多标签] ⚠️ 首页改名 ${targetName} 未确认，但已锁定该槽位专属项目 URL 并直接进入执行: ${renameErr?.message || renameErr}`);
+          }
+
+          // 无论首页改名是否确认，直接进入该新建的专属项目继续执行（彻底杜绝无限新建项目）
+          await Page.navigate({ url: createdUrl });
+          const readyAgain = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+            `未能重新加载 ${targetName} 项目编辑器`, undefined, 90, targetName);
+          return readyAgain?.url || createdUrl;
+        }
+
+        return createdUrl;
+      };
+
+      if (options?.projectCreateLock) {
+        return await options.projectCreateLock.runExclusive(createOnce, checkCancel);
+      }
+      return await createOnce();
+    } finally {
+      if (options?.onAfterForegroundWait) {
+        await options.onAfterForegroundWait().catch(() => {});
+      }
+    }
   };
 
-  if (options?.projectCreateLock) {
-    return options.projectCreateLock.runExclusive(createOnce, checkCancel);
+  if (options?.laneWarmupLock) {
+    return options.laneWarmupLock.runExclusive(runColdLoad, checkCancel);
   }
-  return createOnce();
+  return runColdLoad();
 }
 
 /**
@@ -3850,12 +3930,14 @@ interface FlowTabLane {
   captureRequestToSlot: Map<string, string>;
   capturedTokens: Map<string, Set<string>>;
   activeDownloadSession: ActiveDownloadCaptureSession | null;
+  initialOpenedUrl?: string | null;
 }
 
 class FlowSessionCoordinator {
   readonly port: number;
   readonly slotSemaphore = new DynamicSemaphore();
   readonly projectCreateLock = new AsyncMutex();
+  readonly laneWarmupLock = new AsyncMutex();
   readonly submitClickLock = new AsyncMutex();
   readonly uiInteractionLock = new AsyncMutex();
   readonly downloadDirLock = new AsyncMutex();
@@ -3865,6 +3947,7 @@ class FlowSessionCoordinator {
   private knownProjectUrls = new Map<number, string>();
   private activeSlotIds = new Set<string>();
   private lastGenerateClickAt = 0;
+  private lastLaneWarmupAt = 0;
   private isDrainingForRestart = false;
   private drainWaiters: Array<() => void> = [];
   private restartPromise: Promise<{ ok: boolean; error?: string }> | null = null;
@@ -3886,6 +3969,22 @@ class FlowSessionCoordinator {
       checkCancel?.();
       await new Promise(r => setTimeout(r, Math.min(250, Math.max(20, deadline - Date.now()))));
     }
+  }
+
+  async waitColdWarmupStagger(checkCancel?: () => void): Promise<void> {
+    if (this.lastLaneWarmupAt > 0) {
+      const minGapMs = randomInt(1500, 2100);
+      const elapsed = Date.now() - this.lastLaneWarmupAt;
+      const waitMs = minGapMs - elapsed;
+      if (waitMs > 0) {
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+          checkCancel?.();
+          await new Promise(r => setTimeout(r, Math.min(250, Math.max(20, deadline - Date.now()))));
+        }
+      }
+    }
+    this.lastLaneWarmupAt = Date.now();
   }
 
   markGenerateClickCompleted(): void {
@@ -4263,11 +4362,13 @@ class FlowSessionCoordinator {
         }) || null;
       }
       // 5. 否则为本槽位新开一个专属标签页（固定复用，后续并发不再重复新建）
+      lane.initialOpenedUrl = null;
       if (!flowTarget) {
         const openUrl = myKnownUrl && isFlowPage(myKnownUrl) ? myKnownUrl : FLOW_HOME_URL;
         console.log(`[FlowAI-多标签] 🗂️ 为并发槽位 #${lane.laneIndex + 1} (${lane.projectName}) 打开专属标签页...`);
         flowTarget = await CDP.New({ url: openUrl, port: this.port });
-        await new Promise(r => setTimeout(r, randomInt(500, 900)));
+        lane.initialOpenedUrl = openUrl;
+        await new Promise(r => setTimeout(r, randomInt(350, 600)));
       }
 
       const client = await CDP({ target: flowTarget.id, port: this.port });
@@ -4607,6 +4708,7 @@ class FlowSessionCoordinator {
         const freshTarget = await CDP.New({ url: openUrl, port: this.port });
         if (freshTarget?.id) {
           lane.targetId = freshTarget.id;
+          lane.initialOpenedUrl = openUrl;
         }
       } catch (err: any) {
         console.warn(`[FlowAI-标签重建][${lane.projectName}] 新开标签页警告: ${err?.message || err}`);
@@ -5623,10 +5725,25 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               coordinator.getKnownProjectUrl(lane!.laneIndex),
               {
                 projectCreateLock: coordinator.projectCreateLock,
+                laneWarmupLock: coordinator.laneWarmupLock,
+                alreadyNavigatingUrl: lane!.initialOpenedUrl || null,
+                onBeforeForegroundWait: async () => {
+                  // 冷启动标签页在短锁内轮流切到前台全速加载，并错开 1.5~2s 避免并发标签同时打爆 CPU/代理
+                  await coordinator.waitColdWarmupStagger(checkCancel);
+                  await coordinator.releaseFocusEmulation(lane!);
+                  await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: true });
+                  try { await Page.bringToFront(); } catch {}
+                },
+                onAfterForegroundWait: async () => {
+                  if (coordinator.activeSlotsCount > 1) {
+                    await coordinator.acquireFocusEmulation(lane!);
+                  }
+                },
                 onProjectUrlDiscovered: (url) => coordinator.setKnownProjectUrl(lane!.laneIndex, url),
                 onKnownUrlInvalid: () => coordinator.clearKnownProjectUrl(lane!.laneIndex)
               }
             );
+            lane!.initialOpenedUrl = null;
             if (verifiedUrl) {
               coordinator.setKnownProjectUrl(lane!.laneIndex, verifiedUrl);
             }
