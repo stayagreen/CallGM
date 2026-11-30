@@ -72,6 +72,7 @@ export interface PoolSummarySnapshot {
   healthyNodes: number;
   busyNodes: number;
   alertNodes: number;
+  recoverableNodes: number;
   totalNodes: number;
   activeSlots: number;
   totalSlots: number;
@@ -93,6 +94,7 @@ export class DispatcherService {
   private otaPushHistory = new Map<string, { version: string; pushedAt: number }>();
   private otaWatchTimer: NodeJS.Timeout | null = null;
   private localServerCompletedSinceRestart = 0;
+  private rateLimitHits = new Map<string, { count: number; lastAt: number }>();
 
   public getSelfHealConfig(): AiVideoSelfHealConfig {
     let raw: Record<string, any> = {};
@@ -1103,6 +1105,7 @@ export class DispatcherService {
     let healthyNodes = 0;
     let busyNodes = 0;
     let alertNodes = 0;
+    let recoverableNodes = 0;
     let activeSlots = 0;
     let totalSlots = 0;
     let totalCredits = 0;
@@ -1125,8 +1128,13 @@ export class DispatcherService {
           totalSlots += limit;
           activeSlots += Math.min(node.active_slots, limit);
           if (node.pool_state === 'busy') busyNodes++;
+        } else if (node.pool_state === 'recovering') {
+          recoverableNodes++;
         } else if (node.pool_state === 'need_auth' || node.pool_state === 'low_credits' || node.pool_state === 'cooling') {
           alertNodes++;
+          if (node.pool_state === 'cooling') {
+            recoverableNodes++;
+          }
         }
       }
     }
@@ -1136,6 +1144,7 @@ export class DispatcherService {
       healthyNodes,
       busyNodes,
       alertNodes,
+      recoverableNodes,
       totalNodes: scopedNodes.length,
       activeSlots,
       totalSlots,
@@ -1221,8 +1230,22 @@ export class DispatcherService {
 
     if (outcome === 'completed') {
       this.recordWorkerStats(workerId, 'success');
+      this.rateLimitHits.delete(workerId);
       try {
-        db.prepare('UPDATE workers SET consecutive_transient_fails = 0, consecutive_recovery_fails = 0 WHERE id = ?').run(workerId);
+        // 任务真实成功即证明节点健康可用：自动清除误判导致的 cooling / need_auth / 历史报错
+        db.prepare(`
+          UPDATE workers
+          SET consecutive_transient_fails = 0,
+              consecutive_recovery_fails = 0,
+              cooling_until = NULL,
+              last_error = NULL,
+              pool_state = CASE
+                WHEN is_disabled = 1 THEN 'disabled'
+                WHEN pool_state IN ('cooling', 'need_auth', 'low_credits') THEN 'online'
+                ELSE pool_state
+              END
+          WHERE id = ?
+        `).run(workerId);
       } catch {}
       failoverLog.push({
         workerId,
@@ -1270,13 +1293,32 @@ export class DispatcherService {
     if (category === 'AUTH_REQUIRED') {
       db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
         .run('need_auth', (errorMsg || '账号需重新登录或人机验证').slice(0, 300), workerId);
+      // 触发一次立即探针校验：若节点页面实际正常则立刻自动解除告警
+      if (workerId === 'local-server-id') {
+        void this.probeLocalServerHealth(false, false);
+      } else {
+        const sock = this.getSocketByWorkerId(workerId);
+        if (sock && sock.connected) {
+          sock.emit('worker:probe_now');
+        }
+      }
     } else if (category === 'OUT_OF_CREDITS') {
       db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
         .run('low_credits', (errorMsg || '账号积分不足').slice(0, 300), workerId);
     } else if (category === 'RATE_LIMITED') {
-      const coolingUntil = new Date(Date.now() + 4 * 60 * 1000).toISOString();
-      db.prepare('UPDATE workers SET pool_state = ?, cooling_until = ?, last_error = ? WHERE id = ?')
-        .run('cooling', coolingUntil, (errorMsg || '触发 Flow 限流，冷却 4 分钟').slice(0, 300), workerId);
+      // 防止单次偶发抖动直接熔断整个节点：3 分钟内连续 2 次真正限流才进入 90 秒冷却
+      const nowMs = Date.now();
+      const prev = this.rateLimitHits.get(workerId);
+      const nextHits = prev && (nowMs - prev.lastAt) <= 3 * 60 * 1000 ? prev.count + 1 : 1;
+      this.rateLimitHits.set(workerId, { count: nextHits, lastAt: nowMs });
+      if (nextHits >= 2) {
+        const coolingUntil = new Date(nowMs + 90 * 1000).toISOString();
+        db.prepare('UPDATE workers SET pool_state = ?, cooling_until = ?, last_error = ? WHERE id = ?')
+          .run('cooling', coolingUntil, (errorMsg || '连续触发 Flow 限流，冷却 90 秒后自动恢复').slice(0, 300), workerId);
+      } else {
+        db.prepare('UPDATE workers SET last_error = ? WHERE id = ?')
+          .run((errorMsg || '偶发限流提示（节点保持在线，若再次触发将短暂冷却）').slice(0, 300), workerId);
+      }
     } else if (category === 'TRANSIENT') {
       const nextConsecutive = (Number(workerRow?.consecutive_transient_fails) || 0) + 1;
       const recoveryFails = Number(workerRow?.consecutive_recovery_fails) || 0;

@@ -87,6 +87,7 @@ export interface RecordJob {
   executionTarget?: 'pool' | 'local' | 'server';
   poolGroup?: string;
   failoverLog?: RecordFailoverLogItem[];
+  videoDuration?: number;
 }
 
 interface TaskRecordsGalleryProps {
@@ -153,6 +154,25 @@ const formatTimeHHMM = (ts: number): string => {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
+};
+
+const formatVideoDurationSeconds = (sec: number | null | undefined): string | null => {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return null;
+  return `${Math.max(1, Math.round(sec))}s`;
+};
+
+const getJobVideoDurationSeconds = (job: RecordJob, isVideoRender: boolean): number | null => {
+  if (typeof job.videoDuration === 'number' && Number.isFinite(job.videoDuration) && job.videoDuration > 0) {
+    return job.videoDuration;
+  }
+  if (isVideoRender && Array.isArray(job.data?.storyboards) && job.data.storyboards.length > 0) {
+    const total = job.data.storyboards.reduce(
+      (sum: number, sb: any) => sum + (typeof sb?.duration === 'number' && Number.isFinite(sb.duration) ? sb.duration : Number(sb?.duration) || 0),
+      0
+    );
+    if (total > 0) return total;
+  }
+  return null;
 };
 
 const getLocalDateKey = (ts: number): string => {
@@ -852,6 +872,10 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                       const firstIsFlowImage = Boolean(
                         isAiVideo && ((firstFile && isFlowImageFilename(firstFile)) || flowKind === 'image')
                       );
+                      const isVideoCard = isVideoRender || (isAiVideo && !firstIsFlowImage);
+                      const videoDurationLabel = isVideoCard
+                        ? formatVideoDurationSeconds(getJobVideoDurationSeconds(job, isVideoRender))
+                        : null;
 
                       let mediaThumbUrl: string | null = null;
                       if (isVideoRender && getCustomCoverSrc) {
@@ -1191,11 +1215,22 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
 
                           {/* Subtle Video Play / Flow Image Affordance (top-right, unboxed) */}
                           {(isAiVideo || isVideoRender) && !selectMode && (
-                            <div className="absolute top-1.5 right-1.5 z-10 w-5 h-5 rounded-full bg-black/45 flex items-center justify-center text-white/95 pointer-events-none">
+                            <div
+                              className={`absolute top-1.5 right-1.5 z-10 h-5 rounded-full bg-black/45 flex items-center justify-center text-white/95 pointer-events-none ${
+                                !isVideoRender && !firstIsFlowImage && videoDurationLabel && resultFiles.length > 1
+                                  ? 'px-1.5 gap-0.5 text-[9px] font-semibold tabular-nums'
+                                  : 'w-5'
+                              }`}
+                            >
                               {firstIsFlowImage ? (
                                 <ImageIcon size={10} />
                               ) : (
-                                <Play size={10} className="fill-current ml-0.5" />
+                                <>
+                                  <Play size={10} className="fill-current ml-0.5" />
+                                  {!isVideoRender && videoDurationLabel && resultFiles.length > 1 && (
+                                    <span>×{resultFiles.length}</span>
+                                  )}
+                                </>
                               )}
                             </div>
                           )}
@@ -1214,21 +1249,29 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                       ? (job.data?.bgm || `${storyboardCount}P`)
                                       : (job.workerName || timeStr)}
                                 </span>
-                                {isVideoRender
-                                  ? storyboardCount > 0 && <span className="shrink-0">{storyboardCount}P</span>
-                                  : resultFiles.length > 1 && <span className="shrink-0">×{resultFiles.length}</span>}
+                                {videoDurationLabel ? (
+                                  <span className="shrink-0 font-semibold text-white">{videoDurationLabel}</span>
+                                ) : isVideoRender ? (
+                                  storyboardCount > 0 && <span className="shrink-0">{storyboardCount}P</span>
+                                ) : (
+                                  resultFiles.length > 1 && <span className="shrink-0">×{resultFiles.length}</span>
+                                )}
                               </div>
                             </div>
                           )}
 
                           {renderQuickReuseButton('dark')}
 
-                          {/* Bottom Measured Scrim with Timestamp & Multi-file/Storyboard Count */}
-                          <div className="absolute inset-x-0 bottom-0 z-10 px-1.5 pt-4 pb-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent flex items-center justify-between text-[10px] text-white/95 tabular-nums group-hover:opacity-0 transition-opacity duration-150">
+                          {/* Bottom Measured Scrim with Timestamp & Video Duration / Multi-file Count */}
+                          <div className="absolute inset-x-0 bottom-0 z-10 px-1.5 pt-4 pb-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent flex items-center justify-between gap-1 text-[10px] text-white/95 tabular-nums group-hover:opacity-0 transition-opacity duration-150">
                             <span>{timeStr}</span>
-                            {isVideoRender
-                              ? storyboardCount > 0 && <span className="font-semibold">{storyboardCount}P</span>
-                              : resultFiles.length > 1 && <span className="font-semibold">×{resultFiles.length}</span>}
+                            {videoDurationLabel ? (
+                              <span className="font-semibold drop-shadow-[0_1px_1px_rgba(0,0,0,0.65)]">{videoDurationLabel}</span>
+                            ) : isVideoRender ? (
+                              storyboardCount > 0 && <span className="font-semibold">{storyboardCount}P</span>
+                            ) : (
+                              resultFiles.length > 1 && <span className="font-semibold">×{resultFiles.length}</span>
+                            )}
                           </div>
 
                           {/* Multi-select checkbox */}
@@ -1469,6 +1512,15 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
                             <span>分镜 {storyboards.length}P</span>
+                            {(() => {
+                              const modalDur = formatVideoDurationSeconds(getJobVideoDurationSeconds(activeJob, true));
+                              return modalDur ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>时长 {modalDur}</span>
+                                </>
+                              ) : null;
+                            })()}
                             {activeJob.data?.bgm && (
                               <>
                                 <span aria-hidden="true">·</span>
@@ -1602,7 +1654,11 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               <span aria-hidden="true">·</span>
                               <span>下载 {t.downloadResolution || DEFAULT_FLOW_DOWNLOAD_RESOLUTION}</span>
                               <span aria-hidden="true">·</span>
-                              <span>{t.duration || 5} 秒</span>
+                              <span>
+                                {typeof activeJob.videoDuration === 'number' && activeJob.videoDuration > 0
+                                  ? `${Math.max(1, Math.round(activeJob.videoDuration))} 秒`
+                                  : `${t.duration || 5} 秒`}
+                              </span>
                               <span aria-hidden="true">·</span>
                               <span>循环 {t.count || 1} 次</span>
                             </>

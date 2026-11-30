@@ -80,6 +80,19 @@ export function classifyFlowError(message?: string | null): FlowErrorClassificat
   const text = String(message || '').trim();
   const lower = text.toLowerCase();
 
+  // 0. Internal DOM / card-tracking / UI-click errors are NEVER real account auth/credit/rate-limit faults
+  if (
+    /已从页面消失|未在页面追踪到|未检测到新的\s*Flow\s*任务卡片|未找到该任务的\s*Flow\s*卡片|未能定位|未能读取已生成的|按钮.*不可点击|渲染轮询与浏览器连接中断|下载超时/i.test(
+      text
+    )
+  ) {
+    return {
+      category: 'TRANSIENT',
+      shortLabel: isCdpOrBrowserCrashError(text) ? '浏览器异常' : '页面追踪异常',
+      shouldFailover: true
+    };
+  }
+
   // 1. Content / Safety Policy violations — NEVER failover across accounts
   if (
     /policy|safety|guideline|violat|prohibit|inappropriate|harmful|nsfw|sexual|copyright|trademark|content\s+block|unable\s+to\s+generate|can'?t\s+generate\s+this|blocked\s+by|违规|敏感|政策|安全审核|不符合|禁止生成|版权|内容受限/i.test(

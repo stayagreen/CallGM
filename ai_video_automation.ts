@@ -46,7 +46,12 @@ const debugDir = path.join(__dirname, 'debug_screenshots');
 });
 
 export const DEFAULT_FLOW_CONCURRENCY = 2;
-export const MAX_FLOW_CONCURRENCY = 3;
+export const MAX_FLOW_CONCURRENCY = 5;
+
+export function getFlowLaneProjectName(laneIndex: number): string {
+  const safeIndex = Math.max(0, Math.floor(Number.isFinite(laneIndex) ? laneIndex : 0));
+  return safeIndex === 0 ? 'Archive' : `Archive-${safeIndex + 1}`;
+}
 
 export function normalizeFlowConcurrency(value: unknown): number {
   const parsed = Number(value);
@@ -1040,10 +1045,13 @@ function isFlowPage(url: string) {
   return /^https:\/\/(?:flow\.google(?:\.com)?(?:[/?#]|$)|labs\.google\/(?:[^/?#]+\/)*flow(?:[/?#]|$))/.test(url);
 }
 
-async function readFlowProjects(Runtime: any, projectPath?: string, focusRename = false) {
+async function readFlowProjects(Runtime: any, projectPath?: string, focusRename = false, projectName = 'Archive') {
+  const targetProjectName = (projectName || 'Archive').trim() || 'Archive';
   const response = await Runtime.evaluate({
     expression: `(() => {
       const targetPath = ${JSON.stringify(projectPath ?? '')};
+      const targetProjectName = ${JSON.stringify(targetProjectName)};
+      const escapedProjectName = targetProjectName.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
       const rect = element => {
         if (!element || element.checkVisibility?.({ visibilityProperty: true }) === false) return null;
         const box = element.getBoundingClientRect();
@@ -1059,12 +1067,12 @@ async function readFlowProjects(Runtime: any, projectPath?: string, focusRename 
       const buttons = scope => Array.from(scope.querySelectorAll('button, [role="button"], a'));
       const links = Array.from(document.querySelectorAll('a[href*="/project/"]'));
       const titleOf = scope => scope.querySelector('.project-title-text, input.editable-text-input');
-      const hasArchiveTitle = element => (element?.value || element?.textContent || '').trim() === 'Archive';
+      const hasTargetTitle = element => (element?.value || element?.textContent || '').trim() === targetProjectName;
       const titleInput = document.querySelector('input.editable-text-input');
       const workspaceReady = !!document.querySelector('.ProseMirror[role="textbox"]') &&
         !!document.querySelector('.settings-trigger-button');
       const needsLogin = location.hostname === 'accounts.google.com' || /^(?:sign in|登录)/i.test(document.title);
-      const archiveWorkspace = hasArchiveTitle(titleInput) || /^Archive(?:$| [|–—-] )/.test(document.title);
+      const archiveWorkspace = hasTargetTitle(titleInput) || new RegExp('^' + escapedProjectName + '(?:$| [|–—-] )').test(document.title);
       const isProject = location.pathname.includes('/project/');
       if (isProject || needsLogin) {
         return { url: location.href, needsLogin, workspaceReady, archiveWorkspace, projectPath: isProject ? location.pathname : null };
@@ -1080,8 +1088,8 @@ async function readFlowProjects(Runtime: any, projectPath?: string, focusRename 
         if (buttons(targetCard).some(button => /edit project|rename project|编辑项目|重新命名|重命名|^edit$/i.test(label(button)))) break;
       }
       const archiveTitle = Array.from(document.querySelectorAll('.project-title-text, h2, h3, span'))
-        .find(element => element.children.length === 0 && hasArchiveTitle(element) && rect(element));
-      let archiveLink = links.find(link => hasArchiveTitle(titleOf(link)) || hasArchiveTitle(link)) ||
+        .find(element => element.children.length === 0 && hasTargetTitle(element) && rect(element));
+      let archiveLink = links.find(link => hasTargetTitle(titleOf(link)) || hasTargetTitle(link)) ||
         archiveTitle?.closest('a[href*="/project/"]');
       for (let parent = archiveTitle?.parentElement, i = 0; !archiveLink && parent && i < 4; parent = parent.parentElement, i++) {
         const nearbyLinks = parent.querySelectorAll('a[href*="/project/"]');
@@ -1113,8 +1121,8 @@ async function readFlowProjects(Runtime: any, projectPath?: string, focusRename 
         archiveEntry: !targetPath && rect(archiveLink || archiveTitle),
         archiveHref: archiveLink?.href,
         targetHref: targetLink?.href,
-        targetIsArchive: targetCard && (hasArchiveTitle(titleOf(targetCard)) ||
-          Array.from(targetCard.querySelectorAll('.project-title-text, h2, h3, span')).some(hasArchiveTitle)),
+        targetIsArchive: targetCard && (hasTargetTitle(titleOf(targetCard)) ||
+          Array.from(targetCard.querySelectorAll('.project-title-text, h2, h3, span')).some(hasTargetTitle)),
         newProject: rect(newProject),
         renameButton: rect(renameButton),
         renameInput: rect(renameInput),
@@ -1126,13 +1134,20 @@ async function readFlowProjects(Runtime: any, projectPath?: string, focusRename 
   return response.result?.value;
 }
 
-async function waitForFlowProject(Runtime: any, checkCancel: () => void, condition: (state: any) => boolean,
-  error: string, projectPath?: string, attempts = 90) {
+async function waitForFlowProject(
+  Runtime: any,
+  checkCancel: () => void,
+  condition: (state: any) => boolean,
+  error: string,
+  projectPath?: string,
+  attempts = 90,
+  projectName = 'Archive'
+) {
   for (let i = 0; i < attempts; i++) {
     checkCancel();
     let state: any = null;
     try {
-      state = await readFlowProjects(Runtime, projectPath);
+      state = await readFlowProjects(Runtime, projectPath, false, projectName);
     } catch {
       // 页面跳转或资源加载过程中可能短暂销毁执行上下文，等待下一轮继续检测
       state = null;
@@ -1144,15 +1159,46 @@ async function waitForFlowProject(Runtime: any, checkCancel: () => void, conditi
   throw new Error(error);
 }
 
-export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: any, checkCancel: () => void) {
+export async function ensureInArchiveWorkspace(
+  Page: any,
+  Runtime: any,
+  Input: any,
+  checkCancel: () => void,
+  projectName = 'Archive',
+  knownProjectUrl?: string | null
+): Promise<string | null> {
+  const targetName = (projectName || 'Archive').trim() || 'Archive';
   let initial: any = null;
   try {
-    initial = await readFlowProjects(Runtime);
+    initial = await readFlowProjects(Runtime, undefined, false, targetName);
   } catch {
     initial = null;
   }
   if (initial?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
-  if (initial?.url && isFlowPage(initial.url) && initial.workspaceReady && initial.archiveWorkspace) return;
+  if (initial?.url && isFlowPage(initial.url) && initial.workspaceReady && initial.archiveWorkspace) {
+    return initial.url;
+  }
+
+  // 若已缓存该槽位专属项目地址，先直达尝试，避免每次都先回首页列表
+  if (knownProjectUrl && isFlowPage(knownProjectUrl)) {
+    try {
+      await Page.navigate({ url: knownProjectUrl });
+      const directState = await waitForFlowProject(
+        Runtime,
+        checkCancel,
+        state => !!state.projectPath && state.workspaceReady && state.archiveWorkspace,
+        `直达 ${targetName} 项目超时`,
+        undefined,
+        15,
+        targetName
+      );
+      if (directState?.url) return directState.url;
+    } catch (directErr: any) {
+      if (directErr?.message === 'CANCELLED' || /登录/.test(directErr?.message || '')) throw directErr;
+      // 缓存地址失效或被改名，降级走首页列表查找/创建
+    }
+  }
+
   if (!initial?.url || !isFlowPage(initial.url) || initial.projectPath) {
     await Page.navigate({ url: FLOW_HOME_URL });
   }
@@ -1162,28 +1208,28 @@ export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: a
     if (state.archiveEntry) return true;
     readyScans = state.newProject && !state.busy ? readyScans + 1 : 0;
     return readyScans >= 3;
-  }, '未能加载 Flow 项目列表或找到新建项目按钮', undefined, 90);
+  }, '未能加载 Flow 项目列表或找到新建项目按钮', undefined, 90, targetName);
   if (home.archiveEntry) {
     if (home.archiveHref && isFlowPage(home.archiveHref)) await Page.navigate({ url: home.archiveHref });
     else await click(Input, home.archiveEntry);
   } else {
-    // Click once and remember the new project URL before returning to the list to rename it.
+    // 首次创建固定复用项目（如 Archive / Archive-2 ...），后续永久复用，不会持续增长
     await click(Input, home.newProject);
     const created = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath,
-      'Flow 未打开新建的项目', undefined, 90);
+      'Flow 未打开新建的项目', undefined, 90, targetName);
     await Page.navigate({ url: home.url });
     let card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref &&
       (state.targetIsArchive || !!state.renameButton || !!state.renameInput),
-      '在 Flow 项目列表中找不到新建项目的重命名入口', created.projectPath, 90);
+      `在 Flow 项目列表中找不到新建项目 ${targetName} 的重命名入口`, created.projectPath, 90, targetName);
     if (!card.targetIsArchive) {
       if (!card.renameInput) await click(Input, card.renameButton);
       await waitForFlowProject(Runtime, checkCancel, state => !!state.renameInput,
-        'Flow 未打开项目名称输入框', created.projectPath, 20);
-      const field = await readFlowProjects(Runtime, created.projectPath, true);
+        'Flow 未打开项目名称输入框', created.projectPath, 20, targetName);
+      const field = await readFlowProjects(Runtime, created.projectPath, true, targetName);
       if (!field?.renameInput) throw new Error('Flow 项目名称输入框已关闭');
-      await Input.insertText({ text: 'Archive' });
+      await Input.insertText({ text: targetName });
 
-      const editing = await readFlowProjects(Runtime, created.projectPath);
+      const editing = await readFlowProjects(Runtime, created.projectPath, false, targetName);
       if (editing?.saveRename) {
         await click(Input, editing.saveRename);
       } else {
@@ -1192,14 +1238,15 @@ export async function ensureInArchiveWorkspace(Page: any, Runtime: any, Input: a
         await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
       }
       card = await waitForFlowProject(Runtime, checkCancel, state => !!state.targetHref && state.targetIsArchive && !state.renameInput,
-        'Flow 未确认 Archive 项目名称', created.projectPath, 60);
+        `Flow 未确认 ${targetName} 项目名称`, created.projectPath, 60, targetName);
     }
-    if (!isFlowPage(card.targetHref)) throw new Error('新建的 Archive 项目地址无效');
+    if (!isFlowPage(card.targetHref)) throw new Error(`新建的 ${targetName} 项目地址无效`);
     await Page.navigate({ url: card.targetHref });
   }
 
-  await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
-    '未能加载 Archive 项目编辑器', undefined, 120);
+  const readyState = await waitForFlowProject(Runtime, checkCancel, state => !!state.projectPath && state.workspaceReady,
+    `未能加载 ${targetName} 项目编辑器`, undefined, 120, targetName);
+  return readyState?.url || null;
 }
 
 /**
@@ -2030,15 +2077,24 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       const pendingSnapshots = new Map();
       let nextSeq = 0;
 
+      const isOwnedByActiveSlot = card => {
+        const sid = card?.dataset?.callgmSlot;
+        return Boolean(sid && slots.has(sid));
+      };
+
       const isBaseline = card =>
-        baselineCards.has(card) ||
-        card.dataset?.callgmBaseline === '1' ||
-        mediaKeys(card).some(k => baselineMedia.has(k));
+        !isOwnedByActiveSlot(card) && (
+          baselineCards.has(card) ||
+          card.dataset?.callgmBaseline === '1' ||
+          mediaKeys(card).some(k => baselineMedia.has(k))
+        );
 
       const isReleased = card =>
-        releasedCards.has(card) ||
-        card.dataset?.callgmReleased === '1' ||
-        mediaKeys(card).some(k => releasedMedia.has(k));
+        !isOwnedByActiveSlot(card) && (
+          releasedCards.has(card) ||
+          card.dataset?.callgmReleased === '1' ||
+          mediaKeys(card).some(k => releasedMedia.has(k))
+        );
 
       const snapshotBaselineNow = () => {
         for (const c of cards()) {
@@ -2052,12 +2108,11 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
 
       snapshotBaselineNow();
 
-      const getActiveLeadingCards = () => {
-        const entries = cards();
-        const baselineIdx = entries.findIndex(isBaseline);
-        const leading = baselineIdx >= 0 ? entries.slice(0, baselineIdx) : entries;
-        return leading.filter(c => !isBaseline(c) && !isReleased(c));
-      };
+      // 注意：Google Flow 采用多列瀑布流（Masonry）布局，DOM 顺序按列排布，
+      // 批量图/视频并发时新卡片会落在第 2/3 列（DOM 索引位于第 1 列 baseline 卡片之后），
+      // 绝不能用 entries.slice(0, baselineIdx) 截断，必须全量过滤 !isBaseline && !isReleased。
+      const getActiveLeadingCards = () =>
+        cards().filter(c => !isBaseline(c) && !isReleased(c));
 
       const getActiveCandidates = (mode = 'video') => {
         const leading = getActiveLeadingCards();
@@ -2164,6 +2219,21 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
                 assignedCards.add(c);
               }
             }
+            if (matched.length < slot.expectedCount && slot.apiTokens.size > 0) {
+              const remaining = modeCandidates.filter(c => !assignedCards.has(c));
+              const hays = remaining.map(c => ({ card: c, hay: mediaKeys(c).join(' ') + ' ' + (c.innerHTML || '').slice(0, 6000) }));
+              for (const tok of slot.apiTokens) {
+                if (matched.length >= slot.expectedCount) break;
+                if (!tok || pageUrl.includes(tok)) continue;
+                const hits = hays.filter(entry => !assignedCards.has(entry.card) && entry.hay.includes(tok));
+                if (hits.length >= 1 && hits.length <= slot.expectedCount - matched.length) {
+                  for (const h of hits) {
+                    matched.push(h.card);
+                    assignedCards.add(h.card);
+                  }
+                }
+              }
+            }
             if (matched.length > slot.cards.length) {
               bindSlotToCards(slot, matched);
             }
@@ -2198,15 +2268,46 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           }
         }
 
-        // Pass 3: 当没有正在等待认领的新提交时，对因 Angular 网格整体重绘而断连的槽位按“最新在前”顺序还原绑定
-        if (pendingSnapshots.size === 0) {
-          for (const targetMode of ['video', 'image']) {
-            const unboundSlots = Array.from(slots.values())
-              .filter(s => s.mode === targetMode && !assignedSlots.has(s))
-              .sort((a, b) => b.seq - a.seq);
+        // Pass 3: 按模式独立还原因 Angular 瀑布流/网格整体重绘而断连的槽位（视频提交不阻塞生图槽位重绑，反之亦然）
+        for (const targetMode of ['video', 'image']) {
+          const hasPendingSameMode = Array.from(pendingSnapshots.values()).some(p => p.mode === targetMode);
+          if (hasPendingSameMode) continue;
+
+          const unboundSlots = Array.from(slots.values())
+            .filter(s => s.mode === targetMode && !assignedSlots.has(s))
+            .sort((a, b) => b.seq - a.seq);
+          if (unboundSlots.length === 0) continue;
+
+          const isExplicitType = c =>
+            targetMode === 'image' ? (isPureImageCard(c) || imageReady(c)) : !!videoTile(c);
+
+          const unassignedTyped = allCandidates.filter(c => !assignedCards.has(c) && cardMatchesMode(c, targetMode) && isExplicitType(c));
+          const neededTotal = unboundSlots.reduce((sum, s) => sum + Math.max(0, s.expectedCount - (s.cards?.length || 0)), 0);
+
+          // 3a: 优先绑定明确类型匹配的卡片（即使页面上同时存在另一种模式的占位卡也能精准恢复）
+          if (neededTotal > 0 && unassignedTyped.length > 0 && (unassignedTyped.length === neededTotal || unboundSlots.length === 1)) {
+            let cursor = 0;
+            for (const s of unboundSlots) {
+              const need = Math.max(0, s.expectedCount - (s.cards?.length || 0));
+              if (need <= 0) continue;
+              const take = unassignedTyped.slice(cursor, cursor + need);
+              cursor += take.length;
+              if (take.length === 0) continue;
+              if (targetMode === 'image') {
+                bindSlotToCards(s, [...(s.cards || []), ...take]);
+              } else if (take[0]) {
+                bindSlotToCard(s, take[0]);
+              }
+              for (const c of take) assignedCards.add(c);
+              if ((s.cards?.length || 0) >= s.expectedCount) assignedSlots.add(s);
+            }
+            continue;
+          }
+
+          // 3b: 若全页面无任何正在等待认领的提交，兜底按精确数量匹配未定型占位卡
+          if (pendingSnapshots.size === 0) {
             const unassignedCards = allCandidates.filter(c => !assignedCards.has(c) && cardMatchesMode(c, targetMode));
-            const neededTotal = unboundSlots.reduce((sum, s) => sum + Math.max(0, s.expectedCount - (s.cards?.length || 0)), 0);
-            if (unboundSlots.length > 0 && neededTotal > 0 && neededTotal === unassignedCards.length) {
+            if (neededTotal > 0 && neededTotal === unassignedCards.length) {
               let cursor = 0;
               for (const s of unboundSlots) {
                 const need = Math.max(0, s.expectedCount - (s.cards?.length || 0));
@@ -2243,27 +2344,37 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       };
 
       const observer = new MutationObserver(records => {
+        const batchRemoved = [];
+        const batchAdded = [];
         for (const record of records) {
           if (record.type !== 'childList') continue;
-          const removedCards = Array.from(record.removedNodes).map(findCardInNode).filter(Boolean);
-          const addedCards = Array.from(record.addedNodes).map(findCardInNode).filter(Boolean);
-          if (removedCards.length === 1 && addedCards.length === 1) {
-            const removed = removedCards[0];
-            const inserted = addedCards[0];
-            if (!isBaseline(inserted) && !isReleased(inserted) && !ownedCards.has(inserted)) {
-              for (const slot of slots.values()) {
-                const idx = (slot.cards || []).indexOf(removed);
-                if (idx >= 0) {
-                  if (slot.mode === 'image') {
-                    const nextCards = [...slot.cards];
-                    nextCards[idx] = inserted;
-                    bindSlotToCards(slot, nextCards);
-                  } else {
-                    bindSlotToCard(slot, inserted);
-                  }
-                  break;
-                }
+          for (const n of Array.from(record.removedNodes)) {
+            const c = findCardInNode(n);
+            if (c && !batchRemoved.includes(c)) batchRemoved.push(c);
+          }
+          for (const n of Array.from(record.addedNodes)) {
+            const c = findCardInNode(n);
+            if (c && c.isConnected && !batchAdded.includes(c)) batchAdded.push(c);
+          }
+        }
+        const usableAdded = batchAdded.filter(c => !isBaseline(c) && !isReleased(c) && !ownedCards.has(c));
+        if (batchRemoved.length > 0 && usableAdded.length > 0) {
+          const usedAdded = new Set();
+          for (const removed of batchRemoved) {
+            for (const slot of slots.values()) {
+              const idx = (slot.cards || []).indexOf(removed);
+              if (idx < 0) continue;
+              const replacement = usableAdded.find(c => !usedAdded.has(c) && cardMatchesMode(c, slot.mode));
+              if (!replacement) continue;
+              usedAdded.add(replacement);
+              if (slot.mode === 'image') {
+                const nextCards = [...slot.cards];
+                nextCards[idx] = replacement;
+                bindSlotToCards(slot, nextCards);
+              } else {
+                bindSlotToCard(slot, replacement);
               }
+              break;
             }
           }
         }
@@ -2292,14 +2403,26 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       const inspectInternal = slotId => {
         const slot = slots.get(slotId);
         if (!slot) return { status: 'failed', failure: '未找到该任务的 Flow 卡片绑定记录' };
-        const { candidateSet } = reconcile();
+        let { candidates, candidateSet } = reconcile();
 
         if (slot.mode === 'image') {
-          const validCards = (slot.cards || []).filter(c => c && c.isConnected && candidateSet.has(c));
+          let validCards = (slot.cards || []).filter(c => c && c.isConnected && candidateSet.has(c));
+          if (validCards.length === 0) {
+            // 兜底挽救：检查页面是否有已就绪/明确为生图卡片但尚未被认领的新卡片
+            const hasPendingImage = Array.from(pendingSnapshots.values()).some(p => p.mode === 'image');
+            if (!hasPendingImage) {
+              const rescue = candidates.filter(c => !ownedCards.has(c) && (imageReady(c) || isPureImageCard(c)));
+              if (rescue.length > 0) {
+                bindSlotToCards(slot, rescue.slice(0, slot.expectedCount));
+                ({ candidates, candidateSet } = reconcile());
+                validCards = (slot.cards || []).filter(c => c && c.isConnected && candidateSet.has(c));
+              }
+            }
+          }
           if (validCards.length === 0) {
             if (!slot.detachedAt) slot.detachedAt = Date.now();
-            if (Date.now() - slot.detachedAt > 25000) {
-              return { status: 'failed', failure: 'Flow 生图卡片已从页面消失（可能被审核拦截或限流）' };
+            if (Date.now() - slot.detachedAt > 40000) {
+              return { status: 'failed', failure: '未在页面追踪到 Flow 生图卡片（页面重排或生成被拦截）' };
             }
             return { status: 'waiting', cards: [] };
           }
@@ -2327,9 +2450,19 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
         }
 
         if (!slot.card || !slot.card.isConnected || !candidateSet.has(slot.card)) {
+          const hasPendingVideo = Array.from(pendingSnapshots.values()).some(p => p.mode === 'video');
+          if (!hasPendingVideo) {
+            const rescue = candidates.find(c => !ownedCards.has(c) && !!videoTile(c));
+            if (rescue) {
+              bindSlotToCard(slot, rescue);
+              ({ candidates, candidateSet } = reconcile());
+            }
+          }
+        }
+        if (!slot.card || !slot.card.isConnected || !candidateSet.has(slot.card)) {
           if (!slot.detachedAt) slot.detachedAt = Date.now();
-          if (Date.now() - slot.detachedAt > 25000) {
-            return { status: 'failed', failure: 'Flow 生成卡片已从页面消失（可能被审核拦截或限流）' };
+          if (Date.now() - slot.detachedAt > 40000) {
+            return { status: 'failed', failure: '未在页面追踪到 Flow 生成卡片（页面重排或生成被拦截）' };
           }
           return { status: 'waiting' };
         }
@@ -2376,9 +2509,14 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
             const eligible = candidates.filter(c =>
               isGenerating(c) || isEmptyImagePlaceholder(c) || !!failureOf(c) || !!imageTile(c) || imageReady(c)
             );
-            const unassigned = eligible.filter(c => !ownedCards.has(c));
+            const unassigned = eligible.filter(c => !ownedCards.has(c) && !isOwnedByActiveSlot(c));
             const freshFirst = unassigned.filter(c => !snap.beforeCards.has(c));
-            const pool = freshFirst.length > 0 ? freshFirst : unassigned;
+            const rawPool = freshFirst.length > 0 ? freshFirst : unassigned;
+            // 优先认领已显式标记为生图卡片的节点，避免与并发视频占位卡混淆
+            const pool = [
+              ...rawPool.filter(c => isPureImageCard(c) || imageReady(c)),
+              ...rawPool.filter(c => !isPureImageCard(c) && !imageReady(c)),
+            ];
             const minRequired = allowPartial ? 1 : needCount;
 
             if (pool.length >= minRequired) {
@@ -2813,6 +2951,21 @@ function extractImageDownloadUrlsFromJson(text: string): string[] {
   return results;
 }
 
+interface FlowTabLane {
+  laneIndex: number;
+  projectName: string;
+  targetId: string | null;
+  client: any | null;
+  registry: FlowMultiCardRegistryHandle | null;
+  busy: boolean;
+  currentSlotId: string | null;
+  focusEmulationActive: boolean;
+  currentCaptureSlotId: string | null;
+  captureRequestToSlot: Map<string, string>;
+  capturedTokens: Map<string, Set<string>>;
+  activeDownloadSession: ActiveDownloadCaptureSession | null;
+}
+
 class FlowSessionCoordinator {
   readonly port: number;
   readonly slotSemaphore = new DynamicSemaphore();
@@ -2820,14 +2973,9 @@ class FlowSessionCoordinator {
   readonly downloadDirLock = new AsyncMutex();
   private readonly sessionLock = new AsyncMutex();
   private refCount = 0;
-  private focusEmulationRefCount = 0;
-  private client: any = null;
-  private registry: FlowMultiCardRegistryHandle | null = null;
+  private lanes = new Map<number, FlowTabLane>();
+  private knownProjectUrls = new Map<number, string>();
   private activeSlotIds = new Set<string>();
-  private currentCaptureSlotId: string | null = null;
-  private captureRequestToSlot = new Map<string, string>();
-  private capturedTokens = new Map<string, Set<string>>();
-  private activeDownloadSession: ActiveDownloadCaptureSession | null = null;
   private isDrainingForRestart = false;
   private drainWaiters: Array<() => void> = [];
   private restartPromise: Promise<{ ok: boolean; error?: string }> | null = null;
@@ -2842,6 +2990,16 @@ class FlowSessionCoordinator {
 
   get drainingForRestart() {
     return this.isDrainingForRestart;
+  }
+
+  getKnownProjectUrl(laneIndex: number): string | null {
+    return this.knownProjectUrls.get(laneIndex) || null;
+  }
+
+  setKnownProjectUrl(laneIndex: number, url: string) {
+    if (url && isFlowPage(url)) {
+      this.knownProjectUrls.set(laneIndex, url);
+    }
   }
 
   async waitUntilNotDraining(checkCancel?: () => void): Promise<void> {
@@ -2871,46 +3029,47 @@ class FlowSessionCoordinator {
 
   unregisterActiveSlot(slotId: string) {
     this.activeSlotIds.delete(slotId);
-    this.capturedTokens.delete(slotId);
   }
 
-  startApiCapture(slotId: string) {
-    this.currentCaptureSlotId = slotId;
-    if (!this.capturedTokens.has(slotId)) this.capturedTokens.set(slotId, new Set());
+  startApiCapture(lane: FlowTabLane, slotId: string) {
+    lane.currentCaptureSlotId = slotId;
+    if (!lane.capturedTokens.has(slotId)) lane.capturedTokens.set(slotId, new Set());
   }
 
-  stopApiCapture(slotId: string) {
-    if (this.currentCaptureSlotId === slotId) this.currentCaptureSlotId = null;
+  stopApiCapture(lane: FlowTabLane, slotId: string) {
+    if (lane.currentCaptureSlotId === slotId) lane.currentCaptureSlotId = null;
   }
 
-  getCapturedTokens(slotId: string): string[] {
-    return Array.from(this.capturedTokens.get(slotId) || []);
+  getCapturedTokens(lane: FlowTabLane, slotId: string): string[] {
+    return Array.from(lane.capturedTokens.get(slotId) || []);
   }
 
-  async acquireFocusEmulation(): Promise<void> {
-    this.focusEmulationRefCount++;
-    if (this.focusEmulationRefCount === 1 && this.client?.Emulation) {
-      await this.client.Emulation.setFocusEmulationEnabled({ enabled: true }).catch(() => {});
+  async acquireFocusEmulation(lane: FlowTabLane): Promise<void> {
+    if (!lane.focusEmulationActive && lane.client?.Emulation) {
+      lane.focusEmulationActive = true;
+      await lane.client.Emulation.setFocusEmulationEnabled({ enabled: true }).catch(() => {});
     }
   }
 
-  async releaseFocusEmulation(): Promise<void> {
-    this.focusEmulationRefCount = Math.max(0, this.focusEmulationRefCount - 1);
-    if (this.focusEmulationRefCount === 0 && this.client?.Emulation) {
-      await this.client.Emulation.setFocusEmulationEnabled({ enabled: false }).catch(() => {});
+  async releaseFocusEmulation(lane: FlowTabLane): Promise<void> {
+    if (lane.focusEmulationActive) {
+      lane.focusEmulationActive = false;
+      if (lane.client?.Emulation) {
+        await lane.client.Emulation.setFocusEmulationEnabled({ enabled: false }).catch(() => {});
+      }
     }
   }
 
-  async setDownloadBehavior(downloadPath: string): Promise<void> {
-    if (!this.client) return;
+  async setDownloadBehavior(lane: FlowTabLane, downloadPath: string): Promise<void> {
+    if (!lane.client) return;
     try {
-      await this.client.send('Browser.setDownloadBehavior', {
+      await lane.client.send('Browser.setDownloadBehavior', {
         behavior: 'allow',
         downloadPath,
         eventsEnabled: true
       });
     } catch {
-      await this.client.send('Page.setDownloadBehavior', {
+      await lane.client.send('Page.setDownloadBehavior', {
         behavior: 'allow',
         downloadPath
       });
@@ -2918,6 +3077,7 @@ class FlowSessionCoordinator {
   }
 
   startDownloadCapture(
+    lane: FlowTabLane,
     resolution: FlowDownloadResolution | FlowImageDownloadResolution,
     preClickUrls: string[],
     mediaType: FlowMediaType = 'video'
@@ -2937,13 +3097,13 @@ class FlowSessionCoordinator {
       seenCapturedUrls: new Set(),
       pendingJsonRequestIds: new Set()
     };
-    this.activeDownloadSession = session;
+    lane.activeDownloadSession = session;
     return session;
   }
 
-  stopDownloadCapture(session?: ActiveDownloadCaptureSession) {
-    if (!session || this.activeDownloadSession === session) {
-      this.activeDownloadSession = null;
+  stopDownloadCapture(lane: FlowTabLane, session?: ActiveDownloadCaptureSession) {
+    if (!session || lane.activeDownloadSession === session) {
+      lane.activeDownloadSession = null;
     }
   }
 
@@ -2973,209 +3133,371 @@ class FlowSessionCoordinator {
     console.log(`[FlowAI-直链捕获] 📡 捕获下载直链 (${source}): ${url.slice(0, 110)}${url.length > 110 ? '...' : ''}`);
   }
 
-  private async ensureClientLocked(worker?: WorkerFlowOptions): Promise<any> {
-      if (this.client) {
-        try {
-          await this.client.Runtime.evaluate({ expression: '1', returnByValue: true });
-        } catch {
-          try { await this.registry?.dispose(); } catch {}
-          try { await this.client.close(); } catch {}
-          this.client = null;
-          this.registry = null;
-          this.focusEmulationRefCount = 0;
-        }
-      }
-
-      if (!this.client) {
-        const launched = await ensureBrowserLaunched({ flow: Boolean(worker) || this.port === FLOW_CHROME_PORT });
-        if (!launched) {
-          throw new Error('无法启动受控 Chrome 浏览器');
-        }
-
-        const targets = await CDP.List({ port: this.port });
-        let flowTarget = targets.find((target: any) => target.type === 'page' && isFlowPage(target.url));
-        if (!flowTarget) {
-          flowTarget = await CDP.New({ url: FLOW_HOME_URL, port: this.port });
-          await new Promise(r => setTimeout(r, randomInt(3500, 5500)));
-        }
-
-        const client = await CDP({ target: flowTarget.id, port: this.port });
-        await client.Network.enable();
-        await client.Page.enable();
-        await client.Runtime.enable();
-        await client.DOM.enable();
-
-        // 监听浏览器原生下载事件（Browser.setDownloadBehavior eventsEnabled: true）
-        client.on('Browser.downloadWillBegin', (params: any) => {
-          const dlSession = this.activeDownloadSession;
-          if (!dlSession || !params?.guid) return;
-          const now = Date.now();
-          const url = String(params.url || '');
-          const suggestedFilename = String(params.suggestedFilename || '');
-          dlSession.browserDownloads.set(params.guid, {
-            guid: params.guid,
-            url,
-            suggestedFilename,
-            state: 'inProgress',
-            receivedBytes: 0,
-            totalBytes: 0,
-            startedAt: now,
-            updatedAt: now
-          });
-          console.log(`[FlowAI-下载事件] ⬇️ 浏览器开始下载: ${suggestedFilename || params.guid}`);
-          if (url) {
-            this.recordCapturedDownloadUrl(dlSession, url, 'browser', suggestedFilename);
-          }
-        });
-
-        client.on('Browser.downloadProgress', (params: any) => {
-          const dlSession = this.activeDownloadSession;
-          if (!dlSession || !params?.guid) return;
-          const rec = dlSession.browserDownloads.get(params.guid);
-          if (!rec) return;
-          rec.receivedBytes = Number(params.receivedBytes || rec.receivedBytes || 0);
-          rec.totalBytes = Number(params.totalBytes || rec.totalBytes || 0);
-          rec.updatedAt = Date.now();
-          if (params.state === 'completed' || params.state === 'canceled' || params.state === 'inProgress') {
-            rec.state = params.state;
-          }
-          if (params.state === 'completed') {
-            console.log(`[FlowAI-下载事件] ✅ 浏览器报告下载完成: ${rec.suggestedFilename || rec.guid} (${(rec.receivedBytes / 1024 / 1024).toFixed(2)} MB)`);
-          } else if (params.state === 'canceled') {
-            console.warn(`[FlowAI-下载事件] ⚠️ 浏览器下载被取消/中断: ${rec.suggestedFilename || rec.guid}，准备切换直链直接拉取`);
-          }
-        });
-
-        // 监听点击生成期间的 Flow 接口返回（卡片指纹）以及下载期间的超分/导出直链
-        client.Network.responseReceived((params: any) => {
-          const url: string = params?.response?.url || '';
-          const status: number = Number(params?.response?.status || 0);
-          const mime: string = (params?.response?.mimeType || '').toLowerCase();
-          const headersObj: Record<string, string> = params?.response?.headers || {};
-          const disposition = String(
-            headersObj['content-disposition'] || headersObj['Content-Disposition'] || ''
-          ).toLowerCase();
-
-          const slotId = this.currentCaptureSlotId;
-          if (
-            slotId &&
-            status >= 200 &&
-            status < 300 &&
-            (mime.includes('json') || mime.includes('text')) &&
-            /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
-            /(?:generate|video|batch|media|workflow|project|operations)/i.test(url)
-          ) {
-            this.captureRequestToSlot.set(params.requestId, slotId);
-          }
-
-          const dlSession = this.activeDownloadSession;
-          if (dlSession && status >= 200 && status < 300) {
-            const isExplicitAttachment = disposition.includes('attachment') && !mime.includes('html') && !mime.includes('json');
-            const isUpsampleMedia =
-              dlSession.mediaType === 'image'
-                ? /^image\/(?:png|jpeg|jpg|webp)$/i.test(mime) &&
-                  /(?:upsampl|upscal|download|export|1k|2k|4k|alt=media|storage\.googleapis\.com|googleusercontent\.com)/i.test(url)
-                : (mime.startsWith('video/') || (dlSession.resolution === '270p' && mime === 'image/gif')) &&
-                  /(?:upsampl|upscal|download|export|1080|2160|4k|gif|alt=media)/i.test(url);
-
-            if (isExplicitAttachment || isUpsampleMedia) {
-              this.recordCapturedDownloadUrl(dlSession, url, 'network-media');
-            } else if (
-              (mime.includes('json') || mime.includes('text')) &&
-              /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
-              /(?:upsampl|upscal|download|export|gif)/i.test(url)
-            ) {
-              dlSession.pendingJsonRequestIds.add(params.requestId);
-            }
-          }
-        });
-
-        client.Network.loadingFinished(async (params: any) => {
-          const requestId = params?.requestId;
-          if (!requestId) return;
-
-          const slotId = this.captureRequestToSlot.get(requestId);
-          const dlSession = this.activeDownloadSession;
-          const isDownloadJson = !!(dlSession && dlSession.pendingJsonRequestIds.has(requestId));
-
-          if (!slotId && !isDownloadJson) return;
-          if (slotId) this.captureRequestToSlot.delete(requestId);
-          if (isDownloadJson && dlSession) dlSession.pendingJsonRequestIds.delete(requestId);
-
-          try {
-            const bodyRes = await client.Network.getResponseBody({ requestId });
-            const text: string = bodyRes?.body || '';
-            if (!text) return;
-
-            if (slotId) {
-              const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [];
-              if (matches.length > 0) {
-                let bucket = this.capturedTokens.get(slotId);
-                if (!bucket) {
-                  bucket = new Set();
-                  this.capturedTokens.set(slotId, bucket);
-                }
-                const uniqueNew: string[] = [];
-                for (const tok of matches.slice(0, 12)) {
-                  if (!bucket.has(tok)) {
-                    bucket.add(tok);
-                    uniqueNew.push(tok);
-                  }
-                }
-                if (uniqueNew.length > 0 && this.registry) {
-                  await this.registry.attachApiTokens(slotId, uniqueNew).catch(() => {});
-                }
-              }
-            }
-
-            if (isDownloadJson && dlSession && this.activeDownloadSession === dlSession) {
-              const foundUrls =
-                dlSession.mediaType === 'image'
-                  ? extractImageDownloadUrlsFromJson(text)
-                  : extractVideoDownloadUrlsFromJson(text, dlSession.resolution as FlowDownloadResolution);
-              for (const foundUrl of foundUrls) {
-                this.recordCapturedDownloadUrl(dlSession, foundUrl, 'network-json');
-              }
-            }
-          } catch {}
-        });
-
-        this.client = client;
-        this.registry = null;
-      }
-
-      return this.client;
+  private createLaneObj(laneIndex: number): FlowTabLane {
+    return {
+      laneIndex,
+      projectName: getFlowLaneProjectName(laneIndex),
+      targetId: null,
+      client: null,
+      registry: null,
+      busy: false,
+      currentSlotId: null,
+      focusEmulationActive: false,
+      currentCaptureSlotId: null,
+      captureRequestToSlot: new Map(),
+      capturedTokens: new Map(),
+      activeDownloadSession: null
+    };
   }
 
-  async acquireSession(worker?: WorkerFlowOptions): Promise<any> {
-    return this.sessionLock.runExclusive(async () => {
-      const client = await this.ensureClientLocked(worker);
+  private async disposeLaneClient(lane: FlowTabLane, clearTarget = false): Promise<void> {
+    lane.currentCaptureSlotId = null;
+    lane.captureRequestToSlot.clear();
+    lane.capturedTokens.clear();
+    lane.activeDownloadSession = null;
+    lane.focusEmulationActive = false;
+    if (lane.registry) {
+      await lane.registry.dispose().catch(() => {});
+      lane.registry = null;
+    }
+    if (lane.client) {
+      try { await lane.client.close(); } catch {}
+      lane.client = null;
+    }
+    if (clearTarget) {
+      lane.targetId = null;
+    }
+  }
+
+  private urlMatchesProjectPath(tabUrl: string, knownUrl: string | null): boolean {
+    if (!tabUrl || !knownUrl) return false;
+    try {
+      const a = new URL(tabUrl);
+      const b = new URL(knownUrl);
+      return a.pathname === b.pathname && b.pathname.includes('/project/');
+    } catch {
+      return false;
+    }
+  }
+
+  private async ensureLaneClientLocked(lane: FlowTabLane, worker?: WorkerFlowOptions): Promise<any> {
+    if (lane.client) {
+      try {
+        await lane.client.Runtime.evaluate({ expression: '1', returnByValue: true });
+      } catch {
+        await this.disposeLaneClient(lane, true);
+      }
+    }
+
+    if (!lane.client) {
+      const launched = await ensureBrowserLaunched({ flow: Boolean(worker) || this.port === FLOW_CHROME_PORT });
+      if (!launched) {
+        throw new Error('无法启动受控 Chrome 浏览器');
+      }
+
+      const targets = await CDP.List({ port: this.port });
+      const pageTargets = (Array.isArray(targets) ? targets : []).filter((t: any) => t && t.type === 'page' && t.id);
+
+      const claimedTargetIds = new Set<string>();
+      for (const other of this.lanes.values()) {
+        if (other.laneIndex !== lane.laneIndex && other.targetId) {
+          claimedTargetIds.add(other.targetId);
+        }
+      }
+      const otherKnownUrls = Array.from(this.knownProjectUrls.entries())
+        .filter(([idx]) => idx !== lane.laneIndex)
+        .map(([, u]) => u);
+
+      const myKnownUrl = this.knownProjectUrls.get(lane.laneIndex) || null;
+      const unclaimedPages = pageTargets.filter((t: any) => !claimedTargetIds.has(t.id));
+
+      const exactProjectTitleRe = (name: string) => {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`^${escaped}(?:$| [|–—-] )`);
+      };
+      const myTitleRe = exactProjectTitleRe(lane.projectName);
+      const otherLaneTitleRes = Array.from({ length: MAX_FLOW_CONCURRENCY }, (_, idx) => idx)
+        .filter(idx => idx !== lane.laneIndex)
+        .map(idx => exactProjectTitleRe(getFlowLaneProjectName(idx)));
+
+      let flowTarget: any = null;
+      // 1. 优先复用本槽位上次绑定的标签页
+      if (lane.targetId) {
+        flowTarget = unclaimedPages.find((t: any) => t.id === lane.targetId) || null;
+      }
+      // 2. 其次复用已打开本槽位专属项目 URL 的空闲标签页
+      if (!flowTarget && myKnownUrl) {
+        flowTarget = unclaimedPages.find((t: any) => this.urlMatchesProjectPath(String(t.url || ''), myKnownUrl)) || null;
+      }
+      // 3. 跨重启复用：按标签页标题精确匹配本槽位专属项目（如 Archive / Archive-2 ...），避免重启后重复开标签
+      if (!flowTarget) {
+        flowTarget = unclaimedPages.find((t: any) => {
+          const u = String(t.url || '');
+          const title = String(t.title || '').trim();
+          return isFlowPage(u) && myTitleRe.test(title);
+        }) || null;
+      }
+      // 4. 槽位 0 (Archive) 可复用尚未归属其他槽位的任意 Flow 标签页
+      if (!flowTarget && lane.laneIndex === 0) {
+        flowTarget = unclaimedPages.find((t: any) => {
+          const u = String(t.url || '');
+          const title = String(t.title || '').trim();
+          if (!isFlowPage(u)) return false;
+          if (otherKnownUrls.some(otherUrl => this.urlMatchesProjectPath(u, otherUrl))) return false;
+          if (otherLaneTitleRes.some(re => re.test(title))) return false;
+          return true;
+        }) || null;
+      }
+      // 4. 否则为本槽位新开一个专属标签页（固定复用，后续并发不再重复新建）
+      if (!flowTarget) {
+        const openUrl = myKnownUrl && isFlowPage(myKnownUrl) ? myKnownUrl : FLOW_HOME_URL;
+        console.log(`[FlowAI-多标签] 🗂️ 为并发槽位 #${lane.laneIndex + 1} (${lane.projectName}) 打开专属标签页...`);
+        flowTarget = await CDP.New({ url: openUrl, port: this.port });
+        await new Promise(r => setTimeout(r, randomInt(2500, 4000)));
+      }
+
+      const client = await CDP({ target: flowTarget.id, port: this.port });
+      await client.Network.enable();
+      await client.Page.enable();
+      await client.Runtime.enable();
+      await client.DOM.enable();
+
+      // 监听浏览器原生下载事件（仅路由至当前正在下载锁内的本槽位）
+      client.on('Browser.downloadWillBegin', (params: any) => {
+        const dlSession = lane.activeDownloadSession;
+        if (!dlSession || !params?.guid) return;
+        const now = Date.now();
+        const url = String(params.url || '');
+        const suggestedFilename = String(params.suggestedFilename || '');
+        dlSession.browserDownloads.set(params.guid, {
+          guid: params.guid,
+          url,
+          suggestedFilename,
+          state: 'inProgress',
+          receivedBytes: 0,
+          totalBytes: 0,
+          startedAt: now,
+          updatedAt: now
+        });
+        console.log(`[FlowAI-下载事件][${lane.projectName}] ⬇️ 浏览器开始下载: ${suggestedFilename || params.guid}`);
+        if (url) {
+          this.recordCapturedDownloadUrl(dlSession, url, 'browser', suggestedFilename);
+        }
+      });
+
+      client.on('Browser.downloadProgress', (params: any) => {
+        const dlSession = lane.activeDownloadSession;
+        if (!dlSession || !params?.guid) return;
+        const rec = dlSession.browserDownloads.get(params.guid);
+        if (!rec) return;
+        rec.receivedBytes = Number(params.receivedBytes || rec.receivedBytes || 0);
+        rec.totalBytes = Number(params.totalBytes || rec.totalBytes || 0);
+        rec.updatedAt = Date.now();
+        if (params.state === 'completed' || params.state === 'canceled' || params.state === 'inProgress') {
+          rec.state = params.state;
+        }
+        if (params.state === 'completed') {
+          console.log(`[FlowAI-下载事件][${lane.projectName}] ✅ 浏览器报告下载完成: ${rec.suggestedFilename || rec.guid} (${(rec.receivedBytes / 1024 / 1024).toFixed(2)} MB)`);
+        } else if (params.state === 'canceled') {
+          console.warn(`[FlowAI-下载事件][${lane.projectName}] ⚠️ 浏览器下载被取消/中断: ${rec.suggestedFilename || rec.guid}，准备切换直链直接拉取`);
+        }
+      });
+
+      // 监听本标签页专属的 Flow 接口返回与下载直链
+      client.Network.responseReceived((params: any) => {
+        const url: string = params?.response?.url || '';
+        const status: number = Number(params?.response?.status || 0);
+        const mime: string = (params?.response?.mimeType || '').toLowerCase();
+        const headersObj: Record<string, string> = params?.response?.headers || {};
+        const disposition = String(
+          headersObj['content-disposition'] || headersObj['Content-Disposition'] || ''
+        ).toLowerCase();
+
+        const slotId = lane.currentCaptureSlotId;
+        if (
+          slotId &&
+          status >= 200 &&
+          status < 300 &&
+          (mime.includes('json') || mime.includes('text')) &&
+          /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
+          /(?:generate|video|image|batch|media|workflow|project|operations)/i.test(url)
+        ) {
+          lane.captureRequestToSlot.set(params.requestId, slotId);
+        }
+
+        const dlSession = lane.activeDownloadSession;
+        if (dlSession && status >= 200 && status < 300) {
+          const isExplicitAttachment = disposition.includes('attachment') && !mime.includes('html') && !mime.includes('json');
+          const isUpsampleMedia =
+            dlSession.mediaType === 'image'
+              ? /^image\/(?:png|jpeg|jpg|webp)$/i.test(mime) &&
+                /(?:upsampl|upscal|download|export|1k|2k|4k|alt=media|storage\.googleapis\.com|googleusercontent\.com)/i.test(url)
+              : (mime.startsWith('video/') || (dlSession.resolution === '270p' && mime === 'image/gif')) &&
+                /(?:upsampl|upscal|download|export|1080|2160|4k|gif|alt=media)/i.test(url);
+
+          if (isExplicitAttachment || isUpsampleMedia) {
+            this.recordCapturedDownloadUrl(dlSession, url, 'network-media');
+          } else if (
+            (mime.includes('json') || mime.includes('text')) &&
+            /(?:flow\.google\.com|aisandbox-pa\.googleapis\.com|labs\.google)/i.test(url) &&
+            /(?:upsampl|upscal|download|export|gif)/i.test(url)
+          ) {
+            dlSession.pendingJsonRequestIds.add(params.requestId);
+          }
+        }
+      });
+
+      client.Network.loadingFinished(async (params: any) => {
+        const requestId = params?.requestId;
+        if (!requestId) return;
+
+        const slotId = lane.captureRequestToSlot.get(requestId);
+        const dlSession = lane.activeDownloadSession;
+        const isDownloadJson = !!(dlSession && dlSession.pendingJsonRequestIds.has(requestId));
+
+        if (!slotId && !isDownloadJson) return;
+        if (slotId) lane.captureRequestToSlot.delete(requestId);
+        if (isDownloadJson && dlSession) dlSession.pendingJsonRequestIds.delete(requestId);
+
+        try {
+          const bodyRes = await client.Network.getResponseBody({ requestId });
+          const text: string = bodyRes?.body || '';
+          if (!text) return;
+
+          if (slotId) {
+            const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [];
+            if (matches.length > 0) {
+              let bucket = lane.capturedTokens.get(slotId);
+              if (!bucket) {
+                bucket = new Set();
+                lane.capturedTokens.set(slotId, bucket);
+              }
+              const uniqueNew: string[] = [];
+              for (const tok of matches.slice(0, 12)) {
+                if (!bucket.has(tok)) {
+                  bucket.add(tok);
+                  uniqueNew.push(tok);
+                }
+              }
+              if (uniqueNew.length > 0 && lane.registry) {
+                await lane.registry.attachApiTokens(slotId, uniqueNew).catch(() => {});
+              }
+            }
+          }
+
+          if (isDownloadJson && dlSession && lane.activeDownloadSession === dlSession) {
+            const foundUrls =
+              dlSession.mediaType === 'image'
+                ? extractImageDownloadUrlsFromJson(text)
+                : extractVideoDownloadUrlsFromJson(text, dlSession.resolution as FlowDownloadResolution);
+            for (const foundUrl of foundUrls) {
+              this.recordCapturedDownloadUrl(dlSession, foundUrl, 'network-json');
+            }
+          }
+        } catch {}
+      });
+
+      lane.targetId = flowTarget.id;
+      lane.client = client;
+      lane.registry = null;
+    }
+
+    return lane.client;
+  }
+
+  async acquireSession(worker?: WorkerFlowOptions): Promise<void> {
+    await this.sessionLock.runExclusive(async () => {
+      const launched = await ensureBrowserLaunched({ flow: Boolean(worker) || this.port === FLOW_CHROME_PORT });
+      if (!launched) {
+        throw new Error('无法启动受控 Chrome 浏览器');
+      }
       this.refCount++;
-      return client;
     });
   }
 
-  async ensureLiveClient(worker?: WorkerFlowOptions): Promise<any> {
+  async acquireLane(slotId: string, worker?: WorkerFlowOptions): Promise<FlowTabLane> {
     return this.sessionLock.runExclusive(async () => {
-      return this.ensureClientLocked(worker);
+      let chosen: FlowTabLane | null = null;
+      for (let idx = 0; idx < MAX_FLOW_CONCURRENCY; idx++) {
+        const existing = this.lanes.get(idx);
+        if (!existing) {
+          const created = this.createLaneObj(idx);
+          this.lanes.set(idx, created);
+          chosen = created;
+          break;
+        }
+        if (!existing.busy) {
+          chosen = existing;
+          break;
+        }
+      }
+      if (!chosen) {
+        // 兜底：若并发动态调高，追加新槽位
+        const nextIdx = this.lanes.size;
+        const created = this.createLaneObj(nextIdx);
+        this.lanes.set(nextIdx, created);
+        chosen = created;
+      }
+
+      chosen.busy = true;
+      chosen.currentSlotId = slotId;
+      try {
+        await this.ensureLaneClientLocked(chosen, worker);
+        return chosen;
+      } catch (err) {
+        chosen.busy = false;
+        chosen.currentSlotId = null;
+        throw err;
+      }
+    });
+  }
+
+  async ensureLaneLiveClient(lane: FlowTabLane, worker?: WorkerFlowOptions): Promise<any> {
+    return this.sessionLock.runExclusive(async () => {
+      return this.ensureLaneClientLocked(lane, worker);
+    });
+  }
+
+  async ensureLaneRegistry(lane: FlowTabLane): Promise<FlowMultiCardRegistryHandle> {
+    if (lane.registry && (await lane.registry.ping())) {
+      return lane.registry;
+    }
+    lane.registry = await createFlowMultiCardRegistry(lane.client.Runtime);
+    return lane.registry;
+  }
+
+  async releaseLane(lane: FlowTabLane, slotId?: string): Promise<void> {
+    await this.sessionLock.runExclusive(async () => {
+      if (slotId) {
+        lane.capturedTokens.delete(slotId);
+        if (lane.currentCaptureSlotId === slotId) lane.currentCaptureSlotId = null;
+      } else {
+        lane.currentCaptureSlotId = null;
+        lane.capturedTokens.clear();
+      }
+      lane.captureRequestToSlot.clear();
+      lane.activeDownloadSession = null;
+      if (lane.focusEmulationActive) {
+        lane.focusEmulationActive = false;
+        if (lane.client?.Emulation) {
+          await lane.client.Emulation.setFocusEmulationEnabled({ enabled: false }).catch(() => {});
+        }
+      }
+      if (!slotId || lane.currentSlotId === slotId) {
+        lane.busy = false;
+        lane.currentSlotId = null;
+      }
     });
   }
 
   async forceDisposeClient(): Promise<void> {
     await this.sessionLock.runExclusive(async () => {
-      this.currentCaptureSlotId = null;
-      this.captureRequestToSlot.clear();
-      this.capturedTokens.clear();
-      this.activeDownloadSession = null;
-      this.focusEmulationRefCount = 0;
-      if (this.registry) {
-        await this.registry.dispose().catch(() => {});
-        this.registry = null;
+      for (const lane of this.lanes.values()) {
+        await this.disposeLaneClient(lane, true);
+        lane.busy = false;
+        lane.currentSlotId = null;
       }
-      if (this.client) {
-        try { await this.client.close(); } catch {}
-        this.client = null;
-      }
+      this.lanes.clear();
     });
   }
 
@@ -3183,7 +3505,7 @@ class FlowSessionCoordinator {
    * 排空保护 + 安全重启受控 Chrome：
    * 1. 置位 isDrainingForRestart，暂停新任务进入提交区；
    * 2. 等待同机其余并发槽位全部完成（绝不打断正在渲染的兄弟任务）；
-   * 3. 释放 CDP 会话并仅重启当前端口对应的受控 Chrome；
+   * 3. 释放所有标签页的 CDP 会话并仅重启当前端口对应的受控 Chrome；
    * 4. 解除排空锁并唤醒等待队列。
    */
   async drainAndRestartBrowser(options: {
@@ -3265,32 +3587,15 @@ class FlowSessionCoordinator {
     return this.restartPromise;
   }
 
-  async ensureRegistry(): Promise<FlowMultiCardRegistryHandle> {
-    if (this.registry && (await this.registry.ping())) {
-      return this.registry;
-    }
-    this.registry = await createFlowMultiCardRegistry(this.client.Runtime);
-    return this.registry;
-  }
-
   async releaseSession(): Promise<void> {
     await this.sessionLock.runExclusive(async () => {
       this.refCount = Math.max(0, this.refCount - 1);
       if (this.refCount === 0) {
-        this.currentCaptureSlotId = null;
-        this.captureRequestToSlot.clear();
-        this.capturedTokens.clear();
-        this.activeDownloadSession = null;
-        this.focusEmulationRefCount = 0;
-        if (this.registry) {
-          await this.registry.dispose().catch(() => {});
-          this.registry = null;
-        }
-        if (this.client) {
-          try {
-            await this.client.close();
-          } catch {}
-          this.client = null;
+        // 断开 CDP 连接，保留标签页与项目地址缓存，下次批量提交可秒连原项目继续复用
+        for (const lane of this.lanes.values()) {
+          await this.disposeLaneClient(lane, false);
+          lane.busy = false;
+          lane.currentSlotId = null;
         }
       }
     });
@@ -3922,6 +4227,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
       while (true) {
         const slotId = `${jobId}_t${tIdx + 1}_${isImageItem ? 'img' : `l${loopIdx + 1}`}_a${localAttempt}_${randomUUID().slice(0, 6)}`;
         let releaseSlotSemaphore: (() => void) | null = null;
+        let lane: FlowTabLane | null = null;
         let registry: FlowMultiCardRegistryHandle | null = null;
         let claimedInRegistry = false;
         let stage: FlowExecutionStage = 'pre_submit';
@@ -3940,43 +4246,46 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           coordinator.registerActiveSlot(slotId);
           slotProgressMap.set(slotId, {
             fraction: 0.03 * outputCount,
-            label: localAttempt > 0 ? `🔄 第 ${localAttempt}/${maxLocalRetries} 次自愈重试，排队进入提交区...` : `排队进入提交区...`
+            label: localAttempt > 0 ? `🔄 第 ${localAttempt}/${maxLocalRetries} 次自愈重试，分配独立标签页...` : `分配独立标签页并排队提交...`
           });
           publishJobProgress();
 
-          const liveClient = await coordinator.ensureLiveClient(worker);
+          lane = await coordinator.acquireLane(slotId, worker);
+          const liveClient = lane.client;
           const { Page, Runtime, Input, Emulation } = liveClient;
 
-          // ===== 阶段 1：串行提交（加 uiInteractionLock，确认新占位卡片出现并绑定后立即释放锁） =====
+          // ===== 阶段 1：串行提交（加 uiInteractionLock，切至专属标签页提交并绑定唯一新卡后立即释放锁） =====
           let immediateFailure: string | null = null;
           await coordinator.uiInteractionLock.runExclusive(async () => {
             checkCancel();
             if (isImageItem) {
-              console.log(`\n${stepPrefix} 🖼️ 开始提交 Flow 生图 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${imageAspectRatio}, 思考:${imageThinkingLevel}, x${outputCount}, 下载:${imageDownloadResolution})`);
+              console.log(`\n${stepPrefix}[${lane!.projectName}] 🖼️ 开始提交 Flow 生图 (独立标签页 ${lane!.laneIndex + 1}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${imageAspectRatio}, 思考:${imageThinkingLevel}, x${outputCount}, 下载:${imageDownloadResolution})`);
             } else {
-              console.log(`\n${stepPrefix} 🎬 开始提交 AI 视频 (并发槽位 ${coordinator.activeSlotsCount}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${videoAspectRatio}, ${videoResolution}, ${duration}s)`);
+              console.log(`\n${stepPrefix}[${lane!.projectName}] 🎬 开始提交 AI 视频 (独立标签页 ${lane!.laneIndex + 1}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${videoAspectRatio}, ${videoResolution}, ${duration}s)`);
             }
 
             try {
               await Page.bringToFront();
             } catch {}
 
-            slotProgressMap.set(slotId, { fraction: 0.06 * outputCount, label: `🌐 正在进入 Flow Archive 项目...` });
+            slotProgressMap.set(slotId, { fraction: 0.06 * outputCount, label: `🌐 正在进入 Flow ${lane!.projectName} 项目...` });
             publishJobProgress();
 
             if (worker) await checkFlowVerification(Runtime);
 
-            if (coordinator.activeSlotsCount > 1) {
-              const wsState = await readFlowProjects(Runtime);
-              if (wsState?.needsLogin) throw new Error('请先在 Flow 浏览器中登录 Google 账号');
-              if (!wsState?.workspaceReady) {
-                await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
-              }
-            } else {
-              await ensureInArchiveWorkspace(Page, Runtime, Input, checkCancel);
+            const verifiedUrl = await ensureInArchiveWorkspace(
+              Page,
+              Runtime,
+              Input,
+              checkCancel,
+              lane!.projectName,
+              coordinator.getKnownProjectUrl(lane!.laneIndex)
+            );
+            if (verifiedUrl) {
+              coordinator.setKnownProjectUrl(lane!.laneIndex, verifiedUrl);
             }
 
-            registry = await coordinator.ensureRegistry();
+            registry = await coordinator.ensureLaneRegistry(lane!);
 
             if (isImageItem) {
               slotProgressMap.set(slotId, {
@@ -4009,11 +4318,11 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             if (task.images && task.images.length > 0) {
               slotProgressMap.set(slotId, { fraction: 0.22 * outputCount, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
               publishJobProgress();
-              await coordinator.acquireFocusEmulation();
+              await coordinator.acquireFocusEmulation(lane!);
               try {
                 await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker, false);
               } finally {
-                await coordinator.releaseFocusEmulation();
+                await coordinator.releaseFocusEmulation(lane!);
               }
             }
 
@@ -4056,24 +4365,25 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
             }
 
+            // 独立标签页内仅当前 1 个任务：此时 beginSubmission 会自动把历史卡和刚上传的参考图全部封存进 baseline
             await registry.beginSubmission(slotId, mediaType, outputCount);
-            coordinator.startApiCapture(slotId);
+            coordinator.startApiCapture(lane!, slotId);
             try {
               await click(Input, genBtnRes.result.value.rect);
-              console.log(`${stepPrefix} 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
+              console.log(`${stepPrefix}[${lane!.projectName}] 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
 
               let lastToastError: string | null = null;
               for (let waitSpawn = 0; waitSpawn < 36; waitSpawn++) {
                 checkCancel();
                 await new Promise(r => setTimeout(r, 500));
-                const tokens = coordinator.getCapturedTokens(slotId);
+                const tokens = coordinator.getCapturedTokens(lane!, slotId);
                 const allowPartial = isImageItem && outputCount > 1 && waitSpawn >= 24;
                 const claim = await registry.claimNewCard(slotId, tokens, mediaType, outputCount, allowPartial);
                 if (claim.toastError) lastToastError = claim.toastError;
                 if (claim.claimed) {
                   claimedInRegistry = true;
                   immediateFailure = claim.immediateFailure || null;
-                  console.log(`${stepPrefix} 📌 已锁定专属${isImageItem ? `图片卡片 (${claim.claimedCount || 1}/${outputCount})` : '视频卡片'} (${slotId})，释放提交锁`);
+                  console.log(`${stepPrefix}[${lane!.projectName}] 📌 已锁定专属${isImageItem ? `图片卡片 (${claim.claimedCount || 1}/${outputCount})` : '视频卡片'} (${slotId})，释放提交锁`);
                   break;
                 }
               }
@@ -4082,14 +4392,14 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 throw new Error(
                   lastToastError
                     ? `Flow 拒绝或未能创建生成卡片：${lastToastError}`
-                    : '点击生成后未检测到新的 Flow 任务卡片（可能触发并发上限或限流）'
+                    : '点击生成后未检测到新的 Flow 任务卡片（请检查页面状态或并发占用）'
                 );
               }
             } finally {
-              coordinator.stopApiCapture(slotId);
+              coordinator.stopApiCapture(lane!, slotId);
             }
 
-            await new Promise(r => setTimeout(r, randomInt(1000, 1800)));
+            await new Promise(r => setTimeout(r, randomInt(800, 1400)));
           }, checkCancel);
 
           stage = 'generating';
@@ -4099,7 +4409,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             throw new Error(`Flow 生成失败：${immediateFailure}`);
           }
 
-          // ===== 阶段 2：无锁并发轮询各自绑定的专属卡片 =====
+          // ===== 阶段 2：无锁后台并发轮询各自独立标签页内的唯一专属卡片 =====
           slotProgressMap.set(slotId, {
             fraction: 0.38 * outputCount,
             label: isImageItem ? `🖼️ Flow 生图中...` : `🎬 云端渲染中...`
@@ -4132,11 +4442,11 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             } catch (pollErr: any) {
               consecutivePollErrors++;
               const pollMsg = pollErr?.message || String(pollErr);
-              console.warn(`${stepPrefix} ⚠️ 渲染轮询瞬态异常 (${consecutivePollErrors}/3): ${pollMsg}`);
+              console.warn(`${stepPrefix}[${lane!.projectName}] ⚠️ 渲染轮询瞬态异常 (${consecutivePollErrors}/3): ${pollMsg}`);
               if (consecutivePollErrors >= 3) {
                 throw new Error(`渲染轮询与浏览器连接中断（为避免重复扣积分，已停止重复提交）: ${pollMsg}`);
               }
-              await coordinator.ensureLiveClient(worker).catch(() => {});
+              await coordinator.ensureLaneLiveClient(lane!, worker).catch(() => {});
               continue;
             }
 
@@ -4168,10 +4478,10 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               checkCancel();
               if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
               if (!fs.existsSync(userImageDir)) fs.mkdirSync(userImageDir, { recursive: true });
-              await coordinator.acquireFocusEmulation();
+              await coordinator.acquireFocusEmulation(lane!);
 
               try {
-                await coordinator.setDownloadBehavior(sysDir);
+                await coordinator.setDownloadBehavior(lane!, sysDir);
                 const cardsInfo = await registry!.getSlotImageCardsInfo(slotId);
                 if (cardsInfo.status !== 'ready' || !Array.isArray(cardsInfo.cards) || cardsInfo.cards.length === 0) {
                   throw new Error(cardsInfo.failure || '未能读取已生成的 Flow 图片卡片');
@@ -4195,7 +4505,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                   let clickTime = Date.now();
                   let existingDownloads = new Set<string>();
                   const preClickUrls = await registry!.listAllImageUrls();
-                  const dlSession = coordinator.startDownloadCapture(imageDownloadResolution, preClickUrls, 'image');
+                  const dlSession = coordinator.startDownloadCapture(lane!, imageDownloadResolution, preClickUrls, 'image');
                   let menuTriggered = false;
 
                   try {
@@ -4283,7 +4593,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                       }
                     }
                   } finally {
-                    coordinator.stopDownloadCapture(dlSession);
+                    coordinator.stopDownloadCapture(lane!, dlSession);
                   }
 
                   // 2. 降级直链拉取卡片 img[src] 原图
@@ -4311,7 +4621,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                   throw new Error(`未能下载任何 Flow 生成的图片（目标清晰度 ${imageDownloadResolution}）`);
                 }
               } finally {
-                await coordinator.releaseFocusEmulation();
+                await coordinator.releaseFocusEmulation(lane!);
               }
             }, checkCancel);
 
@@ -4346,7 +4656,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           await coordinator.downloadDirLock.runExclusive(async () => {
             checkCancel();
             if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
-            await coordinator.acquireFocusEmulation();
+            await coordinator.acquireFocusEmulation(lane!);
 
             try {
               if (downloadResolution === '720p') {
@@ -4355,6 +4665,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                   if (mediaInfo.status === 'ready' && (!mediaInfo.videoUrls || mediaInfo.videoUrls.length === 0) && mediaInfo.tileRect) {
                     await coordinator.uiInteractionLock.runExclusive(async () => {
                       checkCancel();
+                      try { await Page.bringToFront(); } catch {}
                       const fresh = await registry!.getSlotMediaInfo(slotId);
                       if (fresh.tileRect) {
                         await moveTo(Input, fresh.tileRect);
@@ -4386,7 +4697,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               }
 
               if (movedVideos.length === 0) {
-                await coordinator.setDownloadBehavior(sysDir);
+                await coordinator.setDownloadBehavior(lane!, sysDir);
                 await new Promise(r => setTimeout(r, 200));
 
                 let lastDownloadError = '';
@@ -4400,7 +4711,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                   let clickTime = Date.now();
                   let existingDownloads = new Set<string>();
                   const preClickUrls = await registry!.listAllVideoUrls();
-                  const dlSession = coordinator.startDownloadCapture(downloadResolution, preClickUrls, 'video');
+                  const dlSession = coordinator.startDownloadCapture(lane!, downloadResolution, preClickUrls, 'video');
 
                   try {
                     await coordinator.uiInteractionLock.runExclusive(async () => {
@@ -4503,7 +4814,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                       console.warn(`${stepPrefix} ⚠️ 第 ${dlRetry} 次下载未完成: ${lastDownloadError}`);
                     }
                   } finally {
-                    coordinator.stopDownloadCapture(dlSession);
+                    coordinator.stopDownloadCapture(lane!, dlSession);
                   }
                 }
 
@@ -4514,7 +4825,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 }
               }
             } finally {
-              await coordinator.releaseFocusEmulation();
+              await coordinator.releaseFocusEmulation(lane!);
             }
           }, checkCancel);
 
@@ -4574,6 +4885,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               console.warn(`🔄 ${stepPrefix} Flow 云端偶发生成失败，准备 10s 后自动重试 ${retryLabel}: ${msg}`);
               slotProgressMap.set(slotId, { fraction: 0.08 * outputCount, label: `🔄 云端生成偶发异常，10秒后自动重试 ${retryLabel}...` });
               publishJobProgress();
+              if (lane) { await coordinator.releaseLane(lane, slotId); lane = null; }
               coordinator.unregisterActiveSlot(slotId);
               if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
               await new Promise(r => setTimeout(r, 10_000));
@@ -4582,31 +4894,29 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             }
 
             if (!cdpCrashed && localAttempt === 0) {
-              console.warn(`🔄 ${stepPrefix} 提交前瞬态异常，启动 Tier 1 页内软自愈 ${retryLabel}: ${msg}`);
-              slotProgressMap.set(slotId, { fraction: 0.05 * outputCount, label: `🔄 页面加载/提交超时，刷新重试中 ${retryLabel}...` });
+              console.warn(`🔄 ${stepPrefix} 提交前瞬态异常，启动 Tier 1 独立标签页刷新自愈 ${retryLabel}: ${msg}`);
+              slotProgressMap.set(slotId, { fraction: 0.05 * outputCount, label: `🔄 页面加载/提交超时，刷新专属标签页重试中 ${retryLabel}...` });
               publishJobProgress();
 
               try {
-                const liveClient = await coordinator.ensureLiveClient(worker).catch(() => null);
+                const liveClient = lane ? await coordinator.ensureLaneLiveClient(lane, worker).catch(() => null) : null;
                 if (liveClient) {
                   await closeOverlayIfPresent(liveClient.Runtime, liveClient.Input).catch(() => {});
-                  if (coordinator.activeSlotsCount <= 1) {
-                    await coordinator.uiInteractionLock.runExclusive(async () => {
-                      try {
-                        await liveClient.Page.reload({ ignoreCache: true });
-                      } catch {
-                        await liveClient.Page.navigate({ url: FLOW_HOME_URL }).catch(() => {});
-                      }
-                    }, checkCancel).catch(() => {});
-                    await new Promise(r => setTimeout(r, 5000));
-                  } else {
-                    await new Promise(r => setTimeout(r, 6000));
-                  }
+                  // 独立标签页归属本槽位独享，刷新不会干扰其他并发标签页
+                  await coordinator.uiInteractionLock.runExclusive(async () => {
+                    try {
+                      await liveClient.Page.reload({ ignoreCache: true });
+                    } catch {
+                      await liveClient.Page.navigate({ url: FLOW_HOME_URL }).catch(() => {});
+                    }
+                  }, checkCancel).catch(() => {});
+                  await new Promise(r => setTimeout(r, 5000));
                 } else {
                   await new Promise(r => setTimeout(r, 5000));
                 }
               } catch {}
 
+              if (lane) { await coordinator.releaseLane(lane, slotId); lane = null; }
               coordinator.unregisterActiveSlot(slotId);
               if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
               localAttempt = nextAttempt;
@@ -4621,6 +4931,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               });
               publishJobProgress();
 
+              if (lane) { await coordinator.releaseLane(lane, slotId); lane = null; }
               const restartRes = await coordinator.drainAndRestartBrowser({
                 excludeSlotId: slotId,
                 reason: msg,
@@ -4666,6 +4977,10 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
         } finally {
           if (registry && claimedInRegistry) {
             await registry.releaseSlot(slotId).catch(() => {});
+          }
+          if (lane) {
+            await coordinator.releaseLane(lane, slotId).catch(() => {});
+            lane = null;
           }
           coordinator.unregisterActiveSlot(slotId);
           if (releaseSlotSemaphore) {

@@ -579,6 +579,8 @@ export function AiVideoPoolMonitor() {
                       <option value={1}>1 并发</option>
                       <option value={2}>2 并发</option>
                       <option value={3}>3 并发</option>
+                      <option value={4}>4 并发</option>
+                      <option value={5}>5 并发</option>
                     </select>
 
                     <button
@@ -959,7 +961,7 @@ export function AiVideoPoolMonitor() {
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-1">
                       <span className="text-slate-500 mr-1">并发:</span>
-                      {[1, 2, 3].map((c) => (
+                      {[1, 2, 3, 4, 5].map((c) => (
                         <button
                           key={c}
                           type="button"
@@ -1281,15 +1283,17 @@ export function AiVideoPoolMonitor() {
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">同项目并发上限</label>
+                      <label className="block font-semibold text-slate-700 mb-1">多标签并发上限</label>
                       <select
                         value={createForm.flowConcurrency}
                         onChange={(e) => setCreateForm({ ...createForm, flowConcurrency: Number(e.target.value) })}
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white outline-none focus:border-slate-500"
                       >
-                        <option value={1}>1（串行最稳）</option>
+                        <option value={1}>1（单页串行）</option>
                         <option value={2}>2 并发（推荐）</option>
                         <option value={3}>3 并发（高速）</option>
+                        <option value={4}>4 并发（高配）</option>
+                        <option value={5}>5 并发（满载）</option>
                       </select>
                     </div>
                   </div>
@@ -1387,7 +1391,7 @@ export function AiVideoPoolMonitor() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">并发上限</label>
+                  <label className="block font-semibold text-slate-700 mb-1">多标签并发上限</label>
                   <select
                     value={editForm.flow_concurrency}
                     onChange={(e) => setEditForm({ ...editForm, flow_concurrency: Number(e.target.value) })}
@@ -1396,6 +1400,8 @@ export function AiVideoPoolMonitor() {
                     <option value={1}>1（串行）</option>
                     <option value={2}>2 并发</option>
                     <option value={3}>3 并发</option>
+                    <option value={4}>4 并发</option>
+                    <option value={5}>5 并发</option>
                   </select>
                 </div>
                 <div>

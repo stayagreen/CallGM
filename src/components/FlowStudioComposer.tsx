@@ -689,20 +689,20 @@ export const FlowStudioComposer: React.FC<FlowStudioComposerProps> = ({
               {/* Local/Server Concurrency */}
               {effectiveAiTarget !== 'pool' && (
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs text-slate-600 font-medium">同项目并发</span>
+                  <span className="text-xs text-slate-600 font-medium">多标签并发</span>
                   <div className="inline-flex p-0.5 bg-slate-100 rounded-lg gap-0.5">
-                    {[1, 2, 3].map((num) => (
+                    {[1, 2, 3, 4, 5].map((num) => (
                       <button
                         key={num}
                         type="button"
                         onClick={() => onChangeAiVideoConcurrency?.(num)}
-                        className={`px-2.5 py-1 text-xs font-semibold rounded-md transition cursor-pointer tabular-nums ${
+                        className={`px-2 py-1 text-xs font-semibold rounded-md transition cursor-pointer tabular-nums ${
                           aiVideoConcurrency === num
                             ? 'bg-white text-slate-900 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
-                        {num === 1 ? '1 串行' : `${num} 并发`}
+                        {num === 1 ? '1' : `${num}路`}
                       </button>
                     ))}
                   </div>

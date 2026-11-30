@@ -82,6 +82,7 @@ interface Job {
   executionTarget?: 'pool' | 'local' | 'server';
   poolGroup?: string;
   failoverLog?: FailoverLogItem[];
+  videoDuration?: number;
 }
 
 interface GalleryAsset {
@@ -1216,7 +1217,7 @@ function MainApp() {
   const [aiVideoConcurrency, setAiVideoConcurrency] = useState<number>(() => {
     try {
       const saved = parseInt(localStorage.getItem('callgm_ai_video_concurrency') || '2', 10);
-      if (saved >= 1 && saved <= 3) return saved;
+      if (saved >= 1 && saved <= 5) return saved;
     } catch {}
     return 2;
   });
@@ -3892,9 +3893,9 @@ function MainApp() {
 
             {effectiveAiTarget !== 'pool' && (
               <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
-                <span className="text-xs font-bold text-slate-600">同项目并发：</span>
+                <span className="text-xs font-bold text-slate-600">多标签并发：</span>
                 <div className="inline-flex rounded-lg bg-white p-1 border border-slate-200 shadow-xs">
-                  {[1, 2, 3].map((num) => (
+                  {[1, 2, 3, 4, 5].map((num) => (
                     <button
                       key={num}
                       type="button"
@@ -3902,13 +3903,13 @@ function MainApp() {
                         setAiVideoConcurrency(num);
                         try { localStorage.setItem('callgm_ai_video_concurrency', String(num)); } catch {}
                       }}
-                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
+                      className={`px-2 py-1 text-xs font-bold rounded-md transition cursor-pointer ${
                         aiVideoConcurrency === num
                           ? 'bg-emerald-600 text-white shadow-sm'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                       }`}
                     >
-                      {num === 1 ? '1（串行）' : `${num} 并发`}
+                      {num === 1 ? '1' : `${num}路`}
                     </button>
                   ))}
                 </div>

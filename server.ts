@@ -1093,6 +1093,245 @@ async function startServer() {
   const videoThumbDir = path.join(__dirname, "thumbnails", "videos");
   registerAiVideoWorkerRoutes(app, videoDownloadDir, videoThumbDir, downloadDir);
   const bgmDir = path.join(__dirname, "bgm");
+
+  // Fast cached MP4/MOV video duration reader (reads moov->mvhd in <1ms without spawning a process; falls back to ffprobe/ffmpeg for non-MP4)
+  const resolvedVideoDownloadRoot = path.resolve(videoDownloadDir);
+  const videoDurationCache = new Map<string, { mtimeMs: number; size: number; durationSec: number | null }>();
+  const pendingDurationProbes = new Set<string>();
+  const VIDEO_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+
+  const readMp4DurationFast = (absPath: string): number | null => {
+    let fd: number | null = null;
+    try {
+      const stat = fs.statSync(absPath);
+      const fileSize = stat.size;
+      if (fileSize < 32) return null;
+
+      fd = fs.openSync(absPath, 'r');
+      const headerBuf = Buffer.alloc(16);
+      let offset = 0;
+
+      for (let boxCount = 0; boxCount < 64 && offset + 8 <= fileSize; boxCount++) {
+        const readLen = Math.min(16, fileSize - offset);
+        const bytes = fs.readSync(fd, headerBuf, 0, readLen, offset);
+        if (bytes < 8) break;
+
+        let boxSize = headerBuf.readUInt32BE(0);
+        const boxType = headerBuf.toString('ascii', 4, 8);
+        let headerSize = 8;
+
+        if (boxSize === 1) {
+          if (bytes < 16) break;
+          boxSize = Number(headerBuf.readBigUInt64BE(8));
+          headerSize = 16;
+        } else if (boxSize === 0) {
+          boxSize = fileSize - offset;
+        }
+
+        if (!Number.isFinite(boxSize) || boxSize < headerSize || offset + boxSize > fileSize) {
+          break;
+        }
+
+        if (boxType === 'moov') {
+          const payloadLen = boxSize - headerSize;
+          if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) return null;
+          const moovBuf = Buffer.alloc(payloadLen);
+          const got = fs.readSync(fd, moovBuf, 0, payloadLen, offset + headerSize);
+          if (got < 16) return null;
+
+          let pos = 0;
+          let mvhdTimescale = 0;
+          let bestSec: number | null = null;
+
+          while (pos + 8 <= got) {
+            let childSize = moovBuf.readUInt32BE(pos);
+            const childType = moovBuf.toString('ascii', pos + 4, pos + 8);
+            let childHeader = 8;
+            if (childSize === 1 && pos + 16 <= got) {
+              childSize = Number(moovBuf.readBigUInt64BE(pos + 8));
+              childHeader = 16;
+            } else if (childSize === 0) {
+              childSize = got - pos;
+            }
+            if (childSize < childHeader || pos + childSize > got) break;
+
+            const dataStart = pos + childHeader;
+            const childEnd = pos + childSize;
+
+            if (childType === 'mvhd' && dataStart + 20 <= childEnd) {
+              const version = moovBuf[dataStart];
+              let timescale = 0;
+              let duration = 0;
+              if (version === 1 && dataStart + 32 <= childEnd) {
+                timescale = moovBuf.readUInt32BE(dataStart + 20);
+                duration = Number(moovBuf.readBigUInt64BE(dataStart + 24));
+              } else if (version === 0) {
+                timescale = moovBuf.readUInt32BE(dataStart + 12);
+                duration = moovBuf.readUInt32BE(dataStart + 16);
+              }
+              if (timescale > 0) {
+                mvhdTimescale = timescale;
+                if (Number.isFinite(duration) && duration > 0) {
+                  const sec = duration / timescale;
+                  if (sec > 0 && sec < 86400) {
+                    return Math.round(sec * 10) / 10;
+                  }
+                }
+              }
+            } else if (childType === 'mvex' && mvhdTimescale > 0) {
+              // Fragmented MP4 fallback: mvex -> mehd
+              let mPos = dataStart;
+              while (mPos + 8 <= childEnd) {
+                let subSize = moovBuf.readUInt32BE(mPos);
+                const subType = moovBuf.toString('ascii', mPos + 4, mPos + 8);
+                let subHeader = 8;
+                if (subSize === 1 && mPos + 16 <= childEnd) {
+                  subSize = Number(moovBuf.readBigUInt64BE(mPos + 8));
+                  subHeader = 16;
+                } else if (subSize === 0) {
+                  subSize = childEnd - mPos;
+                }
+                if (subSize < subHeader || mPos + subSize > childEnd) break;
+                if (subType === 'mehd') {
+                  const mehdStart = mPos + subHeader;
+                  const mehdEnd = mPos + subSize;
+                  if (mehdStart + 8 <= mehdEnd) {
+                    const ver = moovBuf[mehdStart];
+                    let fragDur = 0;
+                    if (ver === 1 && mehdStart + 12 <= mehdEnd) {
+                      fragDur = Number(moovBuf.readBigUInt64BE(mehdStart + 4));
+                    } else if (ver === 0) {
+                      fragDur = moovBuf.readUInt32BE(mehdStart + 4);
+                    }
+                    if (Number.isFinite(fragDur) && fragDur > 0) {
+                      const sec = fragDur / mvhdTimescale;
+                      if (sec > 0 && sec < 86400) bestSec = Math.round(sec * 10) / 10;
+                    }
+                  }
+                }
+                mPos += subSize;
+              }
+            }
+
+            pos += childSize;
+          }
+          return bestSec;
+        }
+
+        offset += boxSize;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+  };
+
+  const resolveVideoAbsPathForDuration = (rawPath: string | null | undefined, userId?: number | string | null): string | null => {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    const normalized = rawPath.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+    if (!normalized || VIDEO_IMAGE_EXT_RE.test(normalized)) return null;
+
+    const clean = normalized
+      .replace(/^downloads\/videos\//i, '')
+      .replace(/^download\/videos\//i, '');
+    if (!clean) return null;
+
+    const candidates: string[] = [path.resolve(videoDownloadDir, clean)];
+    const baseName = path.basename(clean);
+    if (userId !== undefined && userId !== null && String(userId).trim()) {
+      candidates.push(path.resolve(videoDownloadDir, String(userId).trim(), baseName));
+    }
+    candidates.push(path.resolve(videoDownloadDir, baseName));
+
+    for (const candidate of candidates) {
+      if (!candidate.startsWith(resolvedVideoDownloadRoot + path.sep)) continue;
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {}
+    }
+    return null;
+  };
+
+  const probeVideoDurationAsync = (absPath: string, mtimeMs: number, size: number) => {
+    if (pendingDurationProbes.has(absPath)) return;
+    pendingDurationProbes.add(absPath);
+
+    const runCmd = (bin: string, args: string[]) =>
+      new Promise<string>((resolve) => {
+        execFile(bin, args, { timeout: 6000, maxBuffer: 1024 * 1024 }, (_err, stdout, stderr) => {
+          resolve(`${stdout || ''}\n${stderr || ''}`);
+        });
+      });
+
+    setImmediate(async () => {
+      try {
+        let detected: number | null = null;
+        const ffprobeOut = await runCmd('ffprobe', [
+          '-v', 'error',
+          '-show_entries', 'format=duration',
+          '-of', 'default=noprint_wrappers=1:nokey=1',
+          absPath,
+        ]);
+        const parsedProbe = parseFloat(ffprobeOut.trim());
+        if (Number.isFinite(parsedProbe) && parsedProbe > 0 && parsedProbe < 86400) {
+          detected = Math.round(parsedProbe * 10) / 10;
+        }
+
+        if (detected === null) {
+          const bins = Array.from(new Set(['ffmpeg', ffmpegInstaller?.path].filter(Boolean) as string[]));
+          for (const bin of bins) {
+            const out = await runCmd(bin, ['-hide_banner', '-i', absPath]);
+            const m = out.match(/Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/i);
+            if (m) {
+              const sec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+              if (Number.isFinite(sec) && sec > 0 && sec < 86400) {
+                detected = Math.round(sec * 10) / 10;
+                break;
+              }
+            }
+          }
+        }
+
+        if (detected !== null) {
+          videoDurationCache.set(absPath, { mtimeMs, size, durationSec: detected });
+        }
+      } catch {
+        // ignore probe errors
+      } finally {
+        pendingDurationProbes.delete(absPath);
+      }
+    });
+  };
+
+  const getVideoDurationSecCached = (rawPath: string | null | undefined, userId?: number | string | null): number | null => {
+    const absPath = resolveVideoAbsPathForDuration(rawPath, userId);
+    if (!absPath) return null;
+    try {
+      const stat = fs.statSync(absPath);
+      const cached = videoDurationCache.get(absPath);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return cached.durationSec;
+      }
+      const durationSec = readMp4DurationFast(absPath);
+      if (videoDurationCache.size > 2000) {
+        const firstKey = videoDurationCache.keys().next().value;
+        if (firstKey) videoDurationCache.delete(firstKey);
+      }
+      videoDurationCache.set(absPath, { mtimeMs: stat.mtimeMs, size: stat.size, durationSec });
+      if (durationSec === null) {
+        probeVideoDurationAsync(absPath, stat.mtimeMs, stat.size);
+      }
+      return durationSec;
+    } catch {
+      return null;
+    }
+  };
   
   const tempZipsDir = path.join(uploadsDir, "temp_zips");
   const dirs = [taskDir, historyDir, downloadDir, uploadsDir, thumbnailsDir, thumbDownloadsDir, thumbUploadsDir, tempZipsDir];
@@ -1775,6 +2014,9 @@ async function startServer() {
       const jobs = rows.map(row => {
         const data = JSON.parse(row.data);
         const progressInfo = videoJobProgress.get(row.id);
+        const resultFiles: string[] = JSON.parse(row.result_files || '[]');
+        const primaryVideoPath = resultFiles[0] || data?.outputVideo || '';
+        const videoDuration = primaryVideoPath ? getVideoDurationSecCached(primaryVideoPath, row.user_id) : null;
         
         return {
           id: row.id,
@@ -1785,7 +2027,8 @@ async function startServer() {
           statusMessage: progressInfo ? (progressInfo.error || '') : '',
           timestamp: new Date(row.created_at.endsWith('Z') ? row.created_at : row.created_at.replace(' ', 'T') + 'Z').getTime(),
           data: data,
-          resultFiles: JSON.parse(row.result_files || '[]')
+          resultFiles,
+          ...(videoDuration !== null ? { videoDuration } : {})
         };
       });
       res.json(jobs);
@@ -2078,7 +2321,7 @@ async function startServer() {
           : sanitizePoolGroup(userRow?.pool_group || 'default', true);
 
       const summary = dispatcherService.getPoolSummary(resolvedPoolGroup, false);
-      if (summary.healthyNodes === 0) {
+      if (summary.healthyNodes === 0 && (summary.recoverableNodes || 0) === 0) {
         return res.status(409).json({
           error: summary.totalNodes === 0
             ? `当前号池分组「${resolvedPoolGroup === 'all' ? '全部' : resolvedPoolGroup}」尚未接入虚拟机节点，请联系管理员在号池监控中配置，或切换为「本机执行」。`
@@ -2259,6 +2502,23 @@ async function startServer() {
           }
         }
 
+        const jobTasks = data.tasks || (Array.isArray(data) ? data : []);
+        const resultFiles: string[] = JSON.parse(row.result_files || '[]');
+        let firstVideoFile: string | null = null;
+        for (const t of jobTasks) {
+          if (Array.isArray(t?.downloadedFiles)) {
+            const match = t.downloadedFiles.find((f: any) => typeof f === 'string' && f && !VIDEO_IMAGE_EXT_RE.test(f));
+            if (match) {
+              firstVideoFile = match;
+              break;
+            }
+          }
+        }
+        if (!firstVideoFile) {
+          firstVideoFile = resultFiles.find((f) => typeof f === 'string' && f && !VIDEO_IMAGE_EXT_RE.test(f)) || null;
+        }
+        const videoDuration = firstVideoFile ? getVideoDurationSecCached(firstVideoFile, row.user_id) : null;
+
         return {
           id: row.id,
           userId: row.user_id,
@@ -2272,8 +2532,9 @@ async function startServer() {
           poolGroup: data.poolGroup || 'default',
           failoverLog,
           timestamp: new Date(row.created_at.endsWith('Z') ? row.created_at : row.created_at.replace(' ', 'T') + 'Z').getTime(),
-          tasks: data.tasks || (Array.isArray(data) ? data : []),
-          resultFiles: JSON.parse(row.result_files || '[]')
+          tasks: jobTasks,
+          resultFiles,
+          ...(videoDuration !== null ? { videoDuration } : {})
         };
       });
       res.json(jobs);
