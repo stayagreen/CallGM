@@ -180,7 +180,7 @@ async function startServer() {
 
   // User Management Routes (Admin Only)
   app.get('/api/admin/users', requireAdmin, (req, res) => {
-    const users = db.prepare('SELECT id, username, role, COALESCE(pool_group, "default") as pool_group FROM users').all();
+    const users = db.prepare("SELECT id, username, role, COALESCE(pool_group, 'default') as pool_group FROM users").all();
     res.json(users);
   });
 

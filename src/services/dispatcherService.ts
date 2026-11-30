@@ -637,28 +637,32 @@ export class DispatcherService {
       });
 
       socket.on("disconnect", () => {
-        const token = this.connectedWorkers.get(socket.id);
-        if (token) {
-          this.connectedWorkers.delete(socket.id);
-          const workerRow = db.prepare('SELECT id, name FROM workers WHERE token = ?').get(token) as { id: string; name: string } | undefined;
-          const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
-          db.prepare('UPDATE workers SET status = ?, pool_state = ?, active_slots = 0, active_summary = "" WHERE token = ?')
-            .run('offline', 'offline', token);
+        try {
+          const token = this.connectedWorkers.get(socket.id);
+          if (token) {
+            this.connectedWorkers.delete(socket.id);
+            const workerRow = db.prepare('SELECT id, name FROM workers WHERE token = ?').get(token) as { id: string; name: string } | undefined;
+            const flowJobIds = socket.data.flowJobIds as Set<string> | undefined;
+            db.prepare("UPDATE workers SET status = ?, pool_state = ?, active_slots = 0, active_summary = '' WHERE token = ?")
+              .run('offline', 'offline', token);
 
-          if (flowJobIds && workerRow) {
-            for (const jobId of flowJobIds) {
-              aiVideoJobProgress.delete(jobId);
-              const stillRunning = db.prepare(`SELECT id FROM tasks WHERE id = ? AND type = 'ai_video' AND status = 'running' AND worker_id = ?`).get(jobId, workerRow.id);
-              if (stillRunning) {
-                const outcome = this.handleAiVideoTaskOutcome(jobId, workerRow.id, 'failed', '虚拟机节点离线断开连接', 'TRANSIENT');
-                if (!outcome.requeuedToPool) {
-                  db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running'`)
-                    .run(`执行节点 ${workerRow.name} 已离线断开连接`, jobId);
+            if (flowJobIds && workerRow) {
+              for (const jobId of flowJobIds) {
+                aiVideoJobProgress.delete(jobId);
+                const stillRunning = db.prepare(`SELECT id FROM tasks WHERE id = ? AND type = 'ai_video' AND status = 'running' AND worker_id = ?`).get(jobId, workerRow.id);
+                if (stillRunning) {
+                  const outcome = this.handleAiVideoTaskOutcome(jobId, workerRow.id, 'failed', '虚拟机节点离线断开连接', 'TRANSIENT');
+                  if (!outcome.requeuedToPool) {
+                    db.prepare(`UPDATE tasks SET status = 'failed', error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running'`)
+                      .run(`执行节点 ${workerRow.name} 已离线断开连接`, jobId);
+                  }
                 }
               }
             }
+            console.log(`[Dispatcher] Worker disconnected: ${workerRow?.name || token}`);
           }
-          console.log(`[Dispatcher] Worker disconnected: ${workerRow?.name || token}`);
+        } catch (err) {
+          console.error('[Dispatcher] Error handling worker disconnect:', err);
         }
       });
     });
