@@ -335,8 +335,11 @@ async function performSafeBrowserRecovery(
 
         completedVideosSinceRestart = 0;
         await openFlowBrowserTabs().catch(() => {});
-        await new Promise((r) => setTimeout(r, 2500));
-        const probe = await probeFlowAccountHealth({ allowLaunch: false, allowMenuPeek: false });
+        await new Promise((r) => setTimeout(r, 4500));
+        const probe = await probeFlowAccountHealth({
+            allowLaunch: false,
+            allowMenuPeek: activeFlowJobIds.size === 0
+        });
 
         if (socket && socket.connected) {
             socket.emit("worker:recovery_complete", {
@@ -350,6 +353,8 @@ async function performSafeBrowserRecovery(
                     authReason: probe.authReason,
                     googleEmail: probe.googleEmail,
                     credits: probe.credits,
+                    creditConfidence: probe.creditConfidence,
+                    creditSource: probe.creditSource,
                     currentUrl: probe.currentUrl
                 }
             });
@@ -371,14 +376,24 @@ async function performSafeBrowserRecovery(
     }
 }
 
+let lastHighConfidenceCredits: number | null = null;
+let lastMenuPeekAt = 0;
+
 async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) {
     if (!socket || !socket.connected || !registeredWorkerId || isProbingHealth || isRecoveringBrowser) return;
     isProbingHealth = true;
     try {
+        const effectiveMenuPeek = allowMenuPeek && activeFlowJobIds.size === 0;
+        if (effectiveMenuPeek) {
+            lastMenuPeekAt = Date.now();
+        }
         const probe = await probeFlowAccountHealth({
             allowLaunch,
-            allowMenuPeek: allowMenuPeek && activeFlowJobIds.size === 0
+            allowMenuPeek: effectiveMenuPeek
         });
+        if (probe.creditConfidence === "high" && typeof probe.credits === "number") {
+            lastHighConfidenceCredits = probe.credits;
+        }
         const summaries: string[] = [];
         for (const jobId of activeFlowJobIds) {
             const p = aiVideoJobProgress.get(jobId);
@@ -394,6 +409,8 @@ async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) 
                 authReason: probe.authReason,
                 googleEmail: probe.googleEmail,
                 credits: probe.credits,
+                creditConfidence: probe.creditConfidence,
+                creditSource: probe.creditSource,
                 currentUrl: probe.currentUrl,
                 activeSlots: activeFlowJobIds.size,
                 maxConcurrency: maxFlowConcurrency,
@@ -572,7 +589,8 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         }
 
         resolvePendingWaiters(true);
-        setTimeout(() => { void reportHealthToServer(false); }, 1500);
+        // 节点上线/重启后等待 6.5 秒待 Flow 页面稳定，若空闲则允许做一次安全的头像菜单余额校准（仅当静默接口未拿到余额时才点击）
+        setTimeout(() => { void reportHealthToServer(false, true); }, 6500);
     });
 
     nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean; allowMenuPeek?: boolean }) => {
@@ -1077,10 +1095,14 @@ setInterval(() => {
     }
 }, 2000);
 
-// 定期检测 Flow 账号健康与剩余积分（每 90 秒，只读检测不刷新页面）
+// 定期检测 Flow 账号健康与剩余积分（每 90 秒；若空闲且积分未知或偏低，每 4 分钟自动做一次安全头像余额复检自愈）
 setInterval(() => {
     if (!socket || !socket.connected || !registeredWorkerId) return;
-    void reportHealthToServer(false);
+    const shouldAutoMenuRecheck =
+        activeFlowJobIds.size === 0 &&
+        (lastHighConfidenceCredits === null || lastHighConfidenceCredits < 20) &&
+        Date.now() - lastMenuPeekAt >= 4 * 60 * 1000;
+    void reportHealthToServer(false, shouldAutoMenuRecheck);
 }, 90_000);
 
 // ========= 内置本机握手服务 (127.0.0.1:41234) =========

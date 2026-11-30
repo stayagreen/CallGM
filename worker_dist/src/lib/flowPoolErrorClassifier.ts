@@ -76,6 +76,14 @@ export function isCdpOrBrowserCrashError(message?: string | null): boolean {
   );
 }
 
+export function isFlowUnusualActivityError(message?: string | null): boolean {
+  const text = String(message || '').trim();
+  if (!text) return false;
+  return /异常活动|異常活動|修改页面的浏览器扩展|修改頁面的瀏覽器擴充|浏览器扩展程序可能会导致问题|unusual\s+activity|browser\s+extensions?\s+that\s+modify|suspicious\s+activity/i.test(
+    text
+  );
+}
+
 export function classifyFlowError(message?: string | null): FlowErrorClassification {
   const text = String(message || '').trim();
   const lower = text.toLowerCase();
@@ -89,6 +97,15 @@ export function classifyFlowError(message?: string | null): FlowErrorClassificat
     return {
       category: 'TRANSIENT',
       shortLabel: isCdpOrBrowserCrashError(text) ? '浏览器异常' : '页面追踪异常',
+      shouldFailover: true
+    };
+  }
+
+  // 0.5 Unusual activity / browser extension risk control (after Tier 1 tab-recycle still fails, cool down & failover)
+  if (isFlowUnusualActivityError(text)) {
+    return {
+      category: 'RATE_LIMITED',
+      shortLabel: '触发风控',
       shouldFailover: true
     };
   }

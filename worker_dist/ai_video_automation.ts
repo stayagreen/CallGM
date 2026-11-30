@@ -28,6 +28,7 @@ import {
 import {
   classifyFlowError,
   isCdpOrBrowserCrashError,
+  isFlowUnusualActivityError,
   normalizeSelfHealConfig,
   type FlowExecutionStage
 } from './src/lib/flowPoolErrorClassifier.js';
@@ -2386,33 +2387,34 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       const releasedCards = new Set();
       const releasedMedia = new Set();
       const ownedCards = new Set();
+      // 纯内存卡片归属映射（零 DOM 属性写入，避免触发 Google Flow「修改页面的浏览器扩展程序」检测）
+      const cardToSlotId = new WeakMap();
       const slots = new Map();
       const pendingSnapshots = new Map();
       let nextSeq = 0;
 
       const isOwnedByActiveSlot = card => {
-        const sid = card?.dataset?.callgmSlot;
+        if (!card) return false;
+        if (ownedCards.has(card)) return true;
+        const sid = cardToSlotId.get(card);
         return Boolean(sid && slots.has(sid));
       };
 
       const isBaseline = card =>
         !isOwnedByActiveSlot(card) && (
           baselineCards.has(card) ||
-          card.dataset?.callgmBaseline === '1' ||
           mediaKeys(card).some(k => baselineMedia.has(k))
         );
 
       const isReleased = card =>
         !isOwnedByActiveSlot(card) && (
           releasedCards.has(card) ||
-          card.dataset?.callgmReleased === '1' ||
           mediaKeys(card).some(k => releasedMedia.has(k))
         );
 
       const snapshotBaselineNow = () => {
         for (const c of cards()) {
           baselineCards.add(c);
-          try { c.dataset.callgmBaseline = '1'; } catch {}
           for (const key of mediaKeys(c)) baselineMedia.add(key);
         }
         releasedCards.clear();
@@ -2440,24 +2442,28 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
       const bindSlotToCard = (slot, card) => {
         if (slot.card && slot.card !== card) {
           ownedCards.delete(slot.card);
+          cardToSlotId.delete(slot.card);
         }
         slot.card = card;
         slot.cards = [card];
         slot.detachedAt = 0;
-        try { card.dataset.callgmSlot = slot.id; card.dataset.callgmSlotIdx = '0'; } catch {}
+        cardToSlotId.set(card, slot.id);
         ownedCards.add(card);
         for (const k of mediaKeys(card)) slot.mediaKeys.add(k);
       };
 
       const bindSlotToCards = (slot, cardList) => {
         for (const oldCard of (slot.cards || [])) {
-          if (!cardList.includes(oldCard)) ownedCards.delete(oldCard);
+          if (!cardList.includes(oldCard)) {
+            ownedCards.delete(oldCard);
+            cardToSlotId.delete(oldCard);
+          }
         }
         slot.cards = [...cardList];
         slot.card = cardList[0] || null;
         slot.detachedAt = 0;
-        cardList.forEach((c, idx) => {
-          try { c.dataset.callgmSlot = slot.id; c.dataset.callgmSlotIdx = String(idx); } catch {}
+        cardList.forEach((c) => {
+          cardToSlotId.set(c, slot.id);
           ownedCards.add(c);
           for (const k of mediaKeys(c)) slot.mediaKeys.add(k);
         });
@@ -2480,11 +2486,10 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
                 for (const k of mediaKeys(c)) slot.mediaKeys.add(k);
               }
             }
-            // 补充通过 data-callgm-slot 匹配回来的图片卡片
             if (kept.length < slot.expectedCount) {
               for (const c of allCandidates) {
                 if (kept.length >= slot.expectedCount) break;
-                if (!assignedCards.has(c) && cardMatchesMode(c, 'image') && c.getAttribute('data-callgm-slot') === slot.id) {
+                if (!assignedCards.has(c) && cardMatchesMode(c, 'image') && cardToSlotId.get(c) === slot.id) {
                   kept.push(c);
                   assignedCards.add(c);
                   for (const k of mediaKeys(c)) slot.mediaKeys.add(k);
@@ -2510,10 +2515,10 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
 
         for (const slot of slots.values()) {
           if (assignedSlots.has(slot) || slot.mode === 'image') continue;
-          const byAttr = allCandidates.find(c => !assignedCards.has(c) && cardMatchesMode(c, 'video') && c.getAttribute('data-callgm-slot') === slot.id);
-          if (byAttr) {
-            bindSlotToCard(slot, byAttr);
-            assignedCards.add(byAttr);
+          const byMap = allCandidates.find(c => !assignedCards.has(c) && cardMatchesMode(c, 'video') && cardToSlotId.get(c) === slot.id);
+          if (byMap) {
+            bindSlotToCard(slot, byMap);
+            assignedCards.add(byMap);
             assignedSlots.add(slot);
           }
         }
@@ -3012,7 +3017,7 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
               apiTokens: new Set(Array.isArray(apiTokens) ? apiTokens : []),
               detachedAt: 0
             };
-            try { freshFirst.dataset.callgmSlot = slotId; freshFirst.dataset.callgmSlotIdx = '0'; } catch {}
+            cardToSlotId.set(freshFirst, slotId);
             ownedCards.add(freshFirst);
             slots.set(slotId, slot);
             pendingSnapshots.delete(slotId);
@@ -3455,19 +3460,14 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           const allSlotCards = Array.isArray(slot.cards) && slot.cards.length > 0 ? slot.cards : (slot.card ? [slot.card] : []);
           for (const c of allSlotCards) {
             ownedCards.delete(c);
+            cardToSlotId.delete(c);
             releasedCards.add(c);
             for (const k of mediaKeys(c)) releasedMedia.add(k);
-            try {
-              delete c.dataset.callgmSlot;
-              delete c.dataset.callgmSlotIdx;
-              c.dataset.callgmReleased = '1';
-            } catch {}
           }
           for (const k of slot.mediaKeys) releasedMedia.add(k);
           if (slots.size === 0 && pendingSnapshots.size === 0) {
             for (const c of releasedCards) {
               baselineCards.add(c);
-              try { c.dataset.callgmBaseline = '1'; } catch {}
             }
             for (const k of releasedMedia) baselineMedia.add(k);
             releasedCards.clear();
@@ -3479,10 +3479,7 @@ async function createFlowMultiCardRegistry(Runtime: any): Promise<FlowMultiCardR
           for (const slot of slots.values()) {
             const allSlotCards = Array.isArray(slot.cards) && slot.cards.length > 0 ? slot.cards : (slot.card ? [slot.card] : []);
             for (const c of allSlotCards) {
-              try {
-                delete c.dataset.callgmSlot;
-                delete c.dataset.callgmSlotIdx;
-              } catch {}
+              cardToSlotId.delete(c);
             }
           }
           slots.clear();
@@ -4221,6 +4218,16 @@ class FlowSessionCoordinator {
           lane.captureRequestToSlot.set(params.requestId, slotId);
         }
 
+        // 任务执行期被动嗅探官方余额接口响应，零额外点击即可实时同步真实积分
+        if (
+          status >= 200 &&
+          status < 300 &&
+          (mime.includes('json') || mime.includes('text')) &&
+          /(?:aisandbox-pa\.googleapis\.com\/v1\/(?:credits|user:getCredits)|\/fx\/api\/trpc\/(?:videoFx\.getVideoCreditStatus|credits\.getCredits|user\.getCreditStatus))/i.test(url)
+        ) {
+          lane.captureRequestToSlot.set(params.requestId, '__PASSIVE_CREDITS__');
+        }
+
         const dlSession = lane.activeDownloadSession;
         if (dlSession) {
           if (dlSession.downloadApiRequestIds.has(params.requestId) && status >= 400) {
@@ -4272,6 +4279,17 @@ class FlowSessionCoordinator {
           const bodyRes = await client.Network.getResponseBody({ requestId });
           const text: string = bodyRes?.body || '';
           if (!text) return;
+
+          if (slotId === '__PASSIVE_CREDITS__') {
+            try {
+              const parsed = JSON.parse(text.replace(/^\)\]\}'\s*/, '').trim());
+              const found = extractReliableCreditsFromJson(parsed);
+              if (found !== null) {
+                saveObservedCreditsCache(this.port, found, 'passive-api');
+              }
+            } catch {}
+            return;
+          }
 
           if (slotId) {
             const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [];
@@ -4392,6 +4410,45 @@ class FlowSessionCoordinator {
           await lane.client.Emulation.setFocusEmulationEnabled({ enabled: false }).catch(() => {});
         }
       }
+      if (!slotId || lane.currentSlotId === slotId) {
+        lane.busy = false;
+        lane.currentSlotId = null;
+      }
+    });
+  }
+
+  /**
+   * 销毁当前故障标签页并新开一个完全干净的 Flow 标签页（不干扰同机其他并发标签页，
+   * 且先开新标签再关旧标签，确保即使只有 1 个标签页也不会导致整个 Chrome 退出）。
+   */
+  async recycleLaneTab(lane: FlowTabLane, slotId?: string, reason?: string): Promise<void> {
+    await this.sessionLock.runExclusive(async () => {
+      const oldTargetId = lane.targetId;
+      const openUrl = this.knownProjectUrls.get(lane.laneIndex) || FLOW_HOME_URL;
+      console.log(
+        `[FlowAI-标签重建][${lane.projectName}] ♻️ 关闭风控污染标签页并新开干净 Flow 标签页${reason ? ` (${reason.slice(0, 80)})` : ''}...`
+      );
+
+      await this.disposeLaneClient(lane, true);
+
+      try {
+        // 先新开干净标签页，再关闭旧标签页，避免关闭最后一个标签导致 Chrome 进程直接退出
+        const freshTarget = await CDP.New({ url: openUrl, port: this.port });
+        if (freshTarget?.id) {
+          lane.targetId = freshTarget.id;
+        }
+      } catch (err: any) {
+        console.warn(`[FlowAI-标签重建][${lane.projectName}] 新开标签页警告: ${err?.message || err}`);
+      }
+
+      if (oldTargetId && oldTargetId !== lane.targetId) {
+        try {
+          await CDP.Close({ id: oldTargetId, port: this.port });
+        } catch (err: any) {
+          console.warn(`[FlowAI-标签重建][${lane.projectName}] 关闭旧标签页警告: ${err?.message || err}`);
+        }
+      }
+
       if (!slotId || lane.currentSlotId === slotId) {
         lane.busy = false;
         lane.currentSlotId = null;
@@ -5327,6 +5384,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
       let localAttempt = 0;
       let hasRetriedCloudGenFailure = false;
+      let hasRecycledTabForUnusualActivity = false;
       let lastStage: FlowExecutionStage = 'pre_submit';
 
       while (true) {
@@ -6133,6 +6191,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           const classified = classifyFlowError(msg);
           const isCancelled = msg === 'CANCELLED';
           const isExplicitFlowGenFail = stage === 'generating' && /^Flow 生成失败/.test(msg);
+          const isUnusualActivity = isFlowUnusualActivityError(msg);
           const cdpCrashed = isCdpOrBrowserCrashError(msg);
 
           if (registry && claimedInRegistry) {
@@ -6140,9 +6199,69 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             claimedInRegistry = false;
           }
 
+          // 专属自愈 Tier 1：遇到「我们发现了一些异常活动 / 浏览器扩展程序」风控时，
+          // 原地旧标签重试必败，必须真正关闭当前被污染标签页 + 新开干净 Flow 标签页后再重试（不影响同机其他并发标签）
+          if (!isCancelled && isUnusualActivity && !hasRecycledTabForUnusualActivity) {
+            hasRecycledTabForUnusualActivity = true;
+            const pauseMs = randomInt(4500, 6500);
+            console.warn(
+              `♻️ ${stepPrefix} 触发 Flow 异常活动风控，立即关闭故障标签页并新开干净标签页（静置 ${(pauseMs / 1000).toFixed(1)}s 后重试）: ${msg}`
+            );
+            slotProgressMap.set(slotId, {
+              fraction: 0.06 * outputCount,
+              label: `♻️ 触发异常活动风控，正在关闭标签页并重开 Flow 重试...`
+            });
+            publishJobProgress();
+
+            if (lane) {
+              await coordinator.recycleLaneTab(lane, slotId, msg);
+              lane = null;
+            }
+            coordinator.unregisterActiveSlot(slotId);
+            if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
+            await new Promise(r => setTimeout(r, pauseMs));
+            localAttempt++;
+            continue;
+          }
+
+          // 专属自愈 Tier 2：若关闭重建标签后依然触发异常活动，不再继续原地死磕：
+          // - 号池模式：直接上抛为 RATE_LIMITED（触发风控），由调度器短暂冷却本节点 3 分钟并自动故障转移给其他健康节点
+          // - 单机模式：安全排空重启一次受控浏览器后再重试 1 次
+          if (!isCancelled && isUnusualActivity && hasRecycledTabForUnusualActivity) {
+            if (!preferPoolFailover && selfHeal.aiVideoAutoRestartBrowser && localAttempt < maxLocalRetries) {
+              console.warn(`🔄 ${stepPrefix} 重建标签后仍触发异常活动，单机模式升级为安全重启受控浏览器: ${msg}`);
+              slotProgressMap.set(slotId, {
+                fraction: 0.05 * outputCount,
+                label: `⏳ 等待并发结束后安全重启浏览器以解除风控...`
+              });
+              publishJobProgress();
+
+              if (lane) { await coordinator.releaseLane(lane, slotId); lane = null; }
+              const restartRes = await coordinator.drainAndRestartBrowser({
+                excludeSlotId: slotId,
+                reason: msg,
+                onStatus: (statusText) => {
+                  slotProgressMap.set(slotId, { fraction: 0.05 * outputCount, label: statusText });
+                  publishJobProgress();
+                }
+              });
+
+              coordinator.unregisterActiveSlot(slotId);
+              if (releaseSlotSemaphore) { releaseSlotSemaphore(); releaseSlotSemaphore = null; }
+              if (restartRes.ok) {
+                await new Promise(r => setTimeout(r, 4000));
+                localAttempt++;
+                continue;
+              }
+            } else {
+              console.warn(`🛡️ ${stepPrefix} 重建干净标签页后仍触发异常活动，停止硬撞风控并交由号池冷却/转移: ${msg}`);
+            }
+          }
+
           const canRetryPreSubmit = stage === 'pre_submit' && classified.category === 'TRANSIENT' && localAttempt < maxLocalRetries;
           const canRetryExplicitGenFail =
             isExplicitFlowGenFail &&
+            !isUnusualActivity &&
             classified.category === 'TRANSIENT' &&
             !hasRetriedCloudGenFailure &&
             localAttempt < maxLocalRetries;
@@ -6578,7 +6697,162 @@ export function startAiVideoAutomationWatcher() {
   }, 3000);
 }
 
-const lastObservedCreditsByPort = new Map<number, { credits: number; observedAt: number }>();
+interface ObservedCreditCacheEntry {
+  credits: number;
+  observedAt: number;
+  source?: string;
+  googleEmail?: string | null;
+}
+
+const lastObservedCreditsByPort = new Map<number, ObservedCreditCacheEntry>();
+const FLOW_ACCOUNT_CACHE_PATH = path.join(process.cwd(), 'data', 'flow_account_cache.json');
+let accountCacheLoaded = false;
+
+function ensureAccountCreditCacheLoaded() {
+  if (accountCacheLoaded) return;
+  accountCacheLoaded = true;
+  try {
+    if (!fs.existsSync(FLOW_ACCOUNT_CACHE_PATH)) return;
+    const raw = fs.readFileSync(FLOW_ACCOUNT_CACHE_PATH, 'utf-8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw || '{}');
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed as Record<string, any>)) {
+        const portNum = Number(k);
+        const credits = Number(v?.credits);
+        const observedAt = Number(v?.observedAt);
+        if (Number.isFinite(portNum) && Number.isFinite(credits) && credits >= 0 && Number.isFinite(observedAt)) {
+          lastObservedCreditsByPort.set(portNum, {
+            credits: Math.floor(credits),
+            observedAt,
+            source: typeof v?.source === 'string' ? v.source : 'disk-cache',
+            googleEmail: typeof v?.googleEmail === 'string' ? v.googleEmail : null
+          });
+        }
+      }
+    }
+  } catch {}
+}
+
+function saveObservedCreditsCache(port: number, credits: number, source: string, googleEmail?: string | null) {
+  if (!Number.isFinite(credits) || credits < 0 || credits > 10_000_000) return;
+  ensureAccountCreditCacheLoaded();
+  const prev = lastObservedCreditsByPort.get(port);
+  const entry: ObservedCreditCacheEntry = {
+    credits: Math.floor(credits),
+    observedAt: Date.now(),
+    source,
+    googleEmail: googleEmail || prev?.googleEmail || null
+  };
+  lastObservedCreditsByPort.set(port, entry);
+  try {
+    const dir = path.dirname(FLOW_ACCOUNT_CACHE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const out: Record<string, ObservedCreditCacheEntry> = {};
+    for (const [p, rec] of lastObservedCreditsByPort.entries()) {
+      out[String(p)] = rec;
+    }
+    fs.writeFileSync(FLOW_ACCOUNT_CACHE_PATH, JSON.stringify(out, null, 2), 'utf-8');
+  } catch {}
+}
+
+function loadObservedCreditsCache(port: number): ObservedCreditCacheEntry | null {
+  ensureAccountCreditCacheLoaded();
+  return lastObservedCreditsByPort.get(port) || null;
+}
+
+/**
+ * 精准提取 Flow 余额 JSON 中的剩余可用积分：
+ * 1. 排除 cost / price / required / perGeneration / spent / used / limit 等消耗/配置字段；
+ * 2. 优先提取明确的总剩余余额字段（remainingCredits / availableCredits / creditBalance 等）；
+ * 3. 若同时包含月度积分 + 充值积分等子桶（如 monthlyCredits: 1000, topUpCredits: 0），汇总有效余额而不是遇到 0 就早退！
+ */
+function extractReliableCreditsFromJson(obj: any, depth = 0, parentKey = ''): number | null {
+  if (!obj || typeof obj !== 'object' || depth > 8) return null;
+  if (Array.isArray(obj)) {
+    let bestZero: number | null = null;
+    for (const item of obj) {
+      const found = extractReliableCreditsFromJson(item, depth + 1, parentKey);
+      if (found !== null) {
+        if (found > 0) return found;
+        bestZero = 0;
+      }
+    }
+    return bestZero;
+  }
+
+  const ignoreKeyRe = /cost|price|fee|required|perGeneration|deduct|spend|charge|limit|cap|threshold|min|max|used|spent|consumed|rate|duration|width|height/i;
+  if (parentKey && ignoreKeyRe.test(parentKey)) return null;
+
+  const parseNum = (v: any): number | null => {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10_000_000) return Math.floor(v);
+    if (typeof v === 'string' && /^\d[\d,]*$/.test(v.trim())) {
+      const n = Math.round(parseFloat(v.replace(/,/g, '').trim()));
+      return Number.isFinite(n) && n >= 0 && n <= 10_000_000 ? n : null;
+    }
+    return null;
+  };
+
+  const primaryBalanceKeys = [
+    'remainingCredits', 'availableCredits', 'creditBalance', 'remaining_credits',
+    'available_credits', 'credit_balance', 'availableBalance', 'available_balance',
+    'totalCredits', 'total_credits', 'aiCredits', 'videoCredits', 'video_credits',
+    'g1Credits', 'g1_credits', 'credits', 'creditCount', 'credit_count', 'creditAmount', 'credit_amount'
+  ];
+  const bucketKeys = ['monthlyCredits', 'monthly_credits', 'topUpCredits', 'top_up_credits', 'bonusCredits', 'bonus_credits'];
+  const nestedBalanceKeys = /credit|quota|balance/i.test(parentKey)
+    ? ['remaining', 'available', 'balance', 'amount', 'value', 'count']
+    : [];
+
+  let fallbackZero = false;
+
+  // 1. 先检查主余额字段（若某个字段为 0，先记下来继续检查其他字段，防止 topUp=0 抢答）
+  for (const k of [...primaryBalanceKeys, ...nestedBalanceKeys]) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k) || ignoreKeyRe.test(k)) continue;
+    const v = obj[k];
+    const num = parseNum(v);
+    if (num !== null) {
+      if (num > 0) return num;
+      fallbackZero = true;
+    } else if (v && typeof v === 'object') {
+      const nested = extractReliableCreditsFromJson(v, depth + 1, k);
+      if (nested !== null) {
+        if (nested > 0) return nested;
+        fallbackZero = true;
+      }
+    }
+  }
+
+  // 2. 若包含子桶字段（如 monthlyCredits + topUpCredits），汇总求总可用积分
+  let bucketSum = 0;
+  let bucketCount = 0;
+  for (const bk of bucketKeys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, bk)) continue;
+    const num = parseNum(obj[bk]);
+    if (num !== null) {
+      bucketSum += num;
+      bucketCount++;
+    }
+  }
+  if (bucketCount > 0) {
+    if (bucketSum > 0) return bucketSum;
+    fallbackZero = true;
+  }
+
+  // 3. 递归扫描其余非忽略子对象
+  for (const k of Object.keys(obj)) {
+    if (ignoreKeyRe.test(k)) continue;
+    const v = obj[k];
+    if (v && typeof v === 'object') {
+      const found = extractReliableCreditsFromJson(v, depth + 1, k);
+      if (found !== null) {
+        if (found > 0) return found;
+        fallbackZero = true;
+      }
+    }
+  }
+
+  return fallbackZero ? 0 : null;
+}
 
 export interface FlowAccountHealthProbe {
   browserConnected: boolean;
@@ -6587,6 +6861,8 @@ export interface FlowAccountHealthProbe {
   authReason: string;
   googleEmail: string | null;
   credits: number | null;
+  creditConfidence: 'high' | 'low' | 'none';
+  creditSource: string;
   currentUrl: string;
   pageTitle: string;
   probedAt: number;
@@ -6607,6 +6883,8 @@ export async function probeFlowAccountHealth(options?: {
     authReason: '',
     googleEmail: null,
     credits: null,
+    creditConfidence: 'none',
+    creditSource: '',
     currentUrl: '',
     pageTitle: '',
     probedAt: now
@@ -6649,49 +6927,8 @@ export async function probeFlowAccountHealth(options?: {
     return n >= 0 && n <= 10000000 ? n : null;
   };
 
-  const extractCreditsFromJsonNode = (obj: any, depth = 0, parentKey = ''): number | null => {
-    if (!obj || typeof obj !== 'object' || depth > 8) return null;
-    if (Array.isArray(obj)) {
-      for (const item of obj) {
-        const found = extractCreditsFromJsonNode(item, depth + 1, parentKey);
-        if (found !== null) return found;
-      }
-      return null;
-    }
-    const strictKeys = [
-      'credits', 'remainingCredits', 'availableCredits', 'creditBalance',
-      'aiCredits', 'remaining_credits', 'available_credits', 'credit_balance',
-      'totalCredits', 'total_credits', 'creditCount', 'credit_count',
-      'monthlyCredits', 'monthly_credits', 'topUpCredits', 'top_up_credits',
-      'availableBalance', 'available_balance', 'creditAmount', 'credit_amount',
-      'videoCredits', 'video_credits', 'g1Credits', 'g1_credits'
-    ];
-    const nestedCreditKeys = /credit|quota/i.test(parentKey)
-      ? ['remaining', 'available', 'balance', 'amount', 'value', 'count']
-      : [];
-    const keysToCheck = [...strictKeys, ...nestedCreditKeys];
-    for (const k of keysToCheck) {
-      if (Object.prototype.hasOwnProperty.call(obj, k)) {
-        const v = obj[k];
-        if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10000000) {
-          return Math.floor(v);
-        }
-        if (typeof v === 'string' && /^\d[\d,]*$/.test(v.trim())) {
-          const parsed = parseCreditValNode(v, '');
-          if (parsed !== null) return parsed;
-        }
-        if (v && typeof v === 'object') {
-          const nested = extractCreditsFromJsonNode(v, depth + 1, k);
-          if (nested !== null) return nested;
-        }
-      }
-    }
-    for (const k of Object.keys(obj)) {
-      const found = extractCreditsFromJsonNode(obj[k], depth + 1, k);
-      if (found !== null) return found;
-    }
-    return null;
-  };
+  const extractCreditsFromJsonNode = (obj: any, depth = 0, parentKey = ''): number | null =>
+    extractReliableCreditsFromJson(obj, depth, parentKey);
 
   const extractCreditsFromTextNode = (txt: string, isPopup = false): number | null => {
     if (!txt) return null;
@@ -6880,42 +7117,81 @@ export async function probeFlowAccountHealth(options?: {
         const extractCreditsFromObj = (obj, depth = 0, parentKey = '') => {
           if (!obj || typeof obj !== 'object' || depth > 7) return null;
           if (Array.isArray(obj)) {
+            let bestZero = null;
             for (const item of obj) {
               const found = extractCreditsFromObj(item, depth + 1, parentKey);
-              if (found !== null) return found;
+              if (found !== null) {
+                if (found > 0) return found;
+                bestZero = 0;
+              }
             }
-            return null;
+            return bestZero;
           }
-          const priorityKeys = [
-            'credits', 'remainingCredits', 'availableCredits', 'creditBalance',
-            'aiCredits', 'remaining_credits', 'available_credits', 'credit_balance',
-            'totalCredits', 'total_credits', 'creditCount', 'monthlyCredits',
-            'topUpCredits', 'availableBalance', 'balance'
+          const ignoreKeyRe = /cost|price|fee|required|perGeneration|deduct|spend|charge|limit|cap|threshold|min|max|used|spent|consumed|rate|duration|width|height/i;
+          if (parentKey && ignoreKeyRe.test(parentKey)) return null;
+
+          const primaryKeys = [
+            'remainingCredits', 'availableCredits', 'creditBalance', 'remaining_credits',
+            'available_credits', 'credit_balance', 'availableBalance', 'available_balance',
+            'totalCredits', 'total_credits', 'aiCredits', 'videoCredits', 'g1Credits',
+            'credits', 'creditCount', 'creditAmount'
           ];
-          const extraKeys = /credit|quota/i.test(parentKey)
+          const bucketKeys = ['monthlyCredits', 'monthly_credits', 'topUpCredits', 'top_up_credits', 'bonusCredits'];
+          const extraKeys = /credit|quota|balance/i.test(parentKey)
             ? ['remaining', 'available', 'amount', 'value', 'count']
             : [];
-          for (const k of [...priorityKeys, ...extraKeys]) {
-            if (Object.prototype.hasOwnProperty.call(obj, k)) {
-              const v = obj[k];
-              if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10000000) {
-                return Math.floor(v);
+          let sawZero = false;
+
+          for (const k of [...primaryKeys, ...extraKeys]) {
+            if (!Object.prototype.hasOwnProperty.call(obj, k) || ignoreKeyRe.test(k)) continue;
+            const v = obj[k];
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10000000) {
+              const n = Math.floor(v);
+              if (n > 0) return n;
+              sawZero = true;
+            } else if (typeof v === 'string' && /^\\d[\\d,]*$/.test(v.trim())) {
+              const parsed = parseCreditValue(v, '');
+              if (parsed !== null) {
+                if (parsed > 0) return parsed;
+                sawZero = true;
               }
-              if (typeof v === 'string' && /^\\d[\\d,]*$/.test(v.trim())) {
-                const parsed = parseCreditValue(v, '');
-                if (parsed !== null) return parsed;
-              }
-              if (v && typeof v === 'object') {
-                const nested = extractCreditsFromObj(v, depth + 1, k);
-                if (nested !== null) return nested;
+            } else if (v && typeof v === 'object') {
+              const nested = extractCreditsFromObj(v, depth + 1, k);
+              if (nested !== null) {
+                if (nested > 0) return nested;
+                sawZero = true;
               }
             }
           }
-          for (const k of Object.keys(obj)) {
-            const found = extractCreditsFromObj(obj[k], depth + 1, k);
-            if (found !== null) return found;
+
+          let bSum = 0;
+          let bCnt = 0;
+          for (const bk of bucketKeys) {
+            if (!Object.prototype.hasOwnProperty.call(obj, bk)) continue;
+            const v = obj[bk];
+            const parsed = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : (typeof v === 'string' && /^\\d[\\d,]*$/.test(v.trim()) ? parseCreditValue(v, '') : null);
+            if (parsed !== null) {
+              bSum += parsed;
+              bCnt++;
+            }
           }
-          return null;
+          if (bCnt > 0) {
+            if (bSum > 0) return bSum;
+            sawZero = true;
+          }
+
+          for (const k of Object.keys(obj)) {
+            if (ignoreKeyRe.test(k)) continue;
+            const v = obj[k];
+            if (v && typeof v === 'object') {
+              const found = extractCreditsFromObj(v, depth + 1, k);
+              if (found !== null) {
+                if (found > 0) return found;
+                sawZero = true;
+              }
+            }
+          }
+          return sawZero ? 0 : null;
         };
 
         const isLikelyYearOrUnit = (fullText, matchIdx, matchLen, rawNum) => {
@@ -7151,11 +7427,15 @@ export async function probeFlowAccountHealth(options?: {
           }
         }
 
-        // 4. Layer 2: Silent DOM scan for visible credits
+        // 4. Layer 2: Silent DOM scan for visible credits (STRICTLY header/banner only! Never scan prompt composer/generate button where per-video cost like "10 credits" or "0 credits" is shown!)
+        const isCostBadgeText = (s) => /(?:per\\s*(?:video|image|generation|run|sec)|\\bcost\\b|\\bgenerate\\b|每次|每条|每張|每张|消耗|花费|花費|单次|單次|生成)/i.test(String(s || ''));
         const scanDomForCredits = (root, isPopup = false) => {
           if (!root) return null;
           const els = root.querySelectorAll('button, a, span, div, p, li, h1, h2, h3, h4');
           for (const el of els) {
+            if (!isPopup && el.closest('.base-prompt-box, .ProseMirror, flow-grid-tile-container, flow-tile-container, [role="menu"], [role="listbox"]')) {
+              continue;
+            }
             if (el.children.length > 5) continue;
             const label = [
               el.getAttribute('aria-label') || '',
@@ -7163,21 +7443,28 @@ export async function probeFlowAccountHealth(options?: {
               el.textContent || ''
             ].join(' ').trim();
             if (!label || label.length > 140) continue;
+            if (!isPopup && isCostBadgeText(label)) continue;
             const found = extractCreditsFromText(label);
             if (found !== null) return found;
           }
-          const deepText = collectVisibleLinesDeep(root).join('\\n');
-          const deepFound = isPopup ? extractCreditsFromPopupText(deepText) : extractCreditsFromText(deepText);
-          if (deepFound !== null) return deepFound;
-          const rawText = String(root.innerText || '').slice(0, 16000);
-          return isPopup ? extractCreditsFromPopupText(rawText) : extractCreditsFromText(rawText);
+          if (isPopup) {
+            const deepText = collectVisibleLinesDeep(root).join('\\n');
+            const deepFound = extractCreditsFromPopupText(deepText);
+            if (deepFound !== null) return deepFound;
+            const rawText = String(root.innerText || '').slice(0, 16000);
+            return extractCreditsFromPopupText(rawText);
+          }
+          return null;
         };
 
         if (credits === null) {
-          const domVal = scanDomForCredits(document.body || document.documentElement, false);
-          if (domVal !== null) {
-            credits = domVal;
-            creditSource = 'dom';
+          const headerRoot = document.querySelector('header, [role="banner"], nav');
+          if (headerRoot) {
+            const domVal = scanDomForCredits(headerRoot, false);
+            if (domVal !== null) {
+              credits = domVal;
+              creditSource = 'dom-header';
+            }
           }
         }
 
@@ -7386,18 +7673,43 @@ export async function probeFlowAccountHealth(options?: {
         }
       }
 
-      if (resolvedCredits !== null) {
-        lastObservedCreditsByPort.set(port, { credits: resolvedCredits, observedAt: Date.now() });
-      } else {
-        const cached = lastObservedCreditsByPort.get(port);
-        if (cached && Date.now() - cached.observedAt < 30 * 60 * 1000) {
+      const highConfidenceSources = new Set([
+        'auth-session',
+        'aisandbox-api',
+        'trpc',
+        'cdp-network',
+        'cdp-network-raw',
+        'avatar-menu-diff',
+        'avatar-menu',
+        'iframe-popup',
+        'passive-api'
+      ]);
+      let creditConfidence: 'high' | 'low' | 'none' =
+        resolvedCredits === null
+          ? 'none'
+          : (highConfidenceSources.has(source) ? 'high' : 'low');
+
+      if (resolvedCredits !== null && creditConfidence === 'high') {
+        saveObservedCreditsCache(
+          port,
+          resolvedCredits,
+          source || 'probe',
+          typeof val.googleEmail === 'string' ? val.googleEmail : null
+        );
+      } else if (resolvedCredits === null) {
+        const cached = loadObservedCreditsCache(port);
+        // 本地磁盘缓存仅作为重启后的兜底展示（最长保留 24 小时，低可信度不会误触发 low_credits 停机）
+        if (cached && Date.now() - cached.observedAt < 24 * 60 * 60 * 1000) {
           resolvedCredits = cached.credits;
-          source = 'network-cache';
+          source = cached.source === 'passive-api' && Date.now() - cached.observedAt < 30 * 60 * 1000
+            ? 'passive-api'
+            : 'disk-cache';
+          creditConfidence = source === 'passive-api' ? 'high' : 'low';
         }
       }
 
       console.log(
-        `[号池探针] port=${port} email=${val.googleEmail || '-'} credits=${resolvedCredits !== null ? resolvedCredits : '未读取'}${source ? ` (${source})` : ''} auth=${val.needsAuth ? '需验证' : '正常'}${resolvedCredits === null && debugSnippet ? ` popup="${debugSnippet}"` : ''}`
+        `[号池探针] port=${port} email=${val.googleEmail || '-'} credits=${resolvedCredits !== null ? resolvedCredits : '未读取'}${source ? ` (${source}/${creditConfidence})` : ''} auth=${val.needsAuth ? '需验证' : '正常'}${resolvedCredits === null && debugSnippet ? ` popup="${debugSnippet}"` : ''}`
       );
 
       return {
@@ -7407,6 +7719,8 @@ export async function probeFlowAccountHealth(options?: {
         authReason: typeof val.authReason === 'string' ? val.authReason : '',
         googleEmail: typeof val.googleEmail === 'string' ? val.googleEmail : null,
         credits: resolvedCredits,
+        creditConfidence,
+        creditSource: source,
         currentUrl: typeof val.url === 'string' ? val.url : String(target.url || ''),
         pageTitle: typeof val.title === 'string' ? val.title : String(target.title || ''),
         probedAt: Date.now()

@@ -24,6 +24,7 @@ import {
   classifyFlowError,
   getTodayDateKey,
   isCdpOrBrowserCrashError,
+  isFlowUnusualActivityError,
   normalizeSelfHealConfig,
   sanitizePoolGroup,
   type AiVideoSelfHealConfig,
@@ -95,6 +96,7 @@ export class DispatcherService {
   private otaWatchTimer: NodeJS.Timeout | null = null;
   private localServerCompletedSinceRestart = 0;
   private rateLimitHits = new Map<string, { count: number; lastAt: number }>();
+  private creditRecheckRequestedAt = new Map<string, number>();
 
   public getSelfHealConfig(): AiVideoSelfHealConfig {
     let raw: Record<string, any> = {};
@@ -365,6 +367,8 @@ export class DispatcherService {
         authReason?: string;
         googleEmail?: string | null;
         credits?: number | null;
+        creditConfidence?: 'high' | 'low' | 'none';
+        creditSource?: string;
         currentUrl?: string;
         activeSlots?: number;
         maxConcurrency?: number;
@@ -442,6 +446,8 @@ export class DispatcherService {
           authReason?: string;
           googleEmail?: string | null;
           credits?: number | null;
+          creditConfidence?: 'high' | 'low' | 'none';
+          creditSource?: string;
         };
       }) => {
         const token = this.connectedWorkers.get(socket.id);
@@ -678,12 +684,64 @@ export class DispatcherService {
       return res;
     });
 
-    // Periodically probe the built-in local server's Flow browser (read-only, non-intrusive)
-    setTimeout(() => { void this.probeLocalServerHealth(false); }, 4000);
-    setInterval(() => { void this.probeLocalServerHealth(false); }, 90_000);
+    // Periodically probe the built-in local server's Flow browser
+    setTimeout(() => { void this.probeLocalServerHealth(false, true); }, 6500);
+    setInterval(() => { void this.probeLocalServerHealth(false, false); }, 90_000);
+
+    // 每 4 分钟自动对空闲中的 low_credits 或积分未知节点发起高可信头像复检，积分充足时自动恢复在线接单
+    setInterval(() => {
+      void this.autoRecheckLowCreditNodes();
+    }, 4 * 60 * 1000);
 
     // Background loop dispatching pending tasks & clearing expired cooldowns
     setInterval(() => this.dispatchLoop(), 2000);
+  }
+
+  private requestHighConfidenceCreditRecheck(workerId: string, minIntervalMs = 2 * 60 * 1000) {
+    const now = Date.now();
+    const last = this.creditRecheckRequestedAt.get(workerId) || 0;
+    if (now - last < minIntervalMs) return;
+    this.creditRecheckRequestedAt.set(workerId, now);
+
+    if (workerId === 'local-server-id') {
+      if (getRunningServerAiVideoCount() === 0) {
+        void this.probeLocalServerHealth(false, true);
+      }
+      return;
+    }
+    const sock = this.getSocketByWorkerId(workerId);
+    if (sock && sock.connected) {
+      const activeIds = sock.data.flowJobIds as Set<string> | undefined;
+      if (!activeIds || activeIds.size === 0) {
+        sock.emit('worker:probe_now', { allowLaunch: false, allowMenuPeek: true });
+      }
+    }
+  }
+
+  private async autoRecheckLowCreditNodes(): Promise<void> {
+    try {
+      const rows = db.prepare(`
+        SELECT id, name, pool_state, credits, is_disabled
+        FROM workers
+        WHERE is_disabled = 0
+          AND (pool_state = 'low_credits' OR (pool_state = 'online' AND credits IS NULL))
+      `).all() as any[];
+
+      for (const row of rows) {
+        if (row.id === 'local-server-id') {
+          if (getRunningServerAiVideoCount() === 0) {
+            void this.probeLocalServerHealth(false, true);
+          }
+          continue;
+        }
+        const sock = this.getSocketByWorkerId(row.id);
+        if (!sock || !sock.connected) continue;
+        const activeIds = sock.data.flowJobIds as Set<string> | undefined;
+        if (activeIds && activeIds.size > 0) continue;
+        this.creditRecheckRequestedAt.set(row.id, Date.now());
+        sock.emit('worker:probe_now', { allowLaunch: false, allowMenuPeek: true });
+      }
+    } catch {}
   }
 
   private applyHealthReportToWorker(
@@ -695,6 +753,8 @@ export class DispatcherService {
       authReason?: string;
       googleEmail?: string | null;
       credits?: number | null;
+      creditConfidence?: 'high' | 'low' | 'none';
+      creditSource?: string;
     },
     liveActiveSlots: number,
     activeSummary: string
@@ -703,15 +763,74 @@ export class DispatcherService {
       ? report.googleEmail.trim().slice(0, 120).toLowerCase()
       : workerRow.google_email;
 
-    const reportedCredits = typeof report.credits === 'number' && Number.isFinite(report.credits) && report.credits >= 0 && report.credits <= 10_000_000
-      ? Math.floor(report.credits)
-      : (workerRow.credits !== null && workerRow.credits !== undefined ? Number(workerRow.credits) : null);
-
     const threshold = Number.isFinite(Number(workerRow.low_credit_threshold))
       ? Math.max(0, Number(workerRow.low_credit_threshold))
       : 20;
 
-    let nextState: FlowPoolState = workerRow.pool_state || 'online';
+    const existingCredits =
+      workerRow.credits !== null && workerRow.credits !== undefined && Number.isFinite(Number(workerRow.credits))
+        ? Number(workerRow.credits)
+        : null;
+
+    const hasIncomingCredits =
+      typeof report.credits === 'number' &&
+      Number.isFinite(report.credits) &&
+      report.credits >= 0 &&
+      report.credits <= 10_000_000;
+    const incomingCredits = hasIncomingCredits ? Math.floor(report.credits!) : null;
+    const confidence = report.creditConfidence || (hasIncomingCredits ? 'high' : 'none');
+    const source = typeof report.creditSource === 'string' ? report.creditSource : '';
+    const isMenuConfirmed = source === 'avatar-menu' || source === 'avatar-menu-diff' || source === 'iframe-popup';
+
+    // 防重启掉零/单次消耗误杀保护：
+    // 1. 低可信度来源（DOM 猜测 / 磁盘缓存）绝不允许将健康节点打成 low_credits，也不允许用更低值覆盖已有正常余额；
+    // 2. 即便是 API 突然报 < threshold，若库里原本余额健康且未经过头像菜单二次确认，则先保留原余额并立刻触发一次高可信复检！
+    let reportedCredits: number | null = existingCredits;
+    let allowTriggerLowCredits = false;
+    let shouldRequestRecheck = false;
+
+    if (incomingCredits !== null) {
+      if (confidence === 'high') {
+        if (
+          incomingCredits < threshold &&
+          existingCredits !== null &&
+          existingCredits >= threshold &&
+          !isMenuConfirmed &&
+          liveActiveSlots === 0
+        ) {
+          const lastRecheck = this.creditRecheckRequestedAt.get(workerRow.id) || 0;
+          if (Date.now() - lastRecheck > 90_000) {
+            // 首次突变掉零：先保留原余额，立刻触发头像弹窗二次确认
+            reportedCredits = existingCredits;
+            allowTriggerLowCredits = false;
+            shouldRequestRecheck = true;
+            console.warn(
+              `[号池探针] 节点 ${workerRow.name} 积分从 ${existingCredits} 突降至 ${incomingCredits} (${source || 'api'})，先保留原值并触发高可信复检防误杀`
+            );
+          } else {
+            reportedCredits = incomingCredits;
+            allowTriggerLowCredits = true;
+          }
+        } else {
+          reportedCredits = incomingCredits;
+          allowTriggerLowCredits = true;
+        }
+      } else {
+        // low confidence: 仅在库里原本无余额且读数正常时作为展示初值，绝不触发 low_credits 停机
+        if (existingCredits === null && incomingCredits >= threshold) {
+          reportedCredits = incomingCredits;
+        }
+        if (incomingCredits < threshold || workerRow.pool_state === 'low_credits') {
+          shouldRequestRecheck = true;
+        }
+      }
+    } else if (workerRow.pool_state === 'low_credits' && liveActiveSlots === 0) {
+      // 当前仍挂着 low_credits 且静默探针未读到余额，请求一次空闲高可信复检以尝试自愈
+      shouldRequestRecheck = true;
+    }
+
+    const prevState: FlowPoolState = workerRow.pool_state || 'online';
+    let nextState: FlowPoolState = prevState;
     let nextError: string | null = workerRow.last_error || null;
 
     if (Number(workerRow.is_disabled) === 1) {
@@ -724,7 +843,7 @@ export class DispatcherService {
       nextError = typeof report.authReason === 'string' && report.authReason.trim()
         ? report.authReason.trim().slice(0, 240)
         : 'Google 账号需要重新登录或人机验证';
-    } else if (reportedCredits !== null && reportedCredits < threshold) {
+    } else if (allowTriggerLowCredits && reportedCredits !== null && reportedCredits < threshold) {
       nextState = 'low_credits';
       nextError = `剩余积分不足 (${reportedCredits} < 阈值 ${threshold})`;
     } else {
@@ -735,11 +854,12 @@ export class DispatcherService {
       if (nextState === 'low_credits' && reportedCredits !== null && reportedCredits >= threshold) {
         nextState = 'online';
         nextError = null;
+        console.log(`[号池探针] ✅ 节点 ${workerRow.name} 积分已核验充足 (${reportedCredits} >= ${threshold})，自动解除积分不足告警并恢复在线接单`);
       }
       const coolingSec = this.parseCoolingRemainingSec(workerRow.cooling_until);
       if (coolingSec > 0) {
         nextState = 'cooling';
-      } else if (nextState !== 'need_auth') {
+      } else if (nextState !== 'need_auth' && nextState !== 'low_credits') {
         const limit = normalizeFlowConcurrency(workerRow.flow_concurrency ?? 2);
         nextState = liveActiveSlots >= limit ? 'busy' : 'online';
       }
@@ -751,6 +871,13 @@ export class DispatcherService {
           active_slots = ?, active_summary = ?, last_probe_at = CURRENT_TIMESTAMP, last_seen = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(googleEmail, reportedCredits, nextState, nextError, liveActiveSlots, activeSummary, workerRow.id);
+
+    if (prevState === 'low_credits' && nextState === 'online') {
+      this.poke();
+    }
+    if (shouldRequestRecheck && liveActiveSlots === 0) {
+      this.requestHighConfidenceCreditRecheck(workerRow.id);
+    }
   }
 
   public async probeLocalServerHealth(allowLaunch = false, allowMenuPeek = false): Promise<void> {
@@ -1306,18 +1433,25 @@ export class DispatcherService {
       db.prepare('UPDATE workers SET pool_state = ?, last_error = ? WHERE id = ?')
         .run('low_credits', (errorMsg || '账号积分不足').slice(0, 300), workerId);
     } else if (category === 'RATE_LIMITED') {
-      // 防止单次偶发抖动直接熔断整个节点：3 分钟内连续 2 次真正限流才进入 90 秒冷却
       const nowMs = Date.now();
-      const prev = this.rateLimitHits.get(workerId);
-      const nextHits = prev && (nowMs - prev.lastAt) <= 3 * 60 * 1000 ? prev.count + 1 : 1;
-      this.rateLimitHits.set(workerId, { count: nextHits, lastAt: nowMs });
-      if (nextHits >= 2) {
-        const coolingUntil = new Date(nowMs + 90 * 1000).toISOString();
+      if (isFlowUnusualActivityError(errorMsg)) {
+        // 重建干净标签页后依然触发「异常活动」风控：立即短暂冷却 3 分钟避免硬撞风控，任务自动转移给池里其他健康节点
+        const coolingUntil = new Date(nowMs + 3 * 60 * 1000).toISOString();
         db.prepare('UPDATE workers SET pool_state = ?, cooling_until = ?, last_error = ? WHERE id = ?')
-          .run('cooling', coolingUntil, (errorMsg || '连续触发 Flow 限流，冷却 90 秒后自动恢复').slice(0, 300), workerId);
+          .run('cooling', coolingUntil, '重建标签后仍触发异常活动风控，冷却 3 分钟后自动恢复', workerId);
       } else {
-        db.prepare('UPDATE workers SET last_error = ? WHERE id = ?')
-          .run((errorMsg || '偶发限流提示（节点保持在线，若再次触发将短暂冷却）').slice(0, 300), workerId);
+        // 防止单次偶发抖动直接熔断整个节点：3 分钟内连续 2 次真正限流才进入 90 秒冷却
+        const prev = this.rateLimitHits.get(workerId);
+        const nextHits = prev && (nowMs - prev.lastAt) <= 3 * 60 * 1000 ? prev.count + 1 : 1;
+        this.rateLimitHits.set(workerId, { count: nextHits, lastAt: nowMs });
+        if (nextHits >= 2) {
+          const coolingUntil = new Date(nowMs + 90 * 1000).toISOString();
+          db.prepare('UPDATE workers SET pool_state = ?, cooling_until = ?, last_error = ? WHERE id = ?')
+            .run('cooling', coolingUntil, (errorMsg || '连续触发 Flow 限流，冷却 90 秒后自动恢复').slice(0, 300), workerId);
+        } else {
+          db.prepare('UPDATE workers SET last_error = ? WHERE id = ?')
+            .run((errorMsg || '偶发限流提示（节点保持在线，若再次触发将短暂冷却）').slice(0, 300), workerId);
+        }
       }
     } else if (category === 'TRANSIENT') {
       const nextConsecutive = (Number(workerRow?.consecutive_transient_fails) || 0) + 1;
