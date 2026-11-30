@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  CopyPlus,
   Cpu,
   Download,
   Film,
@@ -309,7 +310,17 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
   const [collapsedDates, setCollapsedDates] = useState<Set<string>>(new Set());
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [reusedJobId, setReusedJobId] = useState<string | null>(null);
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(new Set());
+
+  const triggerQuickReuse = (jobId: string, task: RecordTask) => {
+    if (!onImportTask) return;
+    onImportTask(task);
+    setReusedJobId(jobId);
+    window.setTimeout(() => {
+      setReusedJobId((prev) => (prev === jobId ? null : prev));
+    }, 1200);
+  };
 
   const toggleViewMode = () => {
     setViewMode((prev) => {
@@ -857,6 +868,10 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                       const thumbBroken = mediaThumbUrl ? failedThumbs.has(mediaThumbUrl) : false;
                       const showMediaThumb = Boolean(mediaThumbUrl && !thumbBroken);
 
+                      const primaryTask = job.tasks?.[0] || null;
+                      const canQuickReuse = Boolean(onImportTask && primaryTask && !selectMode && !isSubmitting);
+                      const isJustReused = reusedJobId === job.id;
+
                       const handleCardClick = () => {
                         if (isSubmitting) return;
                         if (selectMode) {
@@ -866,13 +881,47 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         }
                       };
 
+                      const handleCardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleCardClick();
+                        }
+                      };
+
+                      const renderQuickReuseButton = (tone: 'dark' | 'light') => {
+                        if (!canQuickReuse || !primaryTask) return null;
+                        const label = importButtonLabel || '复用参数到创作栏';
+                        return (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              triggerQuickReuse(job.id, primaryTask);
+                            }}
+                            title={isJustReused ? '已复用参数到创作栏' : label}
+                            aria-label={label}
+                            className={`absolute top-1.5 left-1.5 z-30 w-6 h-6 rounded-lg flex items-center justify-center transition duration-150 cursor-pointer shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+                              isJustReused
+                                ? 'bg-emerald-500 text-white scale-105'
+                                : tone === 'light'
+                                  ? 'bg-white/90 text-slate-600 border border-slate-200/90 hover:bg-blue-600 hover:text-white hover:border-blue-600 hover:scale-105'
+                                  : 'bg-black/50 text-white/95 backdrop-blur-[2px] border border-white/15 hover:bg-blue-600 hover:border-blue-500 hover:scale-105'
+                            }`}
+                          >
+                            {isJustReused ? <Check size={12} strokeWidth={3} /> : <CopyPlus size={12} />}
+                          </button>
+                        );
+                      };
+
                       // Fixed-style Failed Card
                       if (failed) {
                         return (
-                          <button
+                          <div
                             key={job.id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={handleCardClick}
+                            onKeyDown={handleCardKeyDown}
                             title={prompt ? `${timeStr} · 失败：${job.statusMessage || '执行失败'}\n${prompt}` : `${timeStr} · 执行失败`}
                             className={`group relative aspect-[9/16] w-full rounded-xl overflow-hidden text-left border transition duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                               isSelected
@@ -902,7 +951,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
 
                             {/* Hover Prompt Quick Peek */}
                             {!selectMode && prompt && (
-                              <div className="absolute inset-0 z-20 bg-slate-900/88 p-2 flex flex-col justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none">
+                              <div className={`absolute inset-0 z-20 bg-slate-900/88 p-2 ${canQuickReuse ? 'pt-8' : ''} flex flex-col justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none`}>
                                 <p className="text-[10px] leading-snug text-white/95 line-clamp-5 break-words">
                                   {prompt}
                                 </p>
@@ -911,6 +960,8 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                 </span>
                               </div>
                             )}
+
+                            {renderQuickReuseButton('light')}
 
                             {/* Bottom Timestamp */}
                             <div className="absolute inset-x-0 bottom-0 z-10 px-1.5 py-1 flex items-center justify-between text-[10px] text-rose-700/80 bg-rose-100/60 tabular-nums">
@@ -930,17 +981,19 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                 {isSelected && <Check size={11} strokeWidth={3} />}
                               </div>
                             )}
-                          </button>
+                          </div>
                         );
                       }
 
                       // Paused Fixed-Style Card
                       if (paused) {
                         return (
-                          <button
+                          <div
                             key={job.id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={handleCardClick}
+                            onKeyDown={handleCardKeyDown}
                             title={prompt ? `${timeStr} · 已暂停\n${prompt}` : `${timeStr} · 已暂停`}
                             className={`group relative aspect-[9/16] w-full rounded-xl overflow-hidden text-left border transition duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                               isSelected
@@ -963,13 +1016,15 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                             </div>
 
                             {!selectMode && prompt && (
-                              <div className="absolute inset-0 z-20 bg-slate-900/85 p-2 flex flex-col justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none">
+                              <div className={`absolute inset-0 z-20 bg-slate-900/85 p-2 ${canQuickReuse ? 'pt-8' : ''} flex flex-col justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none`}>
                                 <p className="text-[10px] leading-snug text-white/95 line-clamp-5 break-words">
                                   {prompt}
                                 </p>
                                 <span className="text-[9px] text-slate-300 tabular-nums">{timeStr}</span>
                               </div>
                             )}
+
+                            {renderQuickReuseButton('light')}
 
                             <div className="absolute inset-x-0 bottom-0 z-10 px-1.5 py-1 flex items-center justify-between text-[10px] text-slate-500 bg-slate-200/60 tabular-nums">
                               <span>{timeStr}</span>
@@ -987,7 +1042,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                 {isSelected && <Check size={11} strokeWidth={3} />}
                               </div>
                             )}
-                          </button>
+                          </div>
                         );
                       }
 
@@ -999,10 +1054,12 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                         const dashOffset = circumference - (pct / 100) * circumference;
 
                         return (
-                          <button
+                          <div
                             key={job.id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={handleCardClick}
+                            onKeyDown={handleCardKeyDown}
                             title={prompt ? `${timeStr} · ${job.statusMessage || '执行中'}\n${prompt}` : `${timeStr} · 执行中`}
                             className={`group relative aspect-[9/16] w-full rounded-xl overflow-hidden text-left border transition duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                               isSelected
@@ -1061,6 +1118,8 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               </span>
                             </div>
 
+                            {renderQuickReuseButton('dark')}
+
                             <div className="absolute inset-x-0 bottom-0 z-10 px-1.5 py-1 flex items-center justify-between text-[10px] text-white/85 bg-gradient-to-t from-black/75 to-transparent tabular-nums">
                               <span>{timeStr}</span>
                               {isVideoRender
@@ -1079,16 +1138,18 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                                 {isSelected && <Check size={11} strokeWidth={3} />}
                               </div>
                             )}
-                          </button>
+                          </div>
                         );
                       }
 
                       // Completed Visual Mini-Card (9:16)
                       return (
-                        <button
+                        <div
                           key={job.id}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           onClick={handleCardClick}
+                          onKeyDown={handleCardKeyDown}
                           title={prompt ? `${timeStr}\n${prompt}` : timeStr}
                           className={`group relative aspect-[9/16] w-full rounded-xl overflow-hidden text-left border transition duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                             isSelected
@@ -1141,7 +1202,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
 
                           {/* Hover Prompt Preview Overlay */}
                           {!selectMode && (
-                            <div className="absolute inset-0 z-20 bg-gradient-to-t from-black/88 via-black/55 to-black/35 p-2 flex flex-col justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none">
+                            <div className={`absolute inset-0 z-20 bg-gradient-to-t from-black/88 via-black/55 to-black/35 p-2 ${canQuickReuse ? 'pt-8' : ''} flex flex-col justify-between opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none`}>
                               <p className="text-[10px] leading-snug text-white line-clamp-5 break-words">
                                 {prompt || '点击查看详情'}
                               </p>
@@ -1159,6 +1220,8 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               </div>
                             </div>
                           )}
+
+                          {renderQuickReuseButton('dark')}
 
                           {/* Bottom Measured Scrim with Timestamp & Multi-file/Storyboard Count */}
                           <div className="absolute inset-x-0 bottom-0 z-10 px-1.5 pt-4 pb-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent flex items-center justify-between text-[10px] text-white/95 tabular-nums group-hover:opacity-0 transition-opacity duration-150">
@@ -1180,7 +1243,7 @@ export const TaskRecordsGallery: React.FC<TaskRecordsGalleryProps> = ({
                               {isSelected && <Check size={11} strokeWidth={3} />}
                             </div>
                           )}
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
