@@ -20,6 +20,7 @@ import {
   normalizeFlowImageOutputCount,
 } from "./src/lib/flowVideoDownload.js";
 import { normalizeSelfHealConfig, sanitizePoolGroup } from "./src/lib/flowPoolErrorClassifier.js";
+import { buildWorkerOtaBundle, syncWorkerDist } from "./src/lib/workerDistSync.js";
 import bcrypt from "bcryptjs";
 import db from "./src/db/db.js";
 import { proxyService } from "./src/services/proxyService.js";
@@ -56,6 +57,12 @@ import AdmZip from "adm-zip";
 import { ZipArchive } from "archiver";
 
 async function startServer() {
+  try {
+    const syncInfo = syncWorkerDist(__dirname);
+    console.log(`[WorkerDist] 客户端程序包已同步 (版本: ${syncInfo.version}${syncInfo.changed ? ', 已更新' : ''})`);
+  } catch (syncErr: any) {
+    console.warn(`[WorkerDist] 自动同步客户端程序包警告: ${syncErr?.message || syncErr}`);
+  }
   const app = express();
   // AI Studio sets DISABLE_HMR=true. When running locally outside AI Studio, default to 4000.
   const PORT = process.env.DISABLE_HMR === 'true' ? 3000 : 4000;
@@ -810,32 +817,22 @@ async function startServer() {
     }
   });
 
-  // Lightweight worker package version fingerprint (used by worker_install.ps1 to update only when changed)
+  // Lightweight worker package version fingerprint (auto-syncs worker_dist before hashing)
   app.get('/api/worker/version', (req, res) => {
     try {
-      const workerDist = path.join(__dirname, 'worker_dist');
-      const keyFiles = ['worker.ts', 'ai_video_automation.ts', 'automation.ts'];
-      const hash = crypto.createHash('sha256');
-      let found = 0;
-      for (const rel of keyFiles) {
-        const full = path.join(workerDist, rel);
-        if (fs.existsSync(full)) {
-          hash.update(rel);
-          hash.update(fs.readFileSync(full));
-          found++;
-        }
-      }
-      if (!found) return res.status(404).type('text/plain').send('missing');
+      const { version } = syncWorkerDist(__dirname);
+      if (!version || version === 'missing') return res.status(404).type('text/plain').send('missing');
       res.set('Cache-Control', 'no-store');
-      res.type('text/plain').send(hash.digest('hex').slice(0, 16));
+      res.type('text/plain').send(version);
     } catch (e: any) {
       res.status(500).type('text/plain').send('error');
     }
   });
 
-  // Worker binary/dist download
+  // Worker binary/dist download (always fresh from source)
   app.get('/api/worker/download', (req, res) => {
     try {
+      syncWorkerDist(__dirname);
       const workerDist = path.join(__dirname, 'worker_dist');
       if (!fs.existsSync(workerDist)) {
           return res.status(404).json({ error: 'worker_dist not found. Run npm run build-worker first.' });
@@ -850,6 +847,40 @@ async function startServer() {
       res.send(buffer);
     } catch (e: any) {
       res.status(500).send(e.message);
+    }
+  });
+
+  // Authenticated OTA bundle endpoint for zero-touch worker self-update
+  app.get('/api/worker/ota-bundle', (req: any, res) => {
+    const authHeader = typeof req.get('authorization') === 'string' ? req.get('authorization') : '';
+    const bearerToken = authHeader.match(/^Bearer (.+)$/i)?.[1]?.trim();
+    const isAuthenticatedWorker = Boolean(
+      bearerToken &&
+        db.prepare('SELECT id FROM workers WHERE token = ? AND id != ?').get(bearerToken, 'local-server-id')
+    );
+    const isAuthenticatedAdmin = req.session?.user?.role === 'admin';
+    if (!isAuthenticatedWorker && !isAuthenticatedAdmin) {
+      return res.status(401).json({ error: 'Worker authentication required' });
+    }
+    try {
+      const bundle = buildWorkerOtaBundle(__dirname);
+      res.set('Cache-Control', 'no-store');
+      res.json(bundle);
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Failed to build OTA bundle' });
+    }
+  });
+
+  // Admin endpoint to immediately push OTA update to all outdated connected workers
+  app.post('/api/admin/workers/push-update', (req: any, res) => {
+    if (!req.session?.user || req.session.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    try {
+      const result = dispatcherService.broadcastWorkerUpdate('管理员手动推送节点程序更新', true);
+      res.json({ ok: true, ...result });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || '推送节点更新失败' });
     }
   });
 

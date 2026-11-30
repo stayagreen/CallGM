@@ -32,6 +32,7 @@ import {
   type FlowPoolErrorCategory,
   type FlowPoolState
 } from "../lib/flowPoolErrorClassifier.js";
+import { syncWorkerDist } from "../lib/workerDistSync.js";
 
 export interface PoolNodeSnapshot {
   id: string;
@@ -88,6 +89,9 @@ export class DispatcherService {
   private pendingScreenshots = new Map<string, { resolve: (val: any) => void; timer: NodeJS.Timeout }>();
   private isProbingLocalServer = false;
   private isRecoveringLocalServer = false;
+  private lastWorkerDistVersion: string | null = null;
+  private otaPushHistory = new Map<string, { version: string; pushedAt: number }>();
+  private otaWatchTimer: NodeJS.Timeout | null = null;
   private localServerCompletedSinceRestart = 0;
 
   public getSelfHealConfig(): AiVideoSelfHealConfig {
@@ -229,6 +233,7 @@ export class DispatcherService {
       cors: { origin: "*" },
       maxHttpBufferSize: 1e8 // 100MB
     });
+    this.startWorkerDistAutoPushWatcher();
 
     this.io.on("connection", (socket) => {
       console.log(`[Dispatcher] New connection: ${socket.id}`);
@@ -242,6 +247,7 @@ export class DispatcherService {
         workerMode?: 'pool' | 'personal';
         poolGroup?: string;
         hostname?: string;
+        workerVersion?: string;
       }) => {
         const workerRow = db.prepare('SELECT * FROM workers WHERE token = ?').get(data.token) as any;
         if (!workerRow) {
@@ -252,6 +258,10 @@ export class DispatcherService {
 
         socket.data.flowVideo = data.flowVideo === true;
         socket.data.workerId = workerRow.id;
+        socket.data.workerName = workerRow.name;
+        socket.data.workerVersion = typeof data.workerVersion === 'string' && data.workerVersion.trim()
+          ? data.workerVersion.trim().slice(0, 64)
+          : null;
         const supportsMultiFlow = Array.isArray(data.activeFlowJobIds);
         socket.data.supportedFlowConcurrency = supportsMultiFlow
           ? normalizeFlowConcurrency(data.flowConcurrency ?? MAX_FLOW_CONCURRENCY)
@@ -286,13 +296,18 @@ export class DispatcherService {
 
         const otherRunning = db.prepare("SELECT COUNT(*) as count FROM tasks WHERE worker_id = ? AND status = 'running' AND type != 'ai_video'").get(workerRow.id) as { count: number } | undefined;
         const ip = socket.handshake.address;
+        const wasRecovering = workerRow.pool_state === 'recovering';
+        if (wasRecovering) {
+          workerRow.pool_state = Number(workerRow.is_disabled) === 1 ? 'disabled' : 'online';
+        }
         const nextPoolState = this.computeEffectivePoolState(workerRow, true, flowJobIds.size);
 
         db.prepare(`
           UPDATE workers
           SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP,
               worker_mode = ?, pool_group = ?, flow_concurrency = ?,
-              pool_state = ?, active_slots = ?
+              pool_state = ?, active_slots = ?,
+              last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END
           WHERE id = ?
         `).run(
           flowJobIds.size > 0 || (otherRunning && otherRunning.count > 0) ? 'running' : 'idle',
@@ -302,6 +317,7 @@ export class DispatcherService {
           effectiveConcurrency,
           nextPoolState,
           flowJobIds.size,
+          wasRecovering ? 1 : 0,
           workerRow.id
         );
 
@@ -328,7 +344,8 @@ export class DispatcherService {
           poolGroup: existingGroup,
           selfHealConfig: this.getSelfHealConfig()
         });
-        console.log(`[Dispatcher] Worker registered: ${workerRow.name} (${workerRow.id}), mode=${existingMode}, group=${existingGroup}, flowConcurrency=${effectiveConcurrency}`);
+        console.log(`[Dispatcher] Worker registered: ${workerRow.name} (${workerRow.id}), mode=${existingMode}, group=${existingGroup}, flowConcurrency=${effectiveConcurrency}${socket.data.workerVersion ? `, version=${socket.data.workerVersion}` : ''}`);
+        this.maybePushUpdateToSocket(socket, workerRow.id, workerRow.name, '检测到服务端节点代码已更新，自动热更新');
         this.poke();
       });
 
@@ -375,6 +392,39 @@ export class DispatcherService {
           db.prepare('UPDATE workers SET pool_state = ?, last_error = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?')
             .run('recovering', reason, workerRow.id);
           console.log(`[PoolSelfHeal] 节点 ${workerRow.name} (${workerRow.id}) 进入自愈重启状态: ${reason}`);
+        }
+      });
+
+      socket.on("worker:self_update_status", (payload: {
+        state?: 'updating' | 'failed';
+        targetVersion?: string;
+        message?: string;
+        error?: string;
+      }) => {
+        const token = this.connectedWorkers.get(socket.id);
+        if (!token || !payload) return;
+        const workerRow = db.prepare('SELECT id, name, is_disabled FROM workers WHERE token = ?').get(token) as any;
+        if (!workerRow) return;
+        if (payload.state === 'updating') {
+          const msg = (typeof payload.message === 'string' && payload.message.trim()
+            ? payload.message.trim()
+            : `正在自动热更新至 ${payload.targetVersion || '最新版'}...`).slice(0, 240);
+          db.prepare('UPDATE workers SET pool_state = ?, last_error = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?')
+            .run('recovering', msg, workerRow.id);
+          console.log(`[WorkerOTA] 节点 ${workerRow.name} (${workerRow.id}) 开始自动热更新: ${msg}`);
+        } else if (payload.state === 'failed') {
+          const errMsg = (typeof payload.error === 'string' && payload.error.trim()
+            ? `自动更新失败：${payload.error.trim()}`
+            : '自动更新失败，将继续使用当前版本运行').slice(0, 240);
+          db.prepare(`
+            UPDATE workers
+            SET pool_state = CASE WHEN is_disabled = 1 THEN 'disabled' ELSE 'online' END,
+                last_error = ?,
+                last_seen = CURRENT_TIMESTAMP
+            WHERE id = ?
+          `).run(errMsg, workerRow.id);
+          console.warn(`[WorkerOTA] 节点 ${workerRow.name} (${workerRow.id}) ${errMsg}`);
+          this.poke();
         }
       });
 
@@ -565,6 +615,7 @@ export class DispatcherService {
           WHERE id = ? AND status = 'running' AND worker_id = (SELECT id FROM workers WHERE token = ?)`)
           .run(data.jobId, token);
         console.warn(`[Dispatcher] Worker rejected AI VIDEO ${data.jobId} (${data.reason || 'busy'}), requeued as pending.`);
+        this.poke();
       });
 
       socket.on("xhs_publish_progress", (data: { noteId: number, status: string, progress: number, message: string, url?: string, errorMessage?: string }) => {
@@ -847,6 +898,99 @@ export class DispatcherService {
       workerMode: row.worker_mode === 'personal' ? 'personal' : 'pool'
     });
     return true;
+  }
+
+  private getLatestServerWorkerVersion(): string {
+    try {
+      const { version } = syncWorkerDist(process.cwd());
+      if (version && version !== 'missing') {
+        this.lastWorkerDistVersion = version;
+        return version;
+      }
+    } catch (err: any) {
+      console.warn('[WorkerOTA] 同步 worker_dist 失败:', err?.message || err);
+    }
+    return this.lastWorkerDistVersion || '';
+  }
+
+  private maybePushUpdateToSocket(
+    socket: any,
+    workerId: string,
+    workerName: string,
+    reason: string,
+    force = false
+  ): boolean {
+    if (!socket || !socket.connected) return false;
+    const workerVersion = typeof socket.data?.workerVersion === 'string' ? socket.data.workerVersion.trim() : '';
+    if (!workerVersion) return false; // 旧版未支持 OTA 的节点，不推送无效事件
+    const serverVersion = this.getLatestServerWorkerVersion();
+    if (!serverVersion || workerVersion === serverVersion) return false;
+
+    const prev = this.otaPushHistory.get(workerId);
+    if (!force && prev && prev.version === serverVersion && Date.now() - prev.pushedAt < 5 * 60 * 1000) {
+      return false;
+    }
+    this.otaPushHistory.set(workerId, { version: serverVersion, pushedAt: Date.now() });
+    socket.emit('worker:self_update', {
+      version: serverVersion,
+      reason
+    });
+    console.log(`[WorkerOTA] 已向节点 ${workerName} (${workerId}) 推送自动更新 (${workerVersion} -> ${serverVersion})`);
+    return true;
+  }
+
+  public broadcastWorkerUpdate(
+    reason = '检测到服务端节点代码已更新，自动热更新',
+    force = false
+  ): { serverVersion: string; pushedCount: number; skippedLegacyCount: number } {
+    const serverVersion = this.getLatestServerWorkerVersion();
+    if (!this.io || !serverVersion) {
+      return { serverVersion, pushedCount: 0, skippedLegacyCount: 0 };
+    }
+    let pushedCount = 0;
+    let skippedLegacyCount = 0;
+    for (const [sid] of this.connectedWorkers.entries()) {
+      const sock = this.io.sockets.sockets.get(sid);
+      if (!sock || !sock.connected) continue;
+      const wVer = typeof sock.data?.workerVersion === 'string' ? sock.data.workerVersion.trim() : '';
+      if (!wVer) {
+        skippedLegacyCount++;
+        continue;
+      }
+      if (wVer !== serverVersion) {
+        const pushed = this.maybePushUpdateToSocket(
+          sock,
+          String(sock.data?.workerId || sid),
+          String(sock.data?.workerName || sock.data?.workerId || sid),
+          reason,
+          force
+        );
+        if (pushed) pushedCount++;
+      }
+    }
+    return { serverVersion, pushedCount, skippedLegacyCount };
+  }
+
+  private startWorkerDistAutoPushWatcher() {
+    if (this.otaWatchTimer) return;
+    this.getLatestServerWorkerVersion();
+    this.otaWatchTimer = setInterval(() => {
+      try {
+        const prevVersion = this.lastWorkerDistVersion;
+        const { changed, version } = syncWorkerDist(process.cwd());
+        if (version && version !== 'missing') {
+          this.lastWorkerDistVersion = version;
+          const versionChanged = Boolean(prevVersion && prevVersion !== version);
+          if (changed || versionChanged) {
+            console.log(`[WorkerOTA] 检测到服务端节点代码变更 (${prevVersion || 'init'} -> ${version})，自动广播更新指令...`);
+          }
+          this.broadcastWorkerUpdate('检测到服务端节点代码已更新，自动热更新', versionChanged);
+        }
+      } catch (err: any) {
+        console.warn('[WorkerOTA] 周期检查节点版本异常:', err?.message || err);
+      }
+    }, 60_000);
+    this.otaWatchTimer.unref?.();
   }
 
   public requestWorkerScreenshot(workerId: string): Promise<{

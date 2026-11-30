@@ -4,6 +4,7 @@ import path from "path";
 import os from "node:os";
 import http from "node:http";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import { pathToFileURL } from "url";
 import CDP from "chrome-remote-interface";
 import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched, FLOW_CHROME_PORT } from "./automation.js";
@@ -13,6 +14,36 @@ import { classifyFlowError, DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG, normalizeSelfHeal
 // ========= 本地配置与设备标识 =========
 const configPath = path.join(process.cwd(), "config.json");
 const HANDSHAKE_PORT = Number(process.env.LOCAL_HANDSHAKE_PORT) || 41234;
+
+const WORKER_VERSION_FILES = [
+    "worker.ts",
+    "ai_video_automation.ts",
+    "automation.ts",
+    "src/lib/flowVideoDownload.ts",
+    "src/lib/flowPoolErrorClassifier.ts",
+    "video_automation.ts",
+    "watermarkRemover.ts",
+    "xhs_automation.ts"
+] as const;
+
+function computeLocalWorkerVersion(rootDir = process.cwd()): string {
+    const hash = crypto.createHash("sha256");
+    let found = 0;
+    for (const rel of WORKER_VERSION_FILES) {
+        const full = path.join(rootDir, ...rel.split("/"));
+        if (fs.existsSync(full)) {
+            const normalized = fs.readFileSync(full, "utf-8").replace(/\r\n/g, "\n");
+            hash.update(rel);
+            hash.update("\0");
+            hash.update(normalized);
+            hash.update("\0");
+            found++;
+        }
+    }
+    return found > 0 ? hash.digest("hex").slice(0, 16) : "unknown";
+}
+
+const LOCAL_WORKER_VERSION = computeLocalWorkerVersion();
 
 interface WorkerLocalConfig {
     SERVER_URL?: string;
@@ -87,8 +118,183 @@ let maxFlowConcurrency = normalizeFlowConcurrency(initialConfig.FLOW_CONCURRENCY
 let pendingConnectWaiters: Array<(connected: boolean) => void> = [];
 let isProbingHealth = false;
 let isRecoveringBrowser = false;
+let isUpdatingSelf = false;
+let lastFailedUpdateVersion = "";
+let lastFailedUpdateAt = 0;
 let completedVideosSinceRestart = 0;
 let selfHealConfig: AiVideoSelfHealConfig = { ...DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG };
+
+const OTA_PROTECTED_PREFIXES = ["config.json", "data/", "logs/", "runtime/", "node_modules/", "downloads/"];
+
+function resolveSafeOtaTargetPath(rootDir: string, relPath: string): string | null {
+    if (typeof relPath !== "string" || !relPath.trim() || relPath.includes("\0")) return null;
+    const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!normalized || normalized.startsWith("..") || normalized.includes("/../") || normalized.endsWith("/..")) {
+        return null;
+    }
+    const lower = normalized.toLowerCase();
+    if (OTA_PROTECTED_PREFIXES.some((prefix) => lower === prefix.replace(/\/$/, "") || lower.startsWith(prefix))) {
+        return null;
+    }
+    const absRoot = path.resolve(rootDir);
+    const absTarget = path.resolve(absRoot, ...normalized.split("/"));
+    if (absTarget !== absRoot && !absTarget.startsWith(absRoot + path.sep)) {
+        return null;
+    }
+    return absTarget;
+}
+
+function runNpmInstallInCwd(cwd: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const isWin = process.platform === "win32";
+        const bin = isWin ? "cmd.exe" : "npm";
+        const args = isWin
+            ? ["/d", "/c", "npm", "install", "--registry=https://registry.npmmirror.com", "--no-audit", "--no-fund"]
+            : ["install", "--registry=https://registry.npmmirror.com", "--no-audit", "--no-fund"];
+        execFile(
+            bin,
+            args,
+            {
+                cwd,
+                env: {
+                    ...process.env,
+                    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true",
+                    PUPPETEER_SKIP_DOWNLOAD: "true"
+                },
+                timeout: 180_000,
+                windowsHide: true
+            },
+            (err, _stdout, stderr) => {
+                if (err) {
+                    reject(new Error(stderr?.trim() || err.message));
+                    return;
+                }
+                resolve();
+            }
+        );
+    });
+}
+
+async function performSafeSelfUpdate(targetVersion: string, reason = "服务端下发节点热更新指令") {
+    const cleanTarget = String(targetVersion || "").trim();
+    if (!cleanTarget || cleanTarget === LOCAL_WORKER_VERSION) {
+        return;
+    }
+    if (isUpdatingSelf) {
+        console.log("[OTA自更新] 已在执行自动更新，忽略重复指令。");
+        return;
+    }
+    if (lastFailedUpdateVersion === cleanTarget && Date.now() - lastFailedUpdateAt < 5 * 60 * 1000) {
+        console.warn(`[OTA自更新] 版本 ${cleanTarget} 刚失败过，等待冷却后再重试。`);
+        return;
+    }
+    if (!currentServerUrl || !currentWorkerToken) {
+        return;
+    }
+
+    isUpdatingSelf = true;
+    const safeReason = String(reason || "自动更新节点程序").slice(0, 200);
+    console.log(`\n⬆️ [OTA自更新] 收到热更新指令 (${LOCAL_WORKER_VERSION} -> ${cleanTarget}): ${safeReason}`);
+
+    if (socket && socket.connected) {
+        socket.emit("worker:self_update_status", {
+            state: "updating",
+            targetVersion: cleanTarget,
+            message: `正在等待当前任务完成并热更新至 ${cleanTarget}...`
+        });
+    }
+
+    try {
+        // 排空保护：等当前所有进行中的任务全部完成再更新，避免中断生图/视频任务
+        const waitStart = Date.now();
+        while ((activeFlowJobIds.size > 0 || jobProgress.size > 0 || isRecoveringBrowser) && Date.now() - waitStart < 10 * 60 * 1000) {
+            console.log(`[OTA自更新] 等待本机剩余 ${activeFlowJobIds.size + jobProgress.size} 个任务结束...`);
+            await new Promise((r) => setTimeout(r, 2000));
+        }
+        if (activeFlowJobIds.size > 0 || jobProgress.size > 0) {
+            throw new Error("等待当前任务排空超时，已延后本次自动更新");
+        }
+
+        const resp = await fetch(`${currentServerUrl.replace(/\/+$/, "")}/api/worker/ota-bundle`, {
+            headers: { Authorization: `Bearer ${currentWorkerToken}` },
+            signal: AbortSignal.timeout(30_000)
+        });
+        if (!resp.ok) {
+            throw new Error(`拉取更新包失败 (HTTP ${resp.status})`);
+        }
+        const bundle = (await resp.json()) as {
+            version?: string;
+            files?: Array<{ path: string; contentBase64: string; sha256: string }>;
+        };
+        if (!bundle || typeof bundle.version !== "string" || !Array.isArray(bundle.files) || bundle.files.length === 0) {
+            throw new Error("服务端返回了无效的更新包格式");
+        }
+
+        const installRoot = process.cwd();
+        const staged: Array<{ rel: string; targetPath: string; buf: Buffer }> = [];
+        for (const item of bundle.files) {
+            const targetPath = resolveSafeOtaTargetPath(installRoot, item?.path);
+            if (!targetPath) {
+                throw new Error(`更新包包含非法路径: ${String(item?.path || "")}`);
+            }
+            const buf = Buffer.from(String(item.contentBase64 || ""), "base64");
+            const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
+            if (actualSha !== item.sha256) {
+                throw new Error(`文件校验失败: ${item.path}`);
+            }
+            staged.push({ rel: item.path, targetPath, buf });
+        }
+
+        // 检查 package.json 的 dependencies 是否有变化，仅在有变化时才执行 npm install
+        let depsChanged = false;
+        const pkgEntry = staged.find((s) => s.rel === "package.json");
+        if (pkgEntry) {
+            try {
+                const nextPkg = JSON.parse(pkgEntry.buf.toString("utf-8"));
+                const curPkgPath = path.join(installRoot, "package.json");
+                const curPkg = fs.existsSync(curPkgPath)
+                    ? JSON.parse(fs.readFileSync(curPkgPath, "utf-8"))
+                    : {};
+                depsChanged = JSON.stringify(nextPkg?.dependencies || {}) !== JSON.stringify(curPkg?.dependencies || {});
+            } catch {}
+        }
+
+        // 原子写入所有更新文件（不触碰 config.json / data / logs / runtime / node_modules）
+        for (const entry of staged) {
+            fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
+            const tmpPath = `${entry.targetPath}.ota_tmp`;
+            fs.writeFileSync(tmpPath, entry.buf);
+            fs.renameSync(tmpPath, entry.targetPath);
+        }
+
+        try {
+            fs.writeFileSync(path.join(installRoot, ".worker_version"), bundle.version, "utf-8");
+        } catch {}
+
+        if (depsChanged) {
+            console.log("[OTA自更新] 检测到依赖项更新，正在自动安装依赖...");
+            await runNpmInstallInCwd(installRoot);
+        }
+
+        console.log(`✅ [OTA自更新] 已完成热更新 (${LOCAL_WORKER_VERSION} -> ${bundle.version})，3 秒后由守护进程自动拉起新版本！`);
+        try { socket?.disconnect(); } catch {}
+        try { handshakeServer.close(); } catch {}
+        setTimeout(() => process.exit(0), 400);
+    } catch (err: any) {
+        const errMsg = err?.message || String(err);
+        lastFailedUpdateVersion = cleanTarget;
+        lastFailedUpdateAt = Date.now();
+        console.error("❌ [OTA自更新] 自动热更新失败，将继续保持当前版本运行:", errMsg);
+        if (socket && socket.connected) {
+            socket.emit("worker:self_update_status", {
+                state: "failed",
+                targetVersion: cleanTarget,
+                error: errMsg
+            });
+        }
+        isUpdatingSelf = false;
+    }
+}
 
 async function performSafeBrowserRecovery(
     reason: string,
@@ -212,7 +418,7 @@ function resolvePendingWaiters(connected: boolean) {
     }
 }
 
-console.log(`启动 CallGM 本地客户端 (设备ID: ${MACHINE_ID})...`);
+console.log(`启动 CallGM 本地客户端 (设备ID: ${MACHINE_ID}, 版本: ${LOCAL_WORKER_VERSION})...`);
 
 async function postFlowResult(endpoint: string, makeRequest: () => RequestInit & { duplex?: "half" }, jobId?: string) {
     for (let attempt = 1; ; attempt++) {
@@ -241,7 +447,9 @@ async function downloadMedia(serverUrl: string, relativePath: string): Promise<s
         }
 
         console.log(`[媒体下载] 正在下载: ${relativePath} -> ${localPath}`);
-        const res = await fetch(`${serverUrl.replace(/\/+$/, "")}/api/worker/media?path=${encodeURIComponent(relativePath)}`);
+        const res = await fetch(`${serverUrl.replace(/\/+$/, "")}/api/worker/media?path=${encodeURIComponent(relativePath)}`, {
+            headers: currentWorkerToken ? { Authorization: `Bearer ${currentWorkerToken}` } : undefined
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
         const buffer = await res.arrayBuffer();
@@ -314,6 +522,7 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             workerMode: currentWorkerMode,
             poolGroup: currentPoolGroup,
             hostname: os.hostname(),
+            workerVersion: LOCAL_WORKER_VERSION,
             activeFlowJobId: currentActiveIds[0] || null,
             activeFlowJobIds: currentActiveIds
         });
@@ -388,6 +597,12 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             payload?.reason || "服务端下发安全重启受控浏览器指令",
             payload?.triggeredBy === "manual" ? "manual" : "server"
         );
+    });
+
+    nextSocket.on("worker:self_update", (payload?: { version?: string; reason?: string }) => {
+        if (payload?.version) {
+            void performSafeSelfUpdate(payload.version, payload.reason || "服务端检测到新版本并推送热更新");
+        }
     });
 
     nextSocket.on("worker:capture_screenshot", async (payload?: { requestId?: string }) => {
@@ -543,6 +758,11 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
             selfHealConfig = normalizeSelfHealConfig(payloadSelfHeal);
         }
         if (activeFlowJobIds.has(jobId)) return;
+        if (isUpdatingSelf) {
+            console.warn(`[FlowAI] 本节点正在自动热更新程序，退回任务 ${jobId} 交由其他节点处理`);
+            if (nextSocket.connected) nextSocket.emit("ai_video_rejected", { jobId, reason: "updating" });
+            return;
+        }
         if (isRecoveringBrowser) {
             console.warn(`[FlowAI] 本节点正在自愈重启浏览器，退回任务 ${jobId} 交由其他节点处理`);
             if (nextSocket.connected) nextSocket.emit("ai_video_rejected", { jobId, reason: "recovering" });
@@ -600,16 +820,29 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                 {
                     serverUrl: currentServerUrl,
                     downloadDirectory,
-                    onVideo: async (file) => {
+                    onVideo: async (file, taskIndex, mediaType) => {
                         if (cancelledFlowJobIds.has(jobId)) return;
+                        const isImage = mediaType === "image" || /^flow_image_/i.test(path.basename(file)) || /\.(png|jpe?g|webp)$/i.test(file);
                         const progress = aiVideoJobProgress.get(jobId);
-                        if (progress) aiVideoJobProgress.set(jobId, { ...progress, message: "正在将电脑上的视频回传服务器…" });
+                        if (progress) {
+                            aiVideoJobProgress.set(jobId, {
+                                ...progress,
+                                message: isImage ? "正在将电脑上的图片回传服务器…" : "正在将电脑上的视频回传服务器…"
+                            });
+                        }
                         const filename = path.basename(file);
-                        const localPath = path.join(videoDownloadDir, String(userId), filename);
+                        const baseDir = isImage ? downloadDir : videoDownloadDir;
+                        const fileDir = path.dirname(file);
+                        const safeSubdir = fileDir && fileDir !== "." ? fileDir : String(userId || 1);
+                        const localPath = path.join(baseDir, safeSubdir, filename);
+                        const taskIndexQuery =
+                            typeof taskIndex === "number" && Number.isInteger(taskIndex) && taskIndex >= 0
+                                ? `?taskIndex=${encodeURIComponent(String(taskIndex))}`
+                                : "";
                         try {
                             const { size } = await fs.promises.stat(localPath);
                             const response = await postFlowResult(
-                                `/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}`,
+                                `/api/worker/ai-video-result/${encodeURIComponent(jobId)}/${encodeURIComponent(filename)}${taskIndexQuery}`,
                                 () => ({
                                     method: "POST",
                                     headers: { ...headers, "Content-Type": "application/octet-stream", "Content-Length": String(size) },
@@ -624,7 +857,9 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                             uploadedFiles.set(file, remotePath);
                             newlyUploadedCount++;
                         } catch (error) {
-                            message = "有视频未能回传，生成的视频已保存在电脑客户端。";
+                            message = isImage
+                                ? "有图片未能回传，生成的图片已保存在电脑客户端。"
+                                : "有视频未能回传，生成的视频已保存在电脑客户端。";
                             console.error(`[FlowAI] 上传 ${filename} 失败:`, error);
                         }
                     }
@@ -649,10 +884,14 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
                     })
                 ));
                 const expected = Math.max(1, parseInt(task.count) || 1);
-                reports.push({ downloadedFiles, status: downloadedFiles.length >= expected ? "completed" : "failed" });
+                const isImageTask = task.mediaType === "image";
+                const subtaskOk =
+                    downloadedFiles.length >= expected ||
+                    (isImageTask && task.status === "completed" && downloadedFiles.length >= 1);
+                reports.push({ downloadedFiles, status: subtaskOk ? "completed" : "failed" });
             });
             if (!message && reports.some(report => report.status === "failed")) {
-                message = "部分视频未能生成，请检查电脑上的 Flow 浏览器。";
+                message = "部分 Flow 作品未能生成，请检查电脑上的 Flow 浏览器。";
             }
         } catch (error) {
             message = error instanceof Error ? error.message : String(error);

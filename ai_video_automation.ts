@@ -1230,7 +1230,15 @@ async function configureFlowVideoSettings(
   }
 
   await click(Input, triggerRes.result.value);
-  await new Promise(r => setTimeout(r, randomInt(750, 1250)));
+  await new Promise(r => setTimeout(r, randomInt(450, 750)));
+  for (let waitOverlay = 0; waitOverlay < 10; waitOverlay++) {
+    const readyRes = await Runtime.evaluate({
+      expression: `document.querySelectorAll('.cdk-overlay-container mat-button-toggle').length`,
+      returnByValue: true
+    });
+    if (Number(readyRes.result?.value) > 0) break;
+    await new Promise(r => setTimeout(r, 250));
+  }
 
   // 辅助函数：查找并点击未选中的 mat-button-toggle（使用语言无关的图标或固定数值匹配）
   const selectToggleByKeyword = async (keyword: string, fallbackKeyword?: string) => {
@@ -1240,13 +1248,20 @@ async function configureFlowVideoSettings(
         const toggles = Array.from(document.querySelectorAll('.cdk-overlay-container mat-button-toggle'));
         const target = toggles.find(t => {
           const txt = (t.innerText || '').trim();
-          return txt.includes(${JSON.stringify(keyword)}) || (${JSON.stringify(fallbackKeyword || '')} && txt.includes(${JSON.stringify(fallbackKeyword || '')}));
+          const aria = (t.getAttribute('aria-label') || t.querySelector('button')?.getAttribute('aria-label') || '').trim();
+          const combined = (txt + ' ' + aria).toLowerCase();
+          const k1 = ${JSON.stringify(keyword)}.toLowerCase();
+          const k2 = ${JSON.stringify(fallbackKeyword || '')}.toLowerCase();
+          return (k1 && combined.includes(k1)) || (k2 && combined.includes(k2));
         });
         if (!target) return { found: false };
-        const isChecked = target.classList.contains('mat-button-toggle-checked');
+        const isChecked = target.classList.contains('mat-button-toggle-checked') ||
+          target.querySelector('button')?.getAttribute('aria-checked') === 'true' ||
+          target.querySelector('button')?.getAttribute('aria-pressed') === 'true';
         if (isChecked) return { found: true, alreadyChecked: true };
-        const btn = target.querySelector('button[role="radio"]') || target;
+        const btn = target.querySelector('button[role="radio"], button') || target;
         const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return { found: false };
         return {
           found: true,
           alreadyChecked: false,
@@ -1261,11 +1276,12 @@ async function configureFlowVideoSettings(
       await click(Input, info.rect);
       await new Promise(r => setTimeout(r, randomInt(550, 950)));
     }
+    return Boolean(info?.found);
   };
 
   // 2. 切换至「视频」模式 (图标名固定为 videocam，同时兼容中英文文案，确保从生图模式切回视频模式稳定生效)
-  await selectToggleByKeyword('videocam', '视频');
-  await selectToggleByKeyword('videocam', 'Video');
+  let videoSwitched = await selectToggleByKeyword('videocam', '视频');
+  if (!videoSwitched) videoSwitched = await selectToggleByKeyword('video', '影片');
 
   // 3. 切换视频类型为「素材 / Ingredients」(图标名固定为 chrome_extension)
   await selectToggleByKeyword('chrome_extension', 'Ingredients');
@@ -1351,7 +1367,15 @@ async function configureFlowImageSettings(
   }
 
   await click(Input, triggerRes.result.value);
-  await new Promise(r => setTimeout(r, randomInt(750, 1200)));
+  await new Promise(r => setTimeout(r, randomInt(450, 750)));
+  for (let waitOverlay = 0; waitOverlay < 10; waitOverlay++) {
+    const readyRes = await Runtime.evaluate({
+      expression: `document.querySelectorAll('.cdk-overlay-container mat-button-toggle').length`,
+      returnByValue: true
+    });
+    if (Number(readyRes.result?.value) > 0) break;
+    await new Promise(r => setTimeout(r, 250));
+  }
 
   const selectToggleByPredicate = async (predicateJs: string) => {
     checkCancel();
@@ -1362,9 +1386,9 @@ async function configureFlowImageSettings(
         const target = toggles.find(t => {
           const rawTxt = (t.innerText || '').replace(/\\s+/g, ' ').trim();
           const aria = (t.getAttribute('aria-label') || t.querySelector('button')?.getAttribute('aria-label') || '').trim();
-          const iconTxt = Array.from(t.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined'))
+          const iconTxt = Array.from(t.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-icons, .material-icons-outlined'))
             .map(el => (el.textContent || '').trim()).join(' ');
-          return matcher(rawTxt, aria, iconTxt);
+          return matcher(rawTxt, aria, iconTxt, t);
         });
         if (!target) return { found: false };
         const isChecked = target.classList.contains('mat-button-toggle-checked') ||
@@ -1386,19 +1410,100 @@ async function configureFlowImageSettings(
     const info = toggleRes.result?.value;
     if (info?.found && !info.alreadyChecked && info.rect) {
       await click(Input, info.rect);
-      await new Promise(r => setTimeout(r, randomInt(500, 850)));
+      await new Promise(r => setTimeout(r, randomInt(550, 850)));
     }
     return Boolean(info?.found);
   };
 
-  // 1. 切换至「图片」模式（匹配 图片 / Image / image 图标，显式排除 videocam / 视频 / Video）
-  await selectToggleByPredicate(`(txt, aria, icon) => {
-    const combined = (txt + ' ' + aria + ' ' + icon).toLowerCase();
-    if (combined.includes('videocam') || combined.includes('视频') || combined.includes('影片') || /\\bvideo\\b/.test(combined)) return false;
-    return /(?:^|\\s)(?:图片|圖片|图像|圖像|image|photo)(?:$|\\s)/i.test(combined) ||
-      icon.toLowerCase().includes('image') ||
-      txt.includes('图片') || txt.includes('圖片');
-  }`);
+  // 1. 切换至「图片」模式：支持中英文/多语言文案、图标名，以及基于 videocam 同组双按钮的结构兜底，并在点击后严格校验切换结果
+  const inspectAndClickImageMode = async () => {
+    checkCancel();
+    const res = await Runtime.evaluate({
+      expression: `(() => {
+        const toggles = Array.from(document.querySelectorAll('.cdk-overlay-container mat-button-toggle'));
+        const getInfo = (t) => {
+          const rawTxt = (t.innerText || '').replace(/\\s+/g, ' ').trim();
+          const aria = (t.getAttribute('aria-label') || t.querySelector('button')?.getAttribute('aria-label') || '').trim();
+          const iconTxt = Array.from(t.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-icons, .material-icons-outlined'))
+            .map(el => (el.textContent || '').trim()).join(' ');
+          const combined = (rawTxt + ' ' + aria + ' ' + iconTxt).toLowerCase();
+          const isChecked = t.classList.contains('mat-button-toggle-checked') ||
+            t.querySelector('button')?.getAttribute('aria-checked') === 'true' ||
+            t.querySelector('button')?.getAttribute('aria-pressed') === 'true';
+          return { rawTxt, aria, iconTxt, combined, isChecked };
+        };
+        const isVideoToggle = (info) =>
+          info.combined.includes('videocam') ||
+          info.combined.includes('视频') ||
+          info.combined.includes('影片') ||
+          /\\bvideos?\\b/.test(info.combined);
+
+        let target = toggles.find(t => {
+          const info = getInfo(t);
+          if (isVideoToggle(info)) return false;
+          return /(?:^|\\s)(?:图片|圖片|图像|圖像|相片|images?|photos?|pictures?)(?:$|\\s)/i.test(info.combined) ||
+            /(?:image|photo|panorama)/i.test(info.iconTxt) ||
+            info.rawTxt.includes('图片') || info.rawTxt.includes('圖片');
+        });
+
+        // 语言无关结构兜底：找到包含 videocam/Video/视频 的 2 按钮切换组，另一个按钮必然是图片模式
+        if (!target) {
+          const videoToggle = toggles.find(t => isVideoToggle(getInfo(t)));
+          const group = videoToggle?.closest('mat-button-toggle-group');
+          if (group) {
+            const siblings = Array.from(group.querySelectorAll('mat-button-toggle'));
+            if (siblings.length === 2) {
+              target = siblings.find(s => s !== videoToggle) || undefined;
+            }
+          }
+        }
+
+        if (!target) return { found: false, checked: false, hasDurationSlider: !!document.querySelector('.cdk-overlay-container mat-slider.duration-slider') };
+        const info = getInfo(target);
+        const btn = target.querySelector('button[role="radio"], button') || target;
+        const r = btn.getBoundingClientRect();
+        return {
+          found: true,
+          checked: info.isChecked,
+          label: info.rawTxt || info.aria || info.iconTxt,
+          hasDurationSlider: !!document.querySelector('.cdk-overlay-container mat-slider.duration-slider'),
+          rect: r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height } : null
+        };
+      })()`,
+      returnByValue: true
+    });
+    return res.result?.value as {
+      found: boolean;
+      checked: boolean;
+      label?: string;
+      hasDurationSlider?: boolean;
+      rect?: { x: number; y: number; width: number; height: number } | null;
+    } | null;
+  };
+
+  let imageModeConfirmed = false;
+  for (let modeAttempt = 0; modeAttempt < 3; modeAttempt++) {
+    const modeState = await inspectAndClickImageMode();
+    if (modeState?.found && modeState.checked && !modeState.hasDurationSlider) {
+      imageModeConfirmed = true;
+      break;
+    }
+    if (modeState?.found && modeState.rect) {
+      await click(Input, modeState.rect);
+      await new Promise(r => setTimeout(r, randomInt(600, 950)));
+      const afterState = await inspectAndClickImageMode();
+      if (afterState?.found && afterState.checked && !afterState.hasDurationSlider) {
+        imageModeConfirmed = true;
+        break;
+      }
+    } else {
+      await new Promise(r => setTimeout(r, 400));
+    }
+  }
+  if (!imageModeConfirmed) {
+    await closeOverlayIfPresent(Runtime, Input);
+    throw new Error('未能将 Flow 切换至「图片」模式，已中止本次提交以避免误生成视频');
+  }
 
   // 2. 选择宽高比 (16:9 / 4:3 / 1:1 / 3:4 / 9:16)
   // 优先精确匹配比例文本（避免 16:9 与 4:3 共用 crop_landscape 图标时误点 16:9），未命中时再按图标名兜底
@@ -1411,9 +1516,9 @@ async function configureFlowImageSettings(
   if (!ratioExactMatched) {
     const ratioIconMap: Record<FlowImageAspectRatio, string[]> = {
       '16:9': ['crop_16_9'],
-      '4:3': ['crop_3_2', 'crop_landscape'],
+      '4:3': ['crop_4_3', 'crop_3_2', 'crop_landscape'],
       '1:1': ['crop_square'],
-      '3:4': ['crop_5_4', 'crop_portrait'],
+      '3:4': ['crop_3_4', 'crop_5_4', 'crop_portrait'],
       '9:16': ['crop_9_16'],
     };
     const ratioTokens = ratioIconMap[ratio];
@@ -1426,7 +1531,7 @@ async function configureFlowImageSettings(
 
   // 3. 模型固定不修改（保留 Flow 默认模型 Nano Banana 2.1）
 
-  // 4. 选择思考等级 (低 / 中 / 高)
+  // 4. 选择思考等级 (低 / 中 / 高 / Low / Medium / High)
   const level = getFlowImageThinkingLevel(options.thinkingLevel);
   const levelAliases: Record<FlowImageThinkingLevel, string[]> = {
     low: ['低', 'low'],
@@ -1438,15 +1543,20 @@ async function configureFlowImageSettings(
     const clean = txt.replace(/\\s+/g, ' ').trim().toLowerCase();
     const cleanAria = aria.replace(/\\s+/g, ' ').trim().toLowerCase();
     const aliases = ${JSON.stringify(targetLevels)};
-    return aliases.some(a => clean === a || cleanAria === a || new RegExp('(^|\\\\s)' + a + '($|\\\\s)', 'i').test(clean));
+    return aliases.some(a =>
+      clean === a ||
+      cleanAria === a ||
+      new RegExp('(^|\\\\s)' + a + '($|\\\\s)', 'i').test(clean) ||
+      new RegExp('(^|\\\\s)' + a + '($|\\\\s)', 'i').test(cleanAria)
+    );
   }`);
 
   // 5. 设置单次输出数量 (x1 / x2 / x3 / x4)
   const outputCount = normalizeFlowImageOutputCount(options.outputCount);
-  const countToken = `x${outputCount}`;
   await selectToggleByPredicate(`(txt, aria) => {
     const clean = (txt + ' ' + aria).replace(/\\s+/g, ' ').trim().toLowerCase();
-    return clean === ${JSON.stringify(countToken)} || new RegExp('(^|\\\\s)' + ${JSON.stringify(countToken)} + '($|\\\\s)', 'i').test(clean);
+    const n = ${JSON.stringify(String(outputCount))};
+    return new RegExp('(^|\\\\s)(?:[x×]' + n + '|' + n + '[x×])($|\\\\s)', 'i').test(clean);
   }`);
 
   // 6. 关闭设置浮层
