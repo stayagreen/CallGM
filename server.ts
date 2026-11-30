@@ -534,15 +534,22 @@ async function startServer() {
   });
 
   app.post('/api/admin/pool/nodes/:id/probe', requireAdmin, async (req: any, res) => {
-    const sent = await dispatcherService.triggerWorkerProbe(
+    const result = await dispatcherService.triggerWorkerProbe(
       req.params.id,
       Boolean(req.body?.allowLaunch),
-      req.body?.allowMenuPeek !== false
+      req.body?.allowMenuPeek !== false,
+      Boolean(req.body?.bringToFront)
     );
-    if (!sent) {
-      return res.status(409).json({ error: '该节点当前离线，无法触发实时检测' });
+    if (!result.ok) {
+      return res.status(409).json({ error: result.error || '该节点当前离线，无法触发实时检测' });
     }
-    res.json({ success: true });
+    res.json({
+      success: true,
+      mode: result.mode,
+      probe: result.probe || null,
+      poolState: result.poolState,
+      credits: result.credits
+    });
   });
 
   app.post('/api/admin/pool/nodes/:id/screenshot', requireAdmin, async (req: any, res) => {

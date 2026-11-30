@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { pathToFileURL } from "url";
 import CDP from "chrome-remote-interface";
 import { jobProgress, executeBatch, cancelledJobs, downloadDir, ensureBrowserLaunched, FLOW_CHROME_PORT } from "../automation.js";
-import { aiVideoJobProgress, cancelledAiVideoJobs, captureFlowScreenshot, DEFAULT_FLOW_CONCURRENCY, drainAndRestartFlowBrowser, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, probeFlowAccountHealth, videoDownloadDir } from "../ai_video_automation.js";
+import { aiVideoJobProgress, cancelledAiVideoJobs, captureFlowScreenshot, DEFAULT_FLOW_CONCURRENCY, drainAndRestartFlowBrowser, ensureFlowWindowVisible, executeAiVideoBatch, MAX_FLOW_CONCURRENCY, normalizeFlowConcurrency, probeFlowAccountHealth, videoDownloadDir } from "../ai_video_automation.js";
 import { classifyFlowError, DEFAULT_AI_VIDEO_SELF_HEAL_CONFIG, normalizeSelfHealConfig, sanitizePoolGroup, type AiVideoSelfHealConfig, type FlowExecutionStage } from "../src/lib/flowPoolErrorClassifier.js";
 
 // ========= 本地配置与设备标识 =========
@@ -378,9 +378,20 @@ async function performSafeBrowserRecovery(
 
 let lastHighConfidenceCredits: number | null = null;
 let lastMenuPeekAt = 0;
+let startupOpenFlowPromise: Promise<any> | null = null;
+let startupProbeRunId = 0;
 
-async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) {
-    if (!socket || !socket.connected || !registeredWorkerId || isProbingHealth || isRecoveringBrowser) return;
+async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false, bringToFront = false) {
+    if (!socket || !socket.connected || !registeredWorkerId || isRecoveringBrowser) return null;
+    if (isProbingHealth) {
+        if (allowLaunch || bringToFront) {
+            const waitUntil = Date.now() + 8000;
+            while (isProbingHealth && Date.now() < waitUntil) {
+                await new Promise((r) => setTimeout(r, 250));
+            }
+        }
+        if (isProbingHealth) return null;
+    }
     isProbingHealth = true;
     try {
         const effectiveMenuPeek = allowMenuPeek && activeFlowJobIds.size === 0;
@@ -389,7 +400,8 @@ async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) 
         }
         const probe = await probeFlowAccountHealth({
             allowLaunch,
-            allowMenuPeek: effectiveMenuPeek
+            allowMenuPeek: effectiveMenuPeek,
+            bringToFront: bringToFront && activeFlowJobIds.size === 0
         });
         if (probe.creditConfidence === "high" && typeof probe.credits === "number") {
             lastHighConfidenceCredits = probe.credits;
@@ -418,11 +430,40 @@ async function reportHealthToServer(allowLaunch = false, allowMenuPeek = false) 
                 probedAt: probe.probedAt
             });
         }
+        return probe;
     } catch (err: any) {
         console.warn("[号池探针] 健康检测异常:", err?.message || err);
+        return null;
     } finally {
         isProbingHealth = false;
     }
+}
+
+async function runStartupHealthProbeSequence() {
+    const runId = ++startupProbeRunId;
+    try {
+        if (startupOpenFlowPromise) {
+            await Promise.race([
+                startupOpenFlowPromise.catch(() => {}),
+                new Promise((r) => setTimeout(r, 15_000))
+            ]);
+        }
+        const retryDelays = [3500, 15_000, 20_000];
+        for (let i = 0; i < retryDelays.length; i++) {
+            await new Promise((r) => setTimeout(r, retryDelays[i]));
+            if (runId !== startupProbeRunId || !socket || !socket.connected) return;
+            if (activeFlowJobIds.size > 0 || isRecoveringBrowser) return;
+
+            const allowLaunch = currentWorkerMode === "pool";
+            const probe = await reportHealthToServer(allowLaunch, true, false);
+            if (!probe) continue;
+            if (probe.needsAuth) return;
+            if (probe.creditConfidence === "high" && typeof probe.credits === "number") {
+                return;
+            }
+            console.log(`[号池探针] 开机自检第 ${i + 1}/${retryDelays.length} 次尚未拿到高可信余额，稍后自动补检...`);
+        }
+    } catch {}
 }
 
 function resolvePendingWaiters(connected: boolean) {
@@ -589,12 +630,16 @@ function connectToServer(serverUrl: string, workerToken: string): Promise<boolea
         }
 
         resolvePendingWaiters(true);
-        // 节点上线/重启后等待 6.5 秒待 Flow 页面稳定，若空闲则允许做一次安全的头像菜单余额校准（仅当静默接口未拿到余额时才点击）
-        setTimeout(() => { void reportHealthToServer(false, true); }, 6500);
+        // 节点上线/重启后等待启动拉起浏览器与 Flow 页面渲染稳定，若首次未读到高可信余额会自动快速补检（15s / 35s）
+        void runStartupHealthProbeSequence();
     });
 
-    nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean; allowMenuPeek?: boolean }) => {
-        void reportHealthToServer(Boolean(payload?.allowLaunch), payload?.allowMenuPeek !== false);
+    nextSocket.on("worker:probe_now", (payload?: { allowLaunch?: boolean; allowMenuPeek?: boolean; bringToFront?: boolean }) => {
+        void reportHealthToServer(
+            Boolean(payload?.allowLaunch),
+            payload?.allowMenuPeek !== false,
+            Boolean(payload?.bringToFront)
+        );
     });
 
     nextSocket.on("worker:open_flow", () => {
@@ -1151,17 +1196,34 @@ async function openFlowBrowserTabs(enrollOrigin?: string): Promise<{ ok: boolean
             flowTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: "https://flow.google.com/" });
         }
 
-        if (enrollOrigin && /^https?:\/\//i.test(enrollOrigin)) {
-            const enrollUrl = `${enrollOrigin.replace(/\/+$/, "")}/pool-enroll`;
-            let enrollTab = pages.find((t: any) => String(t.url || "").includes("/pool-enroll"));
-            if (!enrollTab) {
-                enrollTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: enrollUrl });
+        const activeTabId = (enrollOrigin && /^https?:\/\//i.test(enrollOrigin))
+            ? (() => {
+                const enrollUrl = `${enrollOrigin.replace(/\/+$/, "")}/pool-enroll`;
+                const found = pages.find((t: any) => String(t.url || "").includes("/pool-enroll"));
+                return found?.id ? { id: found.id, url: null } : { id: null, url: enrollUrl };
+            })()
+            : null;
+
+        let targetIdToActivate = flowTab?.id || null;
+        if (activeTabId) {
+            if (activeTabId.id) {
+                targetIdToActivate = activeTabId.id;
+            } else if (activeTabId.url) {
+                const enrollTab = await CDP.New({ host: "127.0.0.1", port: FLOW_CHROME_PORT, url: activeTabId.url });
+                targetIdToActivate = enrollTab?.id || targetIdToActivate;
             }
-            if (enrollTab?.id) {
-                await CDP.Activate({ host: "127.0.0.1", port: FLOW_CHROME_PORT, id: enrollTab.id }).catch(() => {});
+        }
+        if (targetIdToActivate) {
+            let tmpClient: any = null;
+            try {
+                tmpClient = await CDP({ host: "127.0.0.1", target: targetIdToActivate, port: FLOW_CHROME_PORT });
+                await ensureFlowWindowVisible(tmpClient, targetIdToActivate, { activateTab: true });
+            } catch {} finally {
+                if (tmpClient) {
+                    try { await tmpClient.close(); } catch {}
+                }
             }
-        } else if (flowTab?.id) {
-            await CDP.Activate({ host: "127.0.0.1", port: FLOW_CHROME_PORT, id: flowTab.id }).catch(() => {});
+            await CDP.Activate({ host: "127.0.0.1", port: FLOW_CHROME_PORT, id: targetIdToActivate }).catch(() => {});
         }
         return { ok: true };
     } catch (err: any) {
@@ -1423,11 +1485,15 @@ handshakeServer.listen(HANDSHAKE_PORT, "127.0.0.1", () => {
     const isPoolBootstrap = process.env.CALLGM_POOL_BOOTSTRAP === "1" || currentWorkerMode === "pool";
 
     if (currentServerUrl && currentWorkerToken) {
-        void connectToServer(currentServerUrl, currentWorkerToken);
         if (isPoolBootstrap) {
-            // 虚拟机重启自动拉起 Flow 专用浏览器，确保随时可接单
-            setTimeout(() => { void openFlowBrowserTabs(); }, 2500);
+            // 虚拟机重启自动拉起 Flow 专用浏览器，并与开机健康自检串联避免时间差扑空
+            startupOpenFlowPromise = new Promise((resolve) => {
+                setTimeout(() => {
+                    void openFlowBrowserTabs().finally(() => resolve(true));
+                }, 2000);
+            });
         }
+        void connectToServer(currentServerUrl, currentWorkerToken);
     } else if (isPoolBootstrap && currentServerUrl) {
         console.log(`[号池向导] 正在自动拉起 Flow 浏览器与一键入池页 (${currentServerUrl}/pool-enroll)...`);
         setTimeout(() => { void openFlowBrowserTabs(currentServerUrl); }, 1500);

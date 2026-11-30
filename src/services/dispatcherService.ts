@@ -684,9 +684,10 @@ export class DispatcherService {
       return res;
     });
 
-    // Periodically probe the built-in local server's Flow browser
-    setTimeout(() => { void this.probeLocalServerHealth(false, true); }, 6500);
-    setInterval(() => { void this.probeLocalServerHealth(false, false); }, 90_000);
+    // 启动后自动校准本机服务器状态：若已入池且当前处于 low_credits / 积分未知，自动允许拉起受控 Chrome 并打开 Flow 完成开机复检
+    setTimeout(() => { void this.runStartupLocalServerHealthCheck(); }, 5000);
+    setTimeout(() => { void this.runStartupLocalServerHealthCheck(true); }, 30_000);
+    setInterval(() => { void this.probeLocalServerHealth(false, false, false); }, 90_000);
 
     // 每 4 分钟自动对空闲中的 low_credits 或积分未知节点发起高可信头像复检，积分充足时自动恢复在线接单
     setInterval(() => {
@@ -697,6 +698,35 @@ export class DispatcherService {
     setInterval(() => this.dispatchLoop(), 2000);
   }
 
+  private async runStartupLocalServerHealthCheck(retryOnlyIfLowOrUnknown = false): Promise<void> {
+    try {
+      const row = db.prepare('SELECT id, worker_mode, is_disabled, pool_state, credits, low_credit_threshold FROM workers WHERE id = ?').get('local-server-id') as any;
+      if (!row || Number(row.is_disabled) === 1) return;
+      if (getRunningServerAiVideoCount() > 0) return;
+
+      const threshold = Number.isFinite(Number(row.low_credit_threshold))
+        ? Math.max(0, Number(row.low_credit_threshold))
+        : 20;
+      const credits = row.credits !== null && row.credits !== undefined && Number.isFinite(Number(row.credits))
+        ? Number(row.credits)
+        : null;
+      const needsCreditRecovery =
+        row.pool_state === 'low_credits' ||
+        credits === null ||
+        credits < threshold;
+
+      if (retryOnlyIfLowOrUnknown && !needsCreditRecovery) return;
+
+      const shouldAutoLaunch = row.worker_mode === 'pool' && needsCreditRecovery;
+      if (shouldAutoLaunch) {
+        console.log(`[号池探针] 本机服务器启动自检：当前状态=${row.pool_state} 积分=${credits ?? '未知'}，自动拉起受控浏览器打开 Flow 核验真实余额...`);
+      }
+      await this.probeLocalServerHealth(shouldAutoLaunch, true, false);
+    } catch (err: any) {
+      console.warn('[号池探针] 本机服务器启动自检异常:', err?.message || err);
+    }
+  }
+
   private requestHighConfidenceCreditRecheck(workerId: string, minIntervalMs = 2 * 60 * 1000) {
     const now = Date.now();
     const last = this.creditRecheckRequestedAt.get(workerId) || 0;
@@ -705,7 +735,7 @@ export class DispatcherService {
 
     if (workerId === 'local-server-id') {
       if (getRunningServerAiVideoCount() === 0) {
-        void this.probeLocalServerHealth(false, true);
+        void this.probeLocalServerHealth(false, true, false);
       }
       return;
     }
@@ -713,7 +743,7 @@ export class DispatcherService {
     if (sock && sock.connected) {
       const activeIds = sock.data.flowJobIds as Set<string> | undefined;
       if (!activeIds || activeIds.size === 0) {
-        sock.emit('worker:probe_now', { allowLaunch: false, allowMenuPeek: true });
+        sock.emit('worker:probe_now', { allowLaunch: false, allowMenuPeek: true, bringToFront: false });
       }
     }
   }
@@ -721,16 +751,17 @@ export class DispatcherService {
   private async autoRecheckLowCreditNodes(): Promise<void> {
     try {
       const rows = db.prepare(`
-        SELECT id, name, pool_state, credits, is_disabled
+        SELECT id, name, worker_mode, pool_state, credits, is_disabled
         FROM workers
         WHERE is_disabled = 0
           AND (pool_state = 'low_credits' OR (pool_state = 'online' AND credits IS NULL))
       `).all() as any[];
 
       for (const row of rows) {
+        const allowAutoLaunch = row.worker_mode === 'pool' && row.pool_state === 'low_credits';
         if (row.id === 'local-server-id') {
           if (getRunningServerAiVideoCount() === 0) {
-            void this.probeLocalServerHealth(false, true);
+            void this.probeLocalServerHealth(allowAutoLaunch, true, false);
           }
           continue;
         }
@@ -739,7 +770,7 @@ export class DispatcherService {
         const activeIds = sock.data.flowJobIds as Set<string> | undefined;
         if (activeIds && activeIds.size > 0) continue;
         this.creditRecheckRequestedAt.set(row.id, Date.now());
-        sock.emit('worker:probe_now', { allowLaunch: false, allowMenuPeek: true });
+        sock.emit('worker:probe_now', { allowLaunch: allowAutoLaunch, allowMenuPeek: true, bringToFront: false });
       }
     } catch {}
   }
@@ -880,22 +911,48 @@ export class DispatcherService {
     }
   }
 
-  public async probeLocalServerHealth(allowLaunch = false, allowMenuPeek = false): Promise<void> {
-    if (this.isProbingLocalServer) return;
+  public async probeLocalServerHealth(
+    allowLaunch = false,
+    allowMenuPeek = false,
+    bringToFront = false
+  ): Promise<{
+    browserConnected: boolean;
+    workspaceReady: boolean;
+    needsAuth: boolean;
+    authReason: string;
+    googleEmail: string | null;
+    credits: number | null;
+    creditConfidence?: 'high' | 'low' | 'none';
+    creditSource?: string;
+    currentUrl?: string;
+  } | null> {
+    if (this.isProbingLocalServer) {
+      // 若管理员手动点击「检测」恰好撞上后台定时检测，短暂等待上一轮结束再执行本次带拉起/置前的检测
+      if (bringToFront || allowLaunch) {
+        const waitUntil = Date.now() + 8000;
+        while (this.isProbingLocalServer && Date.now() < waitUntil) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      if (this.isProbingLocalServer) return null;
+    }
     this.isProbingLocalServer = true;
     try {
       const workerRow = db.prepare('SELECT * FROM workers WHERE id = ?').get('local-server-id') as any;
-      if (!workerRow) return;
+      if (!workerRow) return null;
       const activeSlots = getRunningServerAiVideoCount();
       const probe = await probeFlowAccountHealth({
         port: 9222,
         allowLaunch,
-        allowMenuPeek: allowMenuPeek && activeSlots === 0
+        allowMenuPeek: allowMenuPeek && activeSlots === 0,
+        bringToFront: bringToFront && activeSlots === 0
       });
       const activeSummary = getRunningServerAiVideoSummary();
       this.applyHealthReportToWorker(workerRow, probe, activeSlots, activeSummary);
+      return probe;
     } catch (err: any) {
       console.warn('[号池探针] 本机服务器健康检测异常:', err?.message || err);
+      return null;
     } finally {
       this.isProbingLocalServer = false;
     }
@@ -916,15 +973,36 @@ export class DispatcherService {
     }
   }
 
-  public async triggerWorkerProbe(workerId: string, allowLaunch = false, allowMenuPeek = true): Promise<boolean> {
+  public async triggerWorkerProbe(
+    workerId: string,
+    allowLaunch = false,
+    allowMenuPeek = true,
+    bringToFront = false
+  ): Promise<{
+    ok: boolean;
+    mode?: 'local' | 'remote';
+    probe?: any;
+    poolState?: string;
+    credits?: number | null;
+    error?: string;
+  }> {
     if (workerId === 'local-server-id') {
-      await this.probeLocalServerHealth(allowLaunch, allowMenuPeek);
-      return true;
+      const probe = await this.probeLocalServerHealth(allowLaunch, allowMenuPeek, bringToFront);
+      const updatedRow = db.prepare('SELECT pool_state, credits, google_email, last_error FROM workers WHERE id = ?').get('local-server-id') as any;
+      return {
+        ok: true,
+        mode: 'local',
+        probe,
+        poolState: updatedRow?.pool_state || 'online',
+        credits: updatedRow?.credits !== null && updatedRow?.credits !== undefined ? Number(updatedRow.credits) : null
+      };
     }
     const socket = this.getSocketByWorkerId(workerId);
-    if (!socket) return false;
-    socket.emit('worker:probe_now', { allowLaunch, allowMenuPeek });
-    return true;
+    if (!socket) {
+      return { ok: false, error: '该节点当前离线，无法触发实时检测' };
+    }
+    socket.emit('worker:probe_now', { allowLaunch, allowMenuPeek, bringToFront });
+    return { ok: true, mode: 'remote' };
   }
 
   public async triggerOpenFlow(workerId: string): Promise<{ ok: boolean; error?: string }> {

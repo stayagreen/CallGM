@@ -143,6 +143,7 @@ export function AiVideoPoolMonitor() {
   const [probingIds, setProbingIds] = useState<Set<string>>(new Set());
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [screenshot, setScreenshot] = useState<ScreenshotState | null>(null);
+  const [probeNotice, setProbeNotice] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [deployModalTab, setDeployModalTab] = useState<'auto' | 'manual'>('auto');
@@ -320,14 +321,45 @@ export function AiVideoPoolMonitor() {
     }
   };
 
-  const probeNode = async (id: string, allowLaunch = false) => {
+  const showNotice = useCallback((type: 'success' | 'warning' | 'error', text: string) => {
+    setProbeNotice({ type, text });
+  }, []);
+
+  useEffect(() => {
+    if (!probeNotice) return;
+    const t = setTimeout(() => setProbeNotice(null), 6500);
+    return () => clearTimeout(t);
+  }, [probeNotice]);
+
+  const probeNode = async (id: string, allowLaunch = true, bringToFront = true) => {
+    const targetNode = nodes.find((n) => n.id === id);
+    const label = targetNode?.name || '该节点';
     setProbingIds((prev) => new Set(prev).add(id));
     try {
-      await fetch(`/api/admin/pool/nodes/${encodeURIComponent(id)}/probe`, {
+      const res = await fetch(`/api/admin/pool/nodes/${encodeURIComponent(id)}/probe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ allowLaunch, allowMenuPeek: true })
+        body: JSON.stringify({ allowLaunch, allowMenuPeek: true, bringToFront })
       });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok) {
+        showNotice('error', `${label} 检测失败：${data?.error || `HTTP ${res.status}`}`);
+      } else if (data?.mode === 'local') {
+        const p = data?.probe;
+        if (!p) {
+          showNotice('warning', `${label} 正在进行上一轮检测，请稍后刷新查看结果`);
+        } else if (!p.browserConnected) {
+          showNotice('error', `${label} 未能连接到受控 Chrome（端口 9222），请确认本机已安装 Google Chrome`);
+        } else if (p.needsAuth) {
+          showNotice('warning', `${label} 已打开 Flow，检测到需要重新登录或人机验证`);
+        } else if (typeof p.credits === 'number') {
+          showNotice('success', `${label} 检测完成：当前剩余积分 ${p.credits.toLocaleString()}${data?.poolState === 'low_credits' ? '（低于阈值）' : '（已可正常接单）'}`);
+        } else {
+          showNotice('warning', `${label} 已打开 Flow 页面，但暂未读到积分，请确认页面已登录并加载完成后重试`);
+        }
+      } else {
+        showNotice('success', `已通知远程节点「${label}」拉起 Flow 并核验积分，结果将在几秒内自动刷新`);
+      }
       await fetchPoolData();
       setTimeout(() => {
         void fetchPoolData();
@@ -336,8 +368,9 @@ export function AiVideoPoolMonitor() {
           next.delete(id);
           return next;
         });
-      }, 2200);
-    } catch {
+      }, data?.mode === 'remote' ? 4500 : 1200);
+    } catch (err: any) {
+      showNotice('error', `${label} 检测请求异常：${err?.message || '网络错误'}`);
       setProbingIds((prev) => {
         const next = new Set(prev);
         next.delete(id);
@@ -349,7 +382,7 @@ export function AiVideoPoolMonitor() {
   const probeAllOnline = async () => {
     const online = nodes.filter((n) => n.connected);
     for (const n of online) {
-      void probeNode(n.id, false);
+      void probeNode(n.id, true, false);
     }
   };
 
@@ -498,6 +531,28 @@ export function AiVideoPoolMonitor() {
           </button>
         </div>
       </div>
+
+      {probeNotice && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-xs font-medium ${
+            probeNotice.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : probeNotice.type === 'warning'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-red-50 border-red-200 text-red-800'
+          }`}
+        >
+          <span>{probeNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setProbeNotice(null)}
+            className="text-current opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+            aria-label="关闭提示"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Pending Computer Enrollment Approvals */}
       {enrollments.length > 0 && (
@@ -1011,7 +1066,8 @@ export function AiVideoPoolMonitor() {
                     <button
                       type="button"
                       disabled={!node.connected || isProbing}
-                      onClick={() => void probeNode(node.id, false)}
+                      onClick={() => void probeNode(node.id, true, true)}
+                      title="拉起/置前受控 Flow 浏览器并实时核验登录与积分余额"
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
                     >
                       <RefreshCw size={12} className={isProbing ? 'animate-spin' : ''} />

@@ -149,6 +149,56 @@ async function click(Input: any, rect: RectBox) {
   await Input.dispatchMouseEvent({ type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
 }
 
+/**
+ * 级联菜单专用安全移动：
+ * - 不走带大幅上下随机弧度的贝塞尔曲线，避免从一级「下载」移向二级分辨率菜单时半路扫过相邻一级菜单项把子菜单划关；
+ * - corridorFirst=true 时采用“先水平移入子菜单 X 走廊，再垂直滑向目标项”的标准级联菜单路径。
+ */
+async function moveToMenuTarget(Input: any, rect: RectBox, options?: { corridorFirst?: boolean }) {
+  const target = {
+    x: Math.max(1, Math.round(rect.x + randomInt(-2, 2))),
+    y: Math.max(1, Math.round(rect.y + randomInt(-1, 1)))
+  };
+  const start = lastMousePointByInput.get(Input) || { x: target.x, y: target.y };
+
+  const moveLinear = async (from: { x: number; y: number }, to: { x: number; y: number }, steps: number) => {
+    for (let step = 1; step <= steps; step++) {
+      const t = step / steps;
+      const x = Math.max(1, Math.round(from.x + (to.x - from.x) * t));
+      const y = Math.max(1, Math.round(from.y + (to.y - from.y) * t));
+      await Input.dispatchMouseEvent({ type: 'mouseMoved', x, y });
+      await new Promise(r => setTimeout(r, randomInt(8, 16)));
+    }
+  };
+
+  if (options?.corridorFirst && Math.abs(target.x - start.x) >= 24) {
+    // 水平先离开一级菜单进入二级菜单 X 区域，再垂直对齐目标按钮
+    const corner = { x: target.x, y: start.y };
+    await moveLinear(start, corner, 4);
+    if (Math.abs(target.y - start.y) >= 4) {
+      await moveLinear(corner, target, 3);
+    }
+  } else {
+    const dist = Math.hypot(target.x - start.x, target.y - start.y);
+    if (dist >= 8) {
+      await moveLinear(start, target, Math.max(2, Math.min(5, Math.round(dist / 60) + 2)));
+    } else {
+      await Input.dispatchMouseEvent({ type: 'mouseMoved', ...target });
+    }
+  }
+
+  lastMousePointByInput.set(Input, target);
+  return target;
+}
+
+async function clickMenuTarget(Input: any, rect: RectBox, options?: { corridorFirst?: boolean }) {
+  const point = await moveToMenuTarget(Input, rect, options);
+  await new Promise(r => setTimeout(r, randomInt(25, 55)));
+  await Input.dispatchMouseEvent({ type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+  await new Promise(r => setTimeout(r, randomInt(35, 75)));
+  await Input.dispatchMouseEvent({ type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+}
+
 export async function trackFlowVideoGeneration(Runtime: any) {
   const tracker = await Runtime.evaluate({
     expression: `(() => {
@@ -938,7 +988,191 @@ const flowDownloadMenuItems = `Array.from(document.querySelectorAll(
 ).map(item => ({ item, label: [item.innerText, item.getAttribute('aria-label'), item.getAttribute('title'),
   ...Array.from(item.children, child => child.innerText)].filter(Boolean).join(' ').trim() }))`;
 
-export async function activateFlowDownloadOption(Runtime: any, Input: any, resolution: FlowDownloadResolution, checkCancel: () => void) {
+/**
+ * 打开一级菜单里的「下载」二级子菜单：
+ * - 先直线悬停到「下载」项上并等待 300ms；如果 Angular Material 的 hover 机制已经把分辨率子菜单弹出，就不再补点（防止补点反而把刚弹出的子菜单点关）；
+ * - 若未自动展开（或图片无二级子菜单直接下载），再安全点击一次「下载」。
+ */
+async function openFlowDownloadSubmenu(
+  Runtime: any,
+  Input: any,
+  dlMenuRect: RectBox,
+  mode: 'video' | 'image',
+  checkCancel: () => void
+): Promise<void> {
+  checkCancel();
+  await moveToMenuTarget(Input, dlMenuRect, { corridorFirst: false });
+  await new Promise(r => setTimeout(r, 320));
+  checkCancel();
+
+  const submenuReadyRes = await Runtime.evaluate({
+    expression: `(() => {
+      const items = ${flowDownloadMenuItems};
+      const pattern = ${mode === 'video'
+        ? '/(?:720p|1080p|4k|2160p|gif|original|upscaled|原尺寸|原始|高清|超清)/i'
+        : '/(?:1k|2k|4k|original|原图|原始|full|png|jpeg|jpg)/i'};
+      return items.some(entry => pattern.test(entry.label));
+    })()`,
+    returnByValue: true
+  });
+
+  if (submenuReadyRes.result?.value === true) {
+    return;
+  }
+
+  await clickMenuTarget(Input, dlMenuRect, { corridorFirst: false });
+  await new Promise(r => setTimeout(r, 220));
+}
+
+/**
+ * 等待目标二级菜单项动画停稳、校验 elementFromPoint 命中目标按钮（非透明遮罩），
+ * 并通过一次性内存 click 事件监听器核验按钮真实收到点击，避免“点空导致菜单关掉却误以为点击成功”。
+ */
+async function clickStableSubmenuOption(
+  Runtime: any,
+  Input: any,
+  targetLabel: string,
+  checkCancel: () => void
+): Promise<'clicked' | 'missed'> {
+  // 1. 等待二级菜单弹出动画停稳（连续两次采样坐标变化 <= 2px）
+  let stableRect: RectBox | null = null;
+  let prevRect: RectBox | null = null;
+  for (let s = 0; s < 4; s++) {
+    checkCancel();
+    const sampleRes = await Runtime.evaluate({
+      expression: `(() => {
+        const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(targetLabel)});
+        if (!match) return null;
+        const r = match.item.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+      })()`,
+      returnByValue: true
+    });
+    const curRect: RectBox | null = sampleRes.result?.value || null;
+    if (!curRect) return 'missed';
+    if (
+      prevRect &&
+      Math.abs(curRect.x - prevRect.x) <= 2 &&
+      Math.abs(curRect.y - prevRect.y) <= 2 &&
+      Math.abs((curRect.width || 0) - (prevRect.width || 0)) <= 2 &&
+      Math.abs((curRect.height || 0) - (prevRect.height || 0)) <= 2
+    ) {
+      stableRect = curRect;
+      break;
+    }
+    prevRect = curRect;
+    stableRect = curRect;
+    await new Promise(r => setTimeout(r, 120));
+  }
+
+  if (!stableRect || (stableRect.width || 0) <= 0 || (stableRect.height || 0) <= 0) {
+    return 'missed';
+  }
+
+  // 2. 命中校验 + 在内存中挂一次性原生 click 监听器（不写任何 DOM 属性）
+  const armRes = await Runtime.evaluate({
+    expression: `(() => {
+      const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(targetLabel)});
+      if (!match) return { found: false, hitsItem: false, rect: null };
+      const { item } = match;
+      const r = item.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return { found: false, hitsItem: false, rect: null };
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hitEl = document.elementFromPoint(cx, cy);
+      const hitsItem = Boolean(hitEl && (hitEl === item || item.contains(hitEl) || hitEl.contains(item)));
+      const state = { clicked: false };
+      window.__flowDlClickProbe = state;
+      item.addEventListener('click', () => { state.clicked = true; }, { capture: true, once: true });
+      return {
+        found: true,
+        hitsItem,
+        rect: { x: cx, y: cy, width: r.width, height: r.height }
+      };
+    })()`,
+    returnByValue: true
+  });
+
+  const armed = armRes.result?.value;
+  if (!armed?.found) return 'missed';
+
+  // 3. 优先使用安全水平走廊轨迹 + 真实原生鼠标点击（isTrusted=true）
+  if (armed.hitsItem && armed.rect) {
+    await clickMenuTarget(Input, armed.rect, { corridorFirst: true });
+    await new Promise(r => setTimeout(r, 260));
+    const verifyRes = await Runtime.evaluate({
+      expression: `(() => {
+        const clicked = Boolean(window.__flowDlClickProbe?.clicked);
+        try { delete window.__flowDlClickProbe; } catch {}
+        const stillOpen = (${flowDownloadMenuItems}).some(entry => entry.label === ${JSON.stringify(targetLabel)});
+        return { clicked, stillOpen };
+      })()`,
+      returnByValue: true
+    });
+    const verified = verifyRes.result?.value;
+    if (verified?.clicked) {
+      return 'clicked';
+    }
+    // 菜单已经关了但按钮根本没收到 click（失焦或点偏到透明遮罩），明确判为 missed 立即重开补点
+    if (!verified?.stillOpen) {
+      return 'missed';
+    }
+  } else {
+    await Runtime.evaluate({ expression: `try { delete window.__flowDlClickProbe; } catch {}` }).catch(() => {});
+  }
+
+  // 4. 兜底：若目标菜单项仍在屏幕上，使用 userGesture=true 的 focus + Enter / item.click() 并核验
+  const fallbackRes = await Runtime.evaluate({
+    expression: `(() => {
+      const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(targetLabel)});
+      if (!match) return { action: null };
+      const { item } = match;
+      const state = { clicked: false };
+      window.__flowDlClickProbe = state;
+      item.addEventListener('click', () => { state.clicked = true; }, { capture: true, once: true });
+      if (item.matches('button, a[href]')) {
+        item.focus({ preventScroll: true });
+        if (item.isConnected && document.activeElement === item) return { action: 'focused' };
+        if (!item.isConnected || item.checkVisibility?.({ visibilityProperty: true }) === false) return { action: null };
+      }
+      item.click();
+      return { action: 'clicked', confirmed: state.clicked };
+    })()`,
+    returnByValue: true,
+    userGesture: true
+  });
+
+  const fb = fallbackRes.result?.value;
+  if (fb?.action === 'focused') {
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+    await Input.dispatchKeyEvent({ type: 'keyDown', text: '\r', unmodifiedText: '\r', ...enter });
+    await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
+    await new Promise(r => setTimeout(r, 220));
+    const enterVerify = await Runtime.evaluate({
+      expression: `(() => {
+        const clicked = Boolean(window.__flowDlClickProbe?.clicked);
+        try { delete window.__flowDlClickProbe; } catch {}
+        const stillOpen = (${flowDownloadMenuItems}).some(entry => entry.label === ${JSON.stringify(targetLabel)});
+        return { clicked, stillOpen };
+      })()`,
+      returnByValue: true
+    });
+    if (enterVerify.result?.value?.clicked || !enterVerify.result?.value?.stillOpen) {
+      return 'clicked';
+    }
+    return 'missed';
+  }
+  await Runtime.evaluate({ expression: `try { delete window.__flowDlClickProbe; } catch {}` }).catch(() => {});
+  return fb?.action === 'clicked' ? 'clicked' : 'missed';
+}
+
+export async function activateFlowDownloadOption(
+  Runtime: any,
+  Input: any,
+  resolution: FlowDownloadResolution,
+  checkCancel: () => void
+): Promise<{ triggered: boolean; label: string; missedClick?: boolean }> {
   for (let attempt = 0; attempt < 12; attempt++) {
     checkCancel();
     const response = await Runtime.evaluate({
@@ -951,44 +1185,11 @@ export async function activateFlowDownloadOption(Runtime: any, Input: any, resol
     const entries: Array<{ label: string; rect: RectBox }> = response.result?.value || [];
     const matched = entries.find(entry => matchesFlowDownloadOption(entry.label, resolution));
     if (matched) {
-      checkCancel();
-      // 优先使用真实坐标鼠标点击（产生原生 isTrusted 用户手势，降低 Chrome 多文件下载拦截率）
-      if (matched.rect && (matched.rect.width || 0) > 0 && (matched.rect.height || 0) > 0) {
-        await click(Input, matched.rect);
-        await new Promise(resolve => setTimeout(resolve, 260));
-        const stillOpenRes = await Runtime.evaluate({
-          expression: `(${flowDownloadMenuItems}).some(entry => entry.label === ${JSON.stringify(matched.label)})`,
-          returnByValue: true
-        });
-        if (!stillOpenRes.result?.value) {
-          return matched.label;
-        }
+      const clickOutcome = await clickStableSubmenuOption(Runtime, Input, matched.label, checkCancel);
+      if (clickOutcome === 'clicked') {
+        return { triggered: true, label: matched.label };
       }
-
-      // 兜底：若子菜单未关闭，使用 focus + Enter / JS click 激活
-      const selection = await Runtime.evaluate({
-        expression: `(() => {
-          const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(matched.label)});
-          if (!match) return null;
-          const { item } = match;
-          if (item.matches('button, a[href]')) {
-            item.focus({ preventScroll: true });
-            if (item.isConnected && document.activeElement === item) return 'focused';
-            if (!item.isConnected || item.checkVisibility?.({ visibilityProperty: true }) === false) return null;
-          }
-          item.click();
-          return 'clicked';
-        })()`,
-        returnByValue: true,
-        userGesture: true
-      });
-      if (selection.result?.value === 'focused') {
-        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
-        await Input.dispatchKeyEvent({ type: 'keyDown', text: '\r', unmodifiedText: '\r', ...enter });
-        await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
-        return matched.label;
-      }
-      if (selection.result?.value === 'clicked') return matched.label;
+      return { triggered: false, label: matched.label, missedClick: true };
     }
     await new Promise(resolve => setTimeout(resolve, 250));
   }
@@ -1000,7 +1201,7 @@ export async function activateFlowImageDownloadOption(
   Input: any,
   resolution: FlowImageDownloadResolution,
   checkCancel: () => void
-): Promise<{ triggered: boolean; label: string }> {
+): Promise<{ triggered: boolean; label: string; missedClick?: boolean }> {
   const fallbackOrder: FlowImageDownloadResolution[] =
     resolution === '4K' ? ['4K', '2K', '1K'] : resolution === '2K' ? ['2K', '1K', '4K'] : ['1K', '2K', '4K'];
 
@@ -1032,41 +1233,11 @@ export async function activateFlowImageDownloadOption(
     }
 
     if (matched) {
-      checkCancel();
-      if (matched.rect && (matched.rect.width || 0) > 0 && (matched.rect.height || 0) > 0) {
-        await click(Input, matched.rect);
-        await new Promise(resolve => setTimeout(resolve, 260));
-        const stillOpenRes = await Runtime.evaluate({
-          expression: `(${flowDownloadMenuItems}).some(entry => entry.label === ${JSON.stringify(matched.label)})`,
-          returnByValue: true
-        });
-        if (!stillOpenRes.result?.value) {
-          return { triggered: true, label: matched.label };
-        }
-      }
-      const selection = await Runtime.evaluate({
-        expression: `(() => {
-          const match = (${flowDownloadMenuItems}).find(entry => entry.label === ${JSON.stringify(matched.label)});
-          if (!match) return null;
-          const { item } = match;
-          if (item.matches('button, a[href]')) {
-            item.focus({ preventScroll: true });
-            if (item.isConnected && document.activeElement === item) return 'focused';
-            if (!item.isConnected || item.checkVisibility?.({ visibilityProperty: true }) === false) return null;
-          }
-          item.click();
-          return 'clicked';
-        })()`,
-        returnByValue: true,
-        userGesture: true
-      });
-      if (selection.result?.value === 'focused') {
-        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
-        await Input.dispatchKeyEvent({ type: 'keyDown', text: '\r', unmodifiedText: '\r', ...enter });
-        await Input.dispatchKeyEvent({ type: 'keyUp', ...enter });
+      const clickOutcome = await clickStableSubmenuOption(Runtime, Input, matched.label, checkCancel);
+      if (clickOutcome === 'clicked') {
         return { triggered: true, label: matched.label };
       }
-      if (selection.result?.value === 'clicked') return { triggered: true, label: matched.label };
+      return { triggered: false, label: matched.label, missedClick: true };
     }
     await new Promise(resolve => setTimeout(resolve, 220));
   }
@@ -5429,6 +5600,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           // 单任务或当前无其他标签抢前台时直接切到前台，避免停留在 /pool-enroll 等非 Flow 标签页；
           // 多标签并发准备阶段仅在后台临时开启焦点仿真，点生成前会强制关闭并切至前台。
           const isSingleActiveTab = coordinator.activeSlotsCount <= 1;
+          await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: isSingleActiveTab });
           if (isSingleActiveTab) {
             await coordinator.releaseFocusEmulation(lane!);
             try { await Page.bringToFront(); } catch {}
@@ -5512,6 +5684,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               checkCancel();
               await coordinator.waitSubmitStagger(checkCancel);
               await coordinator.releaseFocusEmulation(lane!);
+              await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: true });
               try { await Page.bringToFront(); } catch {}
               // 提交前先将项目作品列表归顶，避免页面此前被滚到最下方导致新卡片被虚拟滚动遮挡或延迟挂载
               const topScrollRes = await registry!.scrollProjectGridToTop().catch(() => ({ scrolledCount: 0 }));
@@ -5659,6 +5832,10 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             throw new Error(isImageItem ? '等待 Flow 生图超时（4 分钟内未完成）' : '等待 Flow 视频渲染超时（8 分钟内未完成）');
           }
 
+          // 卡片刚从“生成中”切到“就绪”时留 1.5 秒前端导出元数据稳定缓冲，避免刚渲染完点下载按钮点空
+          await new Promise(r => setTimeout(r, 1500));
+          checkCancel();
+
           // ===== 阶段 3 & 4：串行下载落盘 & 写入图库/视频库 =====
           stage = 'downloading';
           lastStage = 'downloading';
@@ -5722,15 +5899,17 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                       behaviorMode
                     });
 
+                    await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: true });
                     try { await Page.bringToFront(); } catch {}
                     const imgTopScroll = await registry!.scrollProjectGridToTop().catch(() => ({ scrolledCount: 0 }));
                     await new Promise(r => setTimeout(r, imgTopScroll.scrolledCount > 0 ? 320 : 180));
                     if (worker) await checkFlowVerification(Runtime);
 
                     let menuTriggered = false;
-                    for (let menuAttempt = 1; menuAttempt <= 3 && !menuTriggered; menuAttempt++) {
+                    for (let menuAttempt = 1; menuAttempt <= 4 && !menuTriggered; menuAttempt++) {
                       checkCancel();
                       if (menuAttempt >= 2) {
+                        await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: true });
                         try { await Page.bringToFront(); } catch {}
                         await registry!.scrollProjectGridToTop().catch(() => {});
                         await new Promise(r => setTimeout(r, 260));
@@ -5760,7 +5939,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                       }
                       let menuOpened = false;
                       if (menuRect) {
-                        await click(Input, menuRect);
+                        await clickMenuTarget(Input, menuRect, { corridorFirst: false });
                         menuOpened = true;
                       } else {
                         menuOpened = await registry!.openSlotImageCardMenu(slotId, cardInfo.index);
@@ -5790,13 +5969,16 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                       if (dlMenuItemRes.result?.value) {
                         existingDownloads = new Set(await fs.promises.readdir(dlStagingDir));
                         baselinePopups = await registry!.snapshotDownloadPopups();
-                        await click(Input, dlMenuItemRes.result.value);
                         clickTime = Date.now();
+                        await openFlowDownloadSubmenu(Runtime, Input, dlMenuItemRes.result.value, 'image', checkCancel);
                         const optRes = await activateFlowImageDownloadOption(Runtime, Input, imageDownloadResolution, checkCancel);
                         if (optRes.triggered) {
                           console.log(`${stepPrefix}[${lane!.projectName}] 已触发第 ${cIdx + 1} 张图片 ${imageDownloadResolution} 下载：${optRes.label.replace(/\s+/g, ' ')}`);
                           menuTriggered = true;
                         } else {
+                          if (optRes.missedClick) {
+                            console.warn(`${stepPrefix}[${lane!.projectName}] ⚠️ 图片下载项点击未命中按钮（${optRes.label.replace(/\s+/g, ' ')}），立即重开菜单补点 (尝试 ${menuAttempt}/4)`);
+                          }
                           await closeOverlayIfPresent(Runtime, Input);
                         }
                       } else {
@@ -5989,15 +6171,17 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                     behaviorMode
                   });
 
+                  await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: true });
                   try { await Page.bringToFront(); } catch {}
                   const vidTopScroll = await registry!.scrollProjectGridToTop().catch(() => ({ scrolledCount: 0 }));
                   await new Promise(r => setTimeout(r, vidTopScroll.scrolledCount > 0 ? 320 : 180));
                   if (worker) await checkFlowVerification(Runtime);
 
                   let downloadTriggered = false;
-                  for (let menuAttempt = 1; menuAttempt <= 3 && !downloadTriggered; menuAttempt++) {
+                  for (let menuAttempt = 1; menuAttempt <= 4 && !downloadTriggered; menuAttempt++) {
                     checkCancel();
                     if (menuAttempt >= 2) {
+                      await ensureFlowWindowVisible(liveClient, lane!.targetId, { activateTab: true });
                       try { await Page.bringToFront(); } catch {}
                       await registry!.scrollProjectGridToTop().catch(() => {});
                       await new Promise(r => setTimeout(r, 260));
@@ -6033,7 +6217,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                     }
                     let menuOpened = false;
                     if (menuRect) {
-                      await click(Input, menuRect);
+                      await clickMenuTarget(Input, menuRect, { corridorFirst: false });
                       menuOpened = true;
                     } else {
                       menuOpened = await registry!.openSlotMenu(slotId);
@@ -6045,7 +6229,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
 
                     slotProgressMap.set(slotId, { fraction: 0.89, label: `⬇️ 打开下载菜单...` });
                     publishJobProgress();
-                    await new Promise(r => setTimeout(r, 650));
+                    await new Promise(r => setTimeout(r, 550));
 
                     const dlMenuItemRes = await Runtime.evaluate({
                       expression: `(() => {
@@ -6066,11 +6250,18 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                     if (dlMenuItemRes.result?.value) {
                       existingDownloads = new Set(await fs.promises.readdir(dlStagingDir));
                       baselinePopups = await registry!.snapshotDownloadPopups();
-                      await click(Input, dlMenuItemRes.result.value);
                       clickTime = Date.now();
-                      const selectedLabel = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
-                      console.log(`${stepPrefix}[${lane!.projectName}] 已点击 ${downloadResolution} 下载项：${selectedLabel.replace(/\s+/g, ' ')}`);
-                      downloadTriggered = true;
+                      await openFlowDownloadSubmenu(Runtime, Input, dlMenuItemRes.result.value, 'video', checkCancel);
+                      const optRes = await activateFlowDownloadOption(Runtime, Input, downloadResolution, checkCancel);
+                      if (optRes.triggered) {
+                        console.log(`${stepPrefix}[${lane!.projectName}] 已点击 ${downloadResolution} 下载项：${optRes.label.replace(/\s+/g, ' ')}`);
+                        downloadTriggered = true;
+                      } else {
+                        if (optRes.missedClick) {
+                          console.warn(`${stepPrefix}[${lane!.projectName}] ⚠️ ${downloadResolution} 菜单项点击未命中按钮（疑似失焦或点偏到遮罩），立即重开菜单补点 (尝试 ${menuAttempt}/4)`);
+                        }
+                        await closeOverlayIfPresent(Runtime, Input);
+                      }
                     } else {
                       await closeOverlayIfPresent(Runtime, Input);
                     }
@@ -6464,6 +6655,65 @@ export function getRunningServerAiVideoSummary(): string {
   return summaries.join(' | ').slice(0, 240);
 }
 
+/**
+ * 通过标准 CDP 检查受控 Chrome 窗口状态：
+ * - 若被用户最小化到任务栏（windowState === 'minimized'），自动还原为 normal，避免 Chrome 冻结渲染和点击坐标失效；
+ * - 若窗口被拖得过小（< 1000x720），自动扩充到正常桌面尺寸（>= 1280x960），防止 Flow 折叠工具栏或遮挡卡片；
+ * - 可选激活指定标签页置前。
+ */
+export async function ensureFlowWindowVisible(
+  client: any,
+  targetId?: string,
+  options?: { activateTab?: boolean; minWidth?: number; minHeight?: number }
+): Promise<{ restoredFromMinimized: boolean; resized: boolean }> {
+  let restoredFromMinimized = false;
+  let resized = false;
+  if (!client || typeof client.send !== 'function') {
+    return { restoredFromMinimized, resized };
+  }
+  const minWidth = options?.minWidth ?? 1000;
+  const minHeight = options?.minHeight ?? 720;
+  try {
+    const winInfo = await client.send('Browser.getWindowForTarget', targetId ? { targetId } : {});
+    const windowId = winInfo?.windowId;
+    const bounds = winInfo?.bounds || {};
+    if (typeof windowId === 'number') {
+      if (bounds.windowState === 'minimized') {
+        await client.send('Browser.setWindowBounds', {
+          windowId,
+          bounds: { windowState: 'normal' }
+        });
+        restoredFromMinimized = true;
+        await new Promise((r) => setTimeout(r, 180));
+      }
+      // 仅对 normal 窗口校验最小宽高；maximized / fullscreen 已经足够大且可见，无需缩回
+      const currentState = restoredFromMinimized ? 'normal' : (bounds.windowState || 'normal');
+      if (currentState === 'normal') {
+        const curW = Number(bounds.width || 0);
+        const curH = Number(bounds.height || 0);
+        if ((curW > 0 && curW < minWidth) || (curH > 0 && curH < minHeight)) {
+          await client.send('Browser.setWindowBounds', {
+            windowId,
+            bounds: {
+              windowState: 'normal',
+              width: Math.max(curW, 1280),
+              height: Math.max(curH, 960)
+            }
+          });
+          resized = true;
+          await new Promise((r) => setTimeout(r, 120));
+        }
+      }
+    }
+  } catch {}
+  if (options?.activateTab && client.Page?.bringToFront) {
+    try {
+      await client.Page.bringToFront();
+    } catch {}
+  }
+  return { restoredFromMinimized, resized };
+}
+
 export async function openLocalFlowLoginPage(port = 9222): Promise<{ ok: boolean; error?: string }> {
   try {
     const launched = await ensureBrowserLaunched({ flow: port === FLOW_CHROME_PORT });
@@ -6478,6 +6728,15 @@ export async function openLocalFlowLoginPage(port = 9222): Promise<{ ok: boolean
       flowTab = await CDP.New({ host: '127.0.0.1', port, url: FLOW_HOME_URL });
     }
     if (flowTab?.id) {
+      let tmpClient: any = null;
+      try {
+        tmpClient = await CDP({ host: '127.0.0.1', target: flowTab.id, port });
+        await ensureFlowWindowVisible(tmpClient, flowTab.id, { activateTab: true });
+      } catch {} finally {
+        if (tmpClient) {
+          try { await tmpClient.close(); } catch {}
+        }
+      }
       await CDP.Activate({ host: '127.0.0.1', port, id: flowTab.id }).catch(() => {});
     }
     return { ok: true };
@@ -6872,9 +7131,12 @@ export async function probeFlowAccountHealth(options?: {
   port?: number;
   allowLaunch?: boolean;
   allowMenuPeek?: boolean;
+  bringToFront?: boolean;
 }): Promise<FlowAccountHealthProbe> {
   const port = options?.port ?? FLOW_CHROME_PORT;
+  const allowLaunch = Boolean(options?.allowLaunch);
   const allowMenuPeek = Boolean(options?.allowMenuPeek);
+  const bringToFront = Boolean(options?.bringToFront);
   const now = Date.now();
   const fallback: FlowAccountHealthProbe = {
     browserConnected: false,
@@ -6891,13 +7153,16 @@ export async function probeFlowAccountHealth(options?: {
   };
 
   let targets: any[] = [];
+  let didLaunchBrowser = false;
   try {
     targets = await CDP.List({ host: '127.0.0.1', port });
   } catch {
-    if (options?.allowLaunch) {
+    if (allowLaunch) {
       try {
         const launched = await ensureBrowserLaunched({ flow: port === FLOW_CHROME_PORT });
         if (launched) {
+          didLaunchBrowser = true;
+          await new Promise((r) => setTimeout(r, 1200));
           targets = await CDP.List({ host: '127.0.0.1', port });
         }
       } catch {}
@@ -6909,10 +7174,24 @@ export async function probeFlowAccountHealth(options?: {
   }
 
   const pageTargets = targets.filter((t: any) => t && t.type === 'page' && t.id);
-  const target =
+  let target =
     pageTargets.find((t: any) => isFlowPage(String(t.url || ''))) ||
-    pageTargets.find((t: any) => /accounts\.google\.com|google\.com\/sorry/i.test(String(t.url || ''))) ||
-    pageTargets[0];
+    pageTargets.find((t: any) => /accounts\.google\.com|google\.com\/sorry/i.test(String(t.url || '')));
+
+  let didOpenNewFlowTab = false;
+  if (!target && allowLaunch) {
+    try {
+      const created = await CDP.New({ host: '127.0.0.1', port, url: FLOW_HOME_URL });
+      if (created?.id) {
+        target = created;
+        didOpenNewFlowTab = true;
+      }
+    } catch {}
+  }
+
+  if (!target) {
+    target = pageTargets[0];
+  }
 
   if (!target) {
     return { ...fallback, browserConnected: true };
@@ -7005,6 +7284,52 @@ export async function probeFlowAccountHealth(options?: {
   let client: any = null;
   try {
     client = await CDP({ host: '127.0.0.1', target: target.id, port });
+
+    // 自动检测并还原被最小化或拉得过小的受控 Chrome 窗口；手动点击「检测」或刚打开 Flow 时同时激活标签页置前
+    if (allowMenuPeek || bringToFront || didOpenNewFlowTab || didLaunchBrowser) {
+      await ensureFlowWindowVisible(client, target.id, { activateTab: bringToFront || didOpenNewFlowTab });
+      if (bringToFront || didOpenNewFlowTab) {
+        await CDP.Activate({ host: '127.0.0.1', port, id: target.id }).catch(() => {});
+      }
+    }
+
+    // 若本次刚拉起浏览器/刚新建 Flow 标签页，等待 Flow 页面基本加载与渲染完成（最多 15 秒）再读取余额
+    if (didOpenNewFlowTab || didLaunchBrowser) {
+      const waitDeadline = Date.now() + 15_000;
+      while (Date.now() < waitDeadline) {
+        try {
+          const readyCheck = await client.Runtime.evaluate({
+            returnByValue: true,
+            expression: `(() => {
+              const url = String(location.href || '');
+              const lower = url.toLowerCase();
+              const isAuth = lower.includes('accounts.google.com') || lower.includes('/signin') || lower.includes('/sorry/');
+              const isFlow = /^https:\\/\\/(?:flow\\.google(?:\\.com)?(?:[/?#]|$)|labs\\.google\\/(?:[^/?#]+\\/)*flow(?:[/?#]|$))/i.test(url);
+              const txtLen = String(document.body?.innerText || '').trim().length;
+              const hasUi = Boolean(
+                document.querySelector('[contenteditable="true"], textarea, header img, button img, [aria-label*="@"]')
+              );
+              return {
+                readyState: document.readyState,
+                isAuth,
+                isFlow,
+                txtLen,
+                hasUi
+              };
+            })()`
+          });
+          const r = readyCheck?.result?.value;
+          if (r && r.readyState === 'complete') {
+            if (r.isAuth) break;
+            if (r.isFlow && (r.hasUi || r.txtLen > 60)) {
+              await new Promise((res) => setTimeout(res, 1200));
+              break;
+            }
+          }
+        } catch {}
+        await new Promise((res) => setTimeout(res, 700));
+      }
+    }
 
     // Passive CDP network capture during probe (catches XHR/fetch JSON triggered by opening credits popup)
     let networkCapturedCredits: number | null = null;
