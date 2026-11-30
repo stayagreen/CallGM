@@ -2005,32 +2005,49 @@ async function startServer() {
       }
     });
 
-    // Generate unique ID for the job
-    const jobId = `task_${user.id}_${Date.now()}`;
-    const filename = `${jobId}.json`;
-    
+    // Split batch submission into independent task records (one DB record per task)
     const userTaskDir = path.join(getUserStoragePath(req, taskDir));
     if (!fs.existsSync(userTaskDir)) fs.mkdirSync(userTaskDir, { recursive: true });
-    const taskData = {
-      ...req.body,
-      userId: user.id,
-      id: jobId,
-      executionTarget: effectiveTarget,
-      targetWorkerId: resolvedWorkerId
-    };
 
-    // Register job in DB
-    db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)').run(
-      jobId, 
-      user.id, 
-      'image', 
-      JSON.stringify(taskData), 
-      'pending'
-    );
+    const baseTs = Date.now();
+    const insertTaskStmt = db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)');
+    const createdJobIds: string[] = [];
+
+    const insertBatch = db.transaction((items: any[]) => {
+      items.forEach((singleTask, idx) => {
+        const jobId = `task_${user.id}_${baseTs + idx}_${String(idx).padStart(2, '0')}`;
+        const taskData = {
+          ...req.body,
+          tasks: [singleTask],
+          userId: user.id,
+          id: jobId,
+          executionTarget: effectiveTarget,
+          targetWorkerId: resolvedWorkerId
+        };
+        insertTaskStmt.run(
+          jobId,
+          user.id,
+          'image',
+          JSON.stringify(taskData),
+          'pending'
+        );
+        createdJobIds.push(jobId);
+      });
+    });
+
+    insertBatch(tasks);
 
     dispatcherService.poke();
 
-    res.json({ status: "ok", message: "Tasks queued", filename, jobId });
+    const firstJobId = createdJobIds[0];
+    res.json({
+      status: "ok",
+      message: "Tasks queued",
+      filename: `${firstJobId}.json`,
+      jobId: firstJobId,
+      jobIds: createdJobIds,
+      count: createdJobIds.length
+    });
   });
 
   // API to submit AI Video (Google Flow) generation request
@@ -2130,34 +2147,53 @@ async function startServer() {
       }
     });
 
-    const jobId = `task_aivideo_${user.id}_${Date.now()}`;
-    const filename = `${jobId}.json`;
-
     const flowConcurrency = normalizeFlowConcurrency(req.body.flowConcurrency);
 
     const userAiVideoTaskDir = path.join(getUserStoragePath(req, aiVideoTaskDir));
     if (!fs.existsSync(userAiVideoTaskDir)) fs.mkdirSync(userAiVideoTaskDir, { recursive: true });
-    const taskData = {
-      ...req.body,
-      userId: user.id,
-      id: jobId,
-      executionTarget: effectiveTarget,
-      poolGroup: effectiveTarget === 'pool' ? resolvedPoolGroup : undefined,
-      targetWorkerId: resolvedWorkerId,
-      flowConcurrency
-    };
 
-    db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)').run(
-      jobId,
-      user.id,
-      'ai_video',
-      JSON.stringify(taskData),
-      'pending'
-    );
+    // Split batch submission into independent task records so each item has its own card, progress, and pool dispatch
+    const baseTs = Date.now();
+    const insertAiVideoStmt = db.prepare('INSERT INTO tasks (id, user_id, type, data, status) VALUES (?, ?, ?, ?, ?)');
+    const createdJobIds: string[] = [];
+
+    const insertAiVideoBatch = db.transaction((items: any[]) => {
+      items.forEach((singleTask, idx) => {
+        const jobId = `task_aivideo_${user.id}_${baseTs + idx}_${String(idx).padStart(2, '0')}`;
+        const taskData = {
+          ...req.body,
+          tasks: [singleTask],
+          userId: user.id,
+          id: jobId,
+          executionTarget: effectiveTarget,
+          poolGroup: effectiveTarget === 'pool' ? resolvedPoolGroup : undefined,
+          targetWorkerId: resolvedWorkerId,
+          flowConcurrency
+        };
+        insertAiVideoStmt.run(
+          jobId,
+          user.id,
+          'ai_video',
+          JSON.stringify(taskData),
+          'pending'
+        );
+        createdJobIds.push(jobId);
+      });
+    });
+
+    insertAiVideoBatch(tasks);
 
     dispatcherService.poke();
 
-    res.json({ status: "ok", message: "AI Video tasks queued", filename, jobId });
+    const firstJobId = createdJobIds[0];
+    res.json({
+      status: "ok",
+      message: "AI Video tasks queued",
+      filename: `${firstJobId}.json`,
+      jobId: firstJobId,
+      jobIds: createdJobIds,
+      count: createdJobIds.length
+    });
   });
 
   // API route to get AI Video jobs
@@ -2178,7 +2214,7 @@ async function startServer() {
       params.push(user.id);
     }
 
-    query += ' ORDER BY datetime(tasks.created_at) DESC LIMIT 100';
+    query += ' ORDER BY datetime(tasks.created_at) DESC, tasks.id DESC LIMIT 100';
 
     try {
       const rows = db.prepare(query).all(...params) as any[];
@@ -2267,7 +2303,7 @@ async function startServer() {
       params.push(user.id);
     }
 
-    query += ' ORDER BY datetime(tasks.created_at) DESC LIMIT 100';
+    query += ' ORDER BY datetime(tasks.created_at) DESC, tasks.id DESC LIMIT 100';
 
     try {
       const rows = db.prepare(query).all(...params) as any[];

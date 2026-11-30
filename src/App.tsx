@@ -4150,17 +4150,18 @@ function MainApp() {
     const previousTasks = [...tasks];
     const previousActiveTaskId = activeTaskId;
     const preservedExecutor = activeTask?.executor || 'js';
-    const tempId = `submitting_${Date.now()}`;
-    const optimisticJob: Job = {
-      id: tempId,
-      timestamp: Date.now(),
-      tasks: [...validTasks],
+    const baseTs = Date.now();
+    const optimisticJobs: Job[] = validTasks.map((singleTask, idx) => ({
+      id: `submitting_${baseTs}_${idx}`,
+      timestamp: baseTs + idx,
+      tasks: [singleTask],
       status: 'pending',
       progress: 0
-    };
+    }));
+    const tempIdSet = new Set(optimisticJobs.map(j => j.id));
 
     const nextBlankTask: Task = {
-      id: `${Date.now()}_next`,
+      id: `${baseTs}_next`,
       prompt: '',
       images: [],
       count: 1,
@@ -4169,7 +4170,7 @@ function MainApp() {
     };
 
     setIsExecuting(true);
-    setSubmittingJobs(prev => [optimisticJob, ...prev]);
+    setSubmittingJobs(prev => [...[...optimisticJobs].reverse(), ...prev]);
     setTasks([nextBlankTask]);
     setActiveTaskId(nextBlankTask.id);
     if (window.scrollY > 220) {
@@ -4202,7 +4203,7 @@ function MainApp() {
       setImageComposerError('任务提交失败，请检查网络连接。');
     } finally {
       setIsExecuting(false);
-      setSubmittingJobs(prev => prev.filter(j => j.id !== tempId));
+      setSubmittingJobs(prev => prev.filter(j => !tempIdSet.has(j.id)));
     }
   };
 
@@ -4269,18 +4270,19 @@ function MainApp() {
     const preservedImageDownloadRes = getFlowImageDownloadResolution(activeAiVideoTask?.imageDownloadResolution);
     const preservedDuration = activeAiVideoTask?.duration || 5;
 
-    const tempId = `submitting_aivideo_${Date.now()}`;
-    const optimisticJob: Job = {
-      id: tempId,
-      timestamp: Date.now(),
-      tasks: [...validTasks],
+    const baseTs = Date.now();
+    const optimisticJobs: Job[] = validTasks.map((singleTask, idx) => ({
+      id: `submitting_aivideo_${baseTs}_${idx}`,
+      timestamp: baseTs + idx,
+      tasks: [singleTask],
       status: 'pending',
       progress: 0
-    };
+    }));
+    const tempIdSet = new Set(optimisticJobs.map(j => j.id));
 
     const remainingDrafts = aiVideoTasks.filter(t => t.prompt.trim() === '' && t.images.length > 0);
     const nextBlankTask: Task = {
-      id: `${Date.now()}_next`,
+      id: `${baseTs}_next`,
       prompt: '',
       images: [],
       count: 1,
@@ -4295,7 +4297,7 @@ function MainApp() {
     };
 
     const nextQueue = remainingDrafts.length > 0 ? remainingDrafts : [nextBlankTask];
-    setSubmittingAiVideoJobs(prev => [optimisticJob, ...prev]);
+    setSubmittingAiVideoJobs(prev => [...[...optimisticJobs].reverse(), ...prev]);
     setAiVideoTasks(nextQueue);
     setActiveAiVideoTaskId(nextQueue[0].id);
     if (remainingDrafts.length > 0) {
@@ -4332,7 +4334,7 @@ function MainApp() {
       setActiveAiVideoTaskId(previousActiveId);
       setAiVideoComposerError('Flow 任务提交失败，请检查网络连接。');
     } finally {
-      setSubmittingAiVideoJobs(prev => prev.filter(j => j.id !== tempId));
+      setSubmittingAiVideoJobs(prev => prev.filter(j => !tempIdSet.has(j.id)));
     }
   };
 
