@@ -91,15 +91,60 @@ interface WorkerFlowOptions {
   onVideo: (file: string, taskIndex?: number, mediaType?: FlowMediaType) => Promise<void>;
 }
 
+const lastMousePointByInput = new WeakMap<object, { x: number; y: number }>();
+
+function pickHumanTargetPoint(rect: RectBox): { x: number; y: number } {
+  const maxOffsetX = rect.width && rect.width > 12 ? Math.min(6, Math.floor(rect.width * 0.2)) : 2;
+  const maxOffsetY = rect.height && rect.height > 12 ? Math.min(4, Math.floor(rect.height * 0.2)) : 2;
+  const offsetX = maxOffsetX > 0 ? randomInt(-maxOffsetX, maxOffsetX) : 0;
+  const offsetY = maxOffsetY > 0 ? randomInt(-maxOffsetY, maxOffsetY) : 0;
+  return {
+    x: Math.max(1, Math.round(rect.x + offsetX)),
+    y: Math.max(1, Math.round(rect.y + offsetY))
+  };
+}
+
 async function moveTo(Input: any, rect: RectBox) {
-  const point = { x: Math.round(rect.x), y: Math.round(rect.y) };
-  await Input.dispatchMouseEvent({ type: 'mouseMoved', ...point });
-  return point;
+  const target = pickHumanTargetPoint(rect);
+  const start = lastMousePointByInput.get(Input) || {
+    x: randomInt(240, 780),
+    y: randomInt(220, 580)
+  };
+  const dist = Math.hypot(target.x - start.x, target.y - start.y);
+
+  if (dist >= 12) {
+    const steps = Math.max(6, Math.min(12, Math.round(dist / 55) + randomInt(3, 5)));
+    // 二次贝塞尔控制点：模拟自然轻微弧线手腕轨迹
+    const midX = (start.x + target.x) / 2 + randomInt(-28, 28);
+    const midY = (start.y + target.y) / 2 + randomInt(-22, 22);
+
+    for (let step = 1; step <= steps; step++) {
+      const linearT = step / steps;
+      // ease-in-out 速度曲线（起止慢、中段快）
+      const t = linearT < 0.5
+        ? 2 * linearT * linearT
+        : 1 - Math.pow(-2 * linearT + 2, 2) / 2;
+      const inv = 1 - t;
+      const jitterX = step < steps ? randomInt(-1, 1) : 0;
+      const jitterY = step < steps ? randomInt(-1, 1) : 0;
+      const x = Math.max(1, Math.round(inv * inv * start.x + 2 * inv * t * midX + t * t * target.x + jitterX));
+      const y = Math.max(1, Math.round(inv * inv * start.y + 2 * inv * t * midY + t * t * target.y + jitterY));
+      await Input.dispatchMouseEvent({ type: 'mouseMoved', x, y });
+      await new Promise(r => setTimeout(r, randomInt(10, 24)));
+    }
+  } else {
+    await Input.dispatchMouseEvent({ type: 'mouseMoved', ...target });
+  }
+
+  lastMousePointByInput.set(Input, target);
+  return target;
 }
 
 async function click(Input: any, rect: RectBox) {
   const point = await moveTo(Input, rect);
+  await new Promise(r => setTimeout(r, randomInt(35, 90)));
   await Input.dispatchMouseEvent({ type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+  await new Promise(r => setTimeout(r, randomInt(45, 115)));
   await Input.dispatchMouseEvent({ type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
 }
 
@@ -3226,6 +3271,7 @@ class FlowSessionCoordinator {
   readonly port: number;
   readonly slotSemaphore = new DynamicSemaphore();
   readonly projectCreateLock = new AsyncMutex();
+  readonly submitClickLock = new AsyncMutex();
   readonly uiInteractionLock = new AsyncMutex();
   readonly downloadDirLock = new AsyncMutex();
   private readonly sessionLock = new AsyncMutex();
@@ -3233,6 +3279,7 @@ class FlowSessionCoordinator {
   private lanes = new Map<number, FlowTabLane>();
   private knownProjectUrls = new Map<number, string>();
   private activeSlotIds = new Set<string>();
+  private lastGenerateClickAt = 0;
   private isDrainingForRestart = false;
   private drainWaiters: Array<() => void> = [];
   private restartPromise: Promise<{ ok: boolean; error?: string }> | null = null;
@@ -3241,6 +3288,23 @@ class FlowSessionCoordinator {
   constructor(port: number) {
     this.port = port;
     this.loadPersistedProjectUrls();
+  }
+
+  async waitSubmitStagger(checkCancel?: () => void): Promise<void> {
+    if (this.lastGenerateClickAt <= 0) return;
+    const minGapMs = randomInt(2500, 4500);
+    const elapsed = Date.now() - this.lastGenerateClickAt;
+    const waitMs = minGapMs - elapsed;
+    if (waitMs <= 0) return;
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      checkCancel?.();
+      await new Promise(r => setTimeout(r, Math.min(250, Math.max(20, deadline - Date.now()))));
+    }
+  }
+
+  markGenerateClickCompleted(): void {
+    this.lastGenerateClickAt = Date.now();
   }
 
   private loadPersistedProjectUrls() {
@@ -3751,8 +3815,6 @@ class FlowSessionCoordinator {
       chosen.currentSlotId = slotId;
       try {
         await this.ensureLaneClientLocked(chosen, worker);
-        // 持续开启本标签页焦点仿真，确保所有独立标签页可在后台真正并行执行交互、上传、轮询与下载
-        await this.acquireFocusEmulation(chosen);
         return chosen;
       } catch (err) {
         chosen.busy = false;
@@ -4564,129 +4626,160 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           const liveClient = lane.client;
           const { Page, Runtime, Input, Emulation } = liveClient;
 
-          // ===== 阶段 1：各独立标签页完全并行执行（独立 CDP + 焦点仿真，互不阻塞，仅首次新建项目极短锁防重） =====
+          // ===== 阶段 1A：各独立标签页并行准备（进项目、配参数、上传参考图互不阻塞） =====
           let immediateFailure: string | null = null;
           checkCancel();
           if (isImageItem) {
-            console.log(`\n${stepPrefix}[${lane!.projectName}] 🖼️ 开始并行提交 Flow 生图 (独立标签页 ${lane!.laneIndex + 1}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${imageAspectRatio}, 思考:${imageThinkingLevel}, x${outputCount}, 下载:${imageDownloadResolution})`);
+            console.log(`\n${stepPrefix}[${lane!.projectName}] 🖼️ 开始准备 Flow 生图 (独立标签页 ${lane!.laneIndex + 1}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${imageAspectRatio}, 思考:${imageThinkingLevel}, x${outputCount}, 下载:${imageDownloadResolution})`);
           } else {
-            console.log(`\n${stepPrefix}[${lane!.projectName}] 🎬 开始并行提交 AI 视频 (独立标签页 ${lane!.laneIndex + 1}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${videoAspectRatio}, ${videoResolution}, ${duration}s)`);
+            console.log(`\n${stepPrefix}[${lane!.projectName}] 🎬 开始准备 AI 视频 (独立标签页 ${lane!.laneIndex + 1}/${requestedConcurrency}, 尝试 ${localAttempt + 1}/${maxLocalRetries + 1}): "${task.prompt}" (${videoAspectRatio}, ${videoResolution}, ${duration}s)`);
           }
 
-          await coordinator.acquireFocusEmulation(lane!);
-
-          slotProgressMap.set(slotId, { fraction: 0.06 * outputCount, label: `🌐 正在进入 Flow ${lane!.projectName} 项目...` });
-          publishJobProgress();
-
-          if (worker) await checkFlowVerification(Runtime);
-
-          const verifiedUrl = await ensureInArchiveWorkspace(
-            Page,
-            Runtime,
-            Input,
-            checkCancel,
-            lane!.projectName,
-            coordinator.getKnownProjectUrl(lane!.laneIndex),
-            {
-              projectCreateLock: coordinator.projectCreateLock,
-              onProjectUrlDiscovered: (url) => coordinator.setKnownProjectUrl(lane!.laneIndex, url),
-              onKnownUrlInvalid: () => coordinator.clearKnownProjectUrl(lane!.laneIndex)
-            }
-          );
-          if (verifiedUrl) {
-            coordinator.setKnownProjectUrl(lane!.laneIndex, verifiedUrl);
-          }
-
-          registry = await coordinator.ensureLaneRegistry(lane!);
-
-          if (isImageItem) {
-            slotProgressMap.set(slotId, {
-              fraction: 0.14 * outputCount,
-              label: `⚙️ 配置生图参数 (${imageAspectRatio} · x${outputCount})...`
-            });
-            publishJobProgress();
-            await configureFlowImageSettings(
-              Runtime,
-              Input,
-              { aspectRatio: imageAspectRatio, thinkingLevel: imageThinkingLevel, outputCount },
-              checkCancel
-            );
+          // 单任务或当前无其他标签抢前台时直接切到前台，避免停留在 /pool-enroll 等非 Flow 标签页；
+          // 多标签并发准备阶段仅在后台临时开启焦点仿真，点生成前会强制关闭并切至前台。
+          const isSingleActiveTab = coordinator.activeSlotsCount <= 1;
+          if (isSingleActiveTab) {
+            await coordinator.releaseFocusEmulation(lane!);
+            try { await Page.bringToFront(); } catch {}
           } else {
-            slotProgressMap.set(slotId, {
-              fraction: 0.14,
-              label: `⚙️ 配置参数 (${videoAspectRatio} · ${videoResolution} · ${duration}秒)...`
-            });
-            publishJobProgress();
-            await configureFlowVideoSettings(
-              Runtime,
-              Input,
-              { aspectRatio: videoAspectRatio, resolution: videoResolution, duration },
-              checkCancel
-            );
-          }
-
-          await clearPromptBox(Runtime, Input);
-
-          if (task.images && task.images.length > 0) {
-            slotProgressMap.set(slotId, { fraction: 0.22 * outputCount, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
-            publishJobProgress();
             await coordinator.acquireFocusEmulation(lane!);
-            await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker, false);
           }
 
+          try {
+            slotProgressMap.set(slotId, { fraction: 0.06 * outputCount, label: `🌐 正在进入 Flow ${lane!.projectName} 项目...` });
+            publishJobProgress();
+
+            if (worker) await checkFlowVerification(Runtime);
+
+            const verifiedUrl = await ensureInArchiveWorkspace(
+              Page,
+              Runtime,
+              Input,
+              checkCancel,
+              lane!.projectName,
+              coordinator.getKnownProjectUrl(lane!.laneIndex),
+              {
+                projectCreateLock: coordinator.projectCreateLock,
+                onProjectUrlDiscovered: (url) => coordinator.setKnownProjectUrl(lane!.laneIndex, url),
+                onKnownUrlInvalid: () => coordinator.clearKnownProjectUrl(lane!.laneIndex)
+              }
+            );
+            if (verifiedUrl) {
+              coordinator.setKnownProjectUrl(lane!.laneIndex, verifiedUrl);
+            }
+
+            registry = await coordinator.ensureLaneRegistry(lane!);
+
+            if (isImageItem) {
+              slotProgressMap.set(slotId, {
+                fraction: 0.14 * outputCount,
+                label: `⚙️ 配置生图参数 (${imageAspectRatio} · x${outputCount})...`
+              });
+              publishJobProgress();
+              await configureFlowImageSettings(
+                Runtime,
+                Input,
+                { aspectRatio: imageAspectRatio, thinkingLevel: imageThinkingLevel, outputCount },
+                checkCancel
+              );
+            } else {
+              slotProgressMap.set(slotId, {
+                fraction: 0.14,
+                label: `⚙️ 配置参数 (${videoAspectRatio} · ${videoResolution} · ${duration}秒)...`
+              });
+              publishJobProgress();
+              await configureFlowVideoSettings(
+                Runtime,
+                Input,
+                { aspectRatio: videoAspectRatio, resolution: videoResolution, duration },
+                checkCancel
+              );
+            }
+
+            await clearPromptBox(Runtime, Input);
+
+            if (task.images && task.images.length > 0) {
+              slotProgressMap.set(slotId, { fraction: 0.22 * outputCount, label: `🖼️ 上传 ${task.images.length} 张参考图...` });
+              publishJobProgress();
+              if (!isSingleActiveTab) {
+                await coordinator.acquireFocusEmulation(lane!);
+              }
+              await uploadReferenceImagesToFlow(Emulation, Runtime, task.images, task.serverUrl, checkCancel, worker, false);
+            }
+          } finally {
+            // 准备与上传结束后立即关闭焦点仿真，杜绝 hidden+hasFocus 矛盾态触发 reCAPTCHA Enterprise 风控
+            await coordinator.releaseFocusEmulation(lane!);
+          }
+
+          // ===== 阶段 1B：极短前台拟人化提交（仅 2~3 秒，错峰 2.5~4.5 秒，保证真实前台可见 + 平滑轨迹点击） =====
           slotProgressMap.set(slotId, { fraction: 0.30 * outputCount, label: `📋 粘贴提示词并提交...` });
           publishJobProgress();
 
-          const editorRectRes = await Runtime.evaluate({
-            expression: `(() => {
-              const el = document.querySelector('.ProseMirror[role="textbox"]');
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
-            })()`,
-            returnByValue: true
-          });
-
-          if (!editorRectRes.result?.value) {
-            throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
-          }
-
-          await click(Input, editorRectRes.result.value);
-          if (task.prompt) await Input.insertText({ text: task.prompt });
-          await new Promise(r => setTimeout(r, randomInt(600, 1000)));
-
-          const genBtnRes = await Runtime.evaluate({
-            expression: `(() => {
-              const btn = document.querySelector('button.generate-icon-button');
-              if (!btn) return null;
-              const isDisabled = btn.disabled || btn.classList.contains('mat-mdc-button-disabled');
-              const r = btn.getBoundingClientRect();
-              return {
-                disabled: isDisabled,
-                rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
-              };
-            })()`,
-            returnByValue: true
-          });
-
-          if (!genBtnRes.result?.value || genBtnRes.result.value.disabled) {
-            throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
-          }
-
-          // 独立标签页内仅当前 1 个任务：此时 beginSubmission 会自动把历史卡和刚上传的参考图全部封存进 baseline
-          await registry.beginSubmission(slotId, mediaType, outputCount);
-          coordinator.startApiCapture(lane!, slotId);
+          let apiCaptureStarted = false;
           try {
-            await click(Input, genBtnRes.result.value.rect);
-            console.log(`${stepPrefix}[${lane!.projectName}] 🚀 已点击生成，等待新任务卡片出现并绑定槽位...`);
+            await coordinator.submitClickLock.runExclusive(async () => {
+              checkCancel();
+              await coordinator.waitSubmitStagger(checkCancel);
+              await coordinator.releaseFocusEmulation(lane!);
+              try { await Page.bringToFront(); } catch {}
+              await new Promise(r => setTimeout(r, randomInt(240, 420)));
 
+              const editorRectRes = await Runtime.evaluate({
+                expression: `(() => {
+                  const el = document.querySelector('.ProseMirror[role="textbox"]');
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  return { x: r.left + Math.min(80, r.width / 3), y: r.top + r.height / 2, width: Math.min(120, r.width / 2), height: r.height };
+                })()`,
+                returnByValue: true
+              });
+
+              if (!editorRectRes.result?.value) {
+                throw new Error('找不到 Flow 提示词输入框 (.ProseMirror)');
+              }
+
+              await click(Input, editorRectRes.result.value);
+              await new Promise(r => setTimeout(r, randomInt(120, 240)));
+              if (task.prompt) await Input.insertText({ text: task.prompt });
+              await new Promise(r => setTimeout(r, randomInt(650, 1100)));
+
+              const genBtnRes = await Runtime.evaluate({
+                expression: `(() => {
+                  const btn = document.querySelector('button.generate-icon-button');
+                  if (!btn) return null;
+                  const isDisabled = btn.disabled || btn.classList.contains('mat-mdc-button-disabled');
+                  const r = btn.getBoundingClientRect();
+                  return {
+                    disabled: isDisabled,
+                    rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
+                  };
+                })()`,
+                returnByValue: true
+              });
+
+              if (!genBtnRes.result?.value || genBtnRes.result.value.disabled) {
+                throw new Error('开始生成按钮 (.generate-icon-button) 处于不可点击状态');
+              }
+
+              // 独立标签页内仅当前 1 个任务：此时 beginSubmission 会自动把历史卡和刚上传的参考图全部封存进 baseline
+              await registry!.beginSubmission(slotId, mediaType, outputCount);
+              coordinator.startApiCapture(lane!, slotId);
+              apiCaptureStarted = true;
+              await click(Input, genBtnRes.result.value.rect);
+              coordinator.markGenerateClickCompleted();
+              console.log(`${stepPrefix}[${lane!.projectName}] 🚀 已在前台拟人化点击生成，等待新任务卡片出现并绑定槽位...`);
+              // 短暂留前台让 reCAPTCHA Enterprise 完成可见态令牌签发后立即让出前台
+              await new Promise(r => setTimeout(r, randomInt(380, 620)));
+            }, checkCancel);
+
+            // ===== 阶段 1C：无锁后台并行等待新卡片出现并绑定 =====
             let lastToastError: string | null = null;
             for (let waitSpawn = 0; waitSpawn < 36; waitSpawn++) {
               checkCancel();
               await new Promise(r => setTimeout(r, 500));
               const tokens = coordinator.getCapturedTokens(lane!, slotId);
               const allowPartial = isImageItem && outputCount > 1 && waitSpawn >= 24;
-              const claim = await registry.claimNewCard(slotId, tokens, mediaType, outputCount, allowPartial);
+              const claim = await registry!.claimNewCard(slotId, tokens, mediaType, outputCount, allowPartial);
               if (claim.toastError) lastToastError = claim.toastError;
               if (claim.claimed) {
                 claimedInRegistry = true;
@@ -4696,7 +4789,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               }
             }
             if (!claimedInRegistry) {
-              await registry.cancelSubmission(slotId);
+              await registry!.cancelSubmission(slotId);
               throw new Error(
                 lastToastError
                   ? `Flow 拒绝或未能创建生成卡片：${lastToastError}`
@@ -4704,10 +4797,12 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               );
             }
           } finally {
-            coordinator.stopApiCapture(lane!, slotId);
+            if (apiCaptureStarted) {
+              coordinator.stopApiCapture(lane!, slotId);
+            }
           }
 
-          await new Promise(r => setTimeout(r, randomInt(400, 800)));
+          await new Promise(r => setTimeout(r, randomInt(350, 700)));
 
           stage = 'generating';
           lastStage = 'generating';
@@ -4785,7 +4880,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
               checkCancel();
               if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
               if (!fs.existsSync(userImageDir)) fs.mkdirSync(userImageDir, { recursive: true });
-              await coordinator.acquireFocusEmulation(lane!);
+              await coordinator.releaseFocusEmulation(lane!);
 
               await coordinator.setDownloadBehavior(lane!, sysDir);
               const cardsInfo = await registry!.getSlotImageCardsInfo(slotId);
@@ -4807,7 +4902,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 });
                 publishJobProgress();
 
-                // 1. 直接在专属标签页点击图片卡片菜单按目标清晰度（1K / 2K / 4K）下载，不再等待其他标签页的上传或初始化
+                // 1. 短暂切前台点击图片卡片菜单按目标清晰度（1K / 2K / 4K）下载，绝不被其他标签页的上传/初始化阻塞
                 let clickTime = Date.now();
                 let existingDownloads = new Set<string>();
                 const preClickUrls = await registry!.listAllImageUrls();
@@ -4815,6 +4910,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 let menuTriggered = false;
 
                 try {
+                  try { await Page.bringToFront(); } catch {}
+                  await new Promise(r => setTimeout(r, 180));
                   if (worker) await checkFlowVerification(Runtime);
 
                   for (let menuAttempt = 1; menuAttempt <= 2 && !menuTriggered; menuAttempt++) {
@@ -4958,7 +5055,6 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
           // 720p 原片直链拉取完全不经过浏览器公共下载目录，直接全并发下载，零排队！
           if (downloadResolution === '720p') {
             try {
-              await coordinator.acquireFocusEmulation(lane!);
               let mediaInfo = await registry!.getSlotMediaInfo(slotId);
               if (mediaInfo.status === 'ready' && (!mediaInfo.videoUrls || mediaInfo.videoUrls.length === 0) && mediaInfo.tileRect) {
                 await moveTo(Input, mediaInfo.tileRect);
@@ -4991,7 +5087,7 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
             await coordinator.downloadDirLock.runExclusive(async () => {
               checkCancel();
               if (!fs.existsSync(sysDir)) fs.mkdirSync(sysDir, { recursive: true });
-              await coordinator.acquireFocusEmulation(lane!);
+              await coordinator.releaseFocusEmulation(lane!);
               await coordinator.setDownloadBehavior(lane!, sysDir);
               await new Promise(r => setTimeout(r, 200));
 
@@ -5009,6 +5105,8 @@ export async function executeAiVideoBatch(input: any, filename: string, userId?:
                 const dlSession = coordinator.startDownloadCapture(lane!, downloadResolution, preClickUrls, 'video');
 
                 try {
+                  try { await Page.bringToFront(); } catch {}
+                  await new Promise(r => setTimeout(r, 180));
                   if (worker) await checkFlowVerification(Runtime);
 
                   let downloadTriggered = false;
